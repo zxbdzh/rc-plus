@@ -206,10 +206,15 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         sh.vdisplay.clone(),
         sh.privacy.clone(),
         allow_privacy,
-        &|| host::PowerGrant {
-            enabled: false,
-            my_device: auto_accept,
-            same_peer: can_register(&sh.st.lock().unwrap(), device, &token),
+        &|| {
+            let st = sh.st.lock().unwrap();
+            let same_peer = can_register(&st, device, &token) && !sh.is_stopped();
+            let my_device = auto_accept && st.store.get(&device).is_some_and(|d| d.auto_accept)
+                && Store::load(&store::devices_path(&sh.opts.key)).is_ok_and(|disk| {
+                    disk.get(&device).is_some_and(|d| d.auto_accept)
+                });
+            let enabled = Settings::load(&store::settings_path(&sh.opts.key)).allow_remote_power;
+            host::PowerGrant { enabled, my_device, same_peer }
         },
         floor,
     )

@@ -37,6 +37,8 @@ pub struct Snap {
     pub awake: bool,
     pub wake_display_on_connect: bool,
     pub privacy_overlay: bool,
+    #[cfg(windows)]
+    pub allow_remote_power: bool,
     pub language: crate::i18n::LangPref,
     pub theme: crate::theme::ThemePref,
     pub theme_axes: crate::theme::ThemeAxes,
@@ -285,6 +287,8 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                 s.wake_display_on_connect = f.get(16) != Some(&"0");
                 s.privacy_overlay = on(17);
             }
+            #[cfg(windows)]
+            "remote-power" => s.allow_remote_power = on(1),
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "files-active" => s.files_active = true,
             "files-supported" => s.files_supported = true,

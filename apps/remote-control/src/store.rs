@@ -435,6 +435,7 @@ pub struct Settings {
     pub lock_control: bool,
     /// Prevent computer from sleeping while on mains power.
     pub stay_awake: bool,
+    pub allow_remote_power: bool,
     /// Wake a sleeping display on connection, independently of mains power.
     pub wake_display_on_connect: bool,
     /// Use black-screen overlay compatibility mode (`WDA_EXCLUDEFROMCAPTURE`) instead of CCD physical-off.
@@ -474,6 +475,7 @@ impl Default for Settings {
             boot_online: true,
             lock_control: true,
             stay_awake: true,
+            allow_remote_power: false,
             wake_display_on_connect: true,
             privacy_overlay: false,
             language: crate::i18n::LangPref::Auto,
@@ -527,6 +529,7 @@ impl Settings {
                     Some(("boot_online", v)) => s.boot_online = v.trim() != "0",
                     Some(("lock_control", v)) => s.lock_control = v.trim() != "0",
                     Some(("stay_awake", v)) => s.stay_awake = v.trim() != "0",
+                    Some(("allow_remote_power", v)) => s.allow_remote_power = v.trim() == "1",
                     Some(("wake_display_on_connect", v)) => match v.trim() {
                         "0" => s.wake_display_on_connect = false,
                         "1" => s.wake_display_on_connect = true,
@@ -580,12 +583,13 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nwake_display_on_connect={}\nprivacy_overlay={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nallow_remote_power={}\nwake_display_on_connect={}\nprivacy_overlay={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
             self.lock_control as u8,
             self.stay_awake as u8,
+            self.allow_remote_power as u8,
             self.wake_display_on_connect as u8,
             self.privacy_overlay as u8,
             self.language.as_str(),
@@ -629,6 +633,16 @@ impl Settings {
             cmd_as_ctrl: disk.map_or(self.cmd_as_ctrl, |s| s.cmd_as_ctrl),
             ..self.clone()
         })?;
+        Ok(())
+    }
+
+    #[cfg(win_mac_desktop)]
+    pub(crate) fn save_allow_remote_power(&mut self, path: &Path, on: bool) -> Result<()> {
+        Self::update(path, |disk| Self {
+            allow_remote_power: on,
+            ..disk.unwrap_or_else(|| self.clone())
+        })?;
+        self.allow_remote_power = on;
         Ok(())
     }
 
@@ -1062,6 +1076,7 @@ mod tests {
             boot_online: true,
             lock_control: false,
             stay_awake: true,
+            allow_remote_power: true,
             wake_display_on_connect: false,
             privacy_overlay: true,
             language: crate::i18n::LangPref::En,

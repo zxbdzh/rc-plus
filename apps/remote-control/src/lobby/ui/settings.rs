@@ -696,6 +696,16 @@ impl App {
             }
             #[cfg(windows)]
             {
+                let title = tr("允许远程关机/重启", "Allow Remote Shutdown and Restart");
+                let mut enabled = snap.allow_remote_power;
+                Item::new(Lead::Icon(ic::BOLT), title)
+                    .desc(tr("仅允许「我的设备」的主控端操作，需要 Windows 后台服务", "Only My Devices can use remote power. The Windows background service must be running."))
+                    .enabled(on)
+                    .show(ui, |ui| {
+                        if switch(ui, &mut enabled, on, title).changed() {
+                            b.act(&format!("set\tremote-power\t{}", enabled as u8));
+                        }
+                    });
                 let mut v = snap.privacy_overlay;
                 let title = tr(
                     "隐私屏兼容模式（黑屏遮罩）",

@@ -235,6 +235,15 @@ impl Node {
                     "boot" => Ok(self.settings(|s| s.boot_online = on)),
                     "lock" => Ok(self.settings(|s| s.lock_control = on)),
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
+                    #[cfg(all(windows, win_mac_desktop))]
+                    "remote-power" => {
+                        ensure!(matches!(&f[2..], ["0" | "1"]), "remote-power expects 0 or 1");
+                        let mut st = self.sh.st.lock().unwrap();
+                        st.settings.save_allow_remote_power(&store::settings_path(&self.sh.opts.key), on)?;
+                        drop(st);
+                        self.sh.changed();
+                        Ok(String::new())
+                    }
                     #[cfg(win_mac_desktop)]
                     "wake-display" => match &f[2..] {
                         ["0" | "1"] => self.sh.set_wake_display_on_connect(on).map(|()| String::new()),
@@ -423,6 +432,8 @@ impl Node {
             s.wake_display_on_connect as u8,
             s.privacy_overlay as u8,
         );
+        #[cfg(all(windows, win_mac_desktop))]
+        out.push_str(&format!("remote-power\t{}\n", s.allow_remote_power as u8));
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
         // round trip that answers, carrying the data meanwhile); on / down:
