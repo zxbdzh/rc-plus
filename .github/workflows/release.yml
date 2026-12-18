@@ -152,6 +152,14 @@ jobs:
           Test-DisplayFallback remote-control @('--bin', 'remote-control') plan_remote_restore_fills_missing_slots_and_respects_cap
           Test-DisplayFallback rc-viewer @('--lib') issue11_
 
+      - name: Build and hash the Windows Credential Provider
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p rc-logon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath target/release/rc_logon.dll).Hash
+          "RC_LOGON_DLL_SHA256=$hash" >> $env:GITHUB_ENV
+
       - name: Build remote-control.exe
         env:
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
@@ -201,12 +209,22 @@ jobs:
           path: signed-windows/remote-control.exe
           if-no-files-found: error
 
+      - name: Upload unsigned Credential Provider sidecar for the signed dry run
+        if: needs.plan.outputs.tag == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-logon-windows-x86_64
+          path: target/release/rc_logon.dll
+          if-no-files-found: error
+
       - name: Upload unsigned remote-control.exe for tagged release
         if: needs.plan.outputs.tag != ''
         uses: actions/upload-artifact@v4
         with:
           name: remote-control-windows-x86_64
-          path: target/release/remote-control.exe
+          path: |
+            target/release/remote-control.exe
+            target/release/rc_logon.dll
           if-no-files-found: error
 
   android:

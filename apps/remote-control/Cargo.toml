@@ -23,6 +23,8 @@ desktop = [
     "dep:reqwest",
     "dep:rusty-opus",
     "dep:sha2",
+    "dep:rc-logon",
+    "dep:rc-unlock",
     "dep:egui-wgpu",
     "dep:zbus",
     "dep:futures-util",
@@ -93,6 +95,8 @@ ksni = { version = "0.3", features = ["blocking"], optional = true }
 libpulse-binding = { version = "2.30", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+rc-logon = { path = "../../crates/rc-logon", optional = true }
+rc-unlock = { path = "../../crates/rc-unlock", optional = true }
 gilrs = "0.11"
 vigem-client = { version = "0.1", features = ["unstable_xtarget_notification"] }
 windows-service = "0.8"

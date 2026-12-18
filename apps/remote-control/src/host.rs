@@ -894,6 +894,8 @@ async fn stream(
     let private_grant = hello.private_grant.as_deref();
     let read_only = vdisp_hello.read_only;
     let allow_privacy = shared_services && allow_privacy && !read_only;
+    #[cfg(windows)]
+    let unlock_supported = crate::host_unlock::supported(service && shared_services, read_only, conn);
     let sh = Arc::new(PipeShared {
         #[cfg(windows)]
         read_only,
@@ -1312,6 +1314,8 @@ async fn stream(
                 { continue; }
                 if let Msg::Info { streaming, .. } = &mut m {
                     streaming.multi_touch_supported = cfg!(windows) && !read_only;
+                    #[cfg(windows)]
+                    { streaming.unlock_supported = unlock_supported; }
                 }
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
@@ -1569,6 +1573,8 @@ async fn stream(
         supports_vdisplay_memory,
         &mut restore_task,
         &gamepad_install_seen,
+        #[cfg(windows)]
+        unlock_supported,
     )
     .await;
     drop(parent); // revoke and close children before cleanup or any topology restore
@@ -2037,6 +2043,7 @@ async fn control_loop(
     supports_vdisplay_memory: bool,
     restore_task: &mut Option<tokio::task::JoinHandle<()>>,
     gamepad_install_seen: &Arc<AtomicBool>,
+    #[cfg(windows)] unlock_supported: bool,
 ) -> Result<()> {
     let session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
@@ -2235,8 +2242,29 @@ async fn control_loop(
     let mut last_client_key_req: Option<Instant> = None;
     let mut viewer_power = false;
     const MIN_CLIENT_KEYFRAME_GAP: Duration = Duration::from_millis(450);
+    #[cfg(windows)]
+    let mut unlock = crate::host_unlock::Session::default();
+    #[cfg(windows)]
+    let mut unlock_tick = tokio::time::interval(Duration::from_millis(500));
+    #[cfg(windows)]
+    unlock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = loop {
-        let msg = match read_msg(recv).await {
+        #[cfg(windows)]
+        let read = if unlock_supported && unlock.viewer_unlock() {
+            // A timer must not cancel a partially read length-prefixed frame.
+            let read = read_msg(recv);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = unlock_tick.tick() => unlock.refresh(conn, wtx).await,
+                    msg = &mut read => break msg,
+                }
+            }
+        } else { read_msg(recv).await };
+        #[cfg(not(windows))]
+        let read = read_msg(recv).await;
+        let msg = match read {
             Ok(m) => m,
             Err(e) => break Err(e),
         };
@@ -2343,7 +2371,17 @@ async fn control_loop(
             break Err(crate::monitors::DisplayUnavailable.into());
         }
         match msg {
-            Msg::ViewerCaps { power, .. } => viewer_power |= power,
+            Msg::ViewerCaps { unlock: viewer_unlock, power } => {
+                viewer_power |= power;
+                #[cfg(windows)]
+                unlock.add_caps(viewer_unlock, power);
+                #[cfg(not(windows))]
+                let _ = viewer_unlock;
+            }
+            #[cfg(windows)]
+            Msg::UnlockSubmit { nonce, enc, ciphertext } if unlock_supported => {
+                unlock.submit(conn, wtx, nonce, enc, ciphertext);
+            }
             Msg::InputTick { ms } => {
                 let recv_ms = guard_epoch.elapsed().as_millis() as u64;
                 batch_verdict = input_guard.check(ms, recv_ms);

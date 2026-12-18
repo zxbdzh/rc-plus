@@ -4997,6 +4997,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-logon"
+version = "1.3.6"
+dependencies = [
+ "windows",
+ "windows-core",
+ "zeroize",
+]
+
+[[package]]
 name = "rc-mobile"
 version = "1.3.6"
 dependencies = [
@@ -5282,11 +5291,13 @@ dependencies = [
  "raw-window-handle",
  "rc-audio",
  "rc-ident",
+ "rc-logon",
  "rc-net",
  "rc-node",
  "rc-proto",
  "rc-relay",
  "rc-stream",
+ "rc-unlock",
  "rc-viewer",
  "reqwest",
  "rusty-opus",

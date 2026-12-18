@@ -125,7 +125,7 @@
 
 ### 3. 后台服务与常驻
 
-- **Windows**：在 **「设置 → 后台服务 → 安装」** 启用（需管理员），支持开机自启、关窗后台常驻，以及管理员窗口 / 锁屏 / 登录界面 / UAC 控制（锁屏控制仅对「我的设备」生效），配置保存在 `%APPDATA%\remote-control`。
+- **Windows**：在 **「设置 → 后台服务 → 安装」** 启用（需管理员），支持开机自启、关窗后台常驻，以及管理员窗口 / 锁屏 / 登录界面 / UAC 控制（锁屏控制仅对「我的设备」生效），配置保存在 `%APPDATA%\remote-control`。安装或重装服务前，将同一版本的 `rc_logon.dll` 放在 `remote-control.exe` 旁。密码自动解锁保持关闭。
 - **macOS（测试版）**：无系统服务，在设置开启 **「登录后自动上线」** 会写入用户级 LaunchAgent 并在菜单栏隐藏常驻，数据目录位于 `~/Library/Application Support/remote-control`；不支持开机首次登录前、注销登录界面以及锁屏画面采集。
 - **Linux（测试版）**：支持 `remote-control host` 无窗口常驻，也可通过 `systemd --user` 托管后台运行；无头服务器可直接安装 `headless` 包提供远程终端与文件传输。
 

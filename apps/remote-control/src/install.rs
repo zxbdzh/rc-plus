@@ -787,6 +787,8 @@ pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>
     if retired_image(&live_exe()?) {
         bail!("cannot install a retired update backup; reopen the installed application");
     }
+    let exe = live_exe()?;
+    crate::logon_install::register(&exe).context("install the Windows unlock credential provider")?;
     let user_key = user_key.map(Path::to_path_buf).unwrap_or_else(net::default_key_path);
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
     let exes = helper_exes();
@@ -802,7 +804,6 @@ pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>
         s.save()?;
     }
     set_sas_policy()?;
-    let exe = live_exe()?;
     add_firewall_rule(&exe)?;
 
     let info = ServiceInfo {
@@ -860,6 +861,7 @@ pub fn uninstall(user_key: Option<&Path>, lobby: Option<u32>) -> Result<()> {
     kill_leftover_helpers(&exes, lobby);
     move_old_copies_back(&user_key)?;
     restore_sas_policy()?;
+    crate::logon_install::unregister().context("uninstall the Windows unlock credential provider")?;
     remove_firewall_rule();
     println!("  removed the firewall rule");
     println!("done.");

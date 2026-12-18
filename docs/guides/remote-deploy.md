@@ -21,10 +21,12 @@ remote-control.exe set fleet off    # 隐藏界面（命令行照常可用）
 
 ## 二、批量部署新电脑
 
+安装或重装 Windows 后台服务前，从同一版本的发布产物获取 `remote-control.exe` 和 `rc_logon.dll`，放在同一目录。
+
 ### 方式 1：导出 `deploy.toml`（发给他人双击安装）
 
 1. 主控端打开 **设置 → 远程运维与批量部署**，按需勾选 **仅被控模式** 和 **安装后台服务**，点 **导出 `deploy.toml`**（保存在 `%LOCALAPPDATA%\remote-control\deploy-export\deploy.toml`，自动填入批量码与当前中转）。
-2. 将 `remote-control.exe` 与 `deploy.toml` 放进同一文件夹发给目标电脑，双击 `remote-control.exe` 即可自动完成配置、安装服务并上线入组。
+2. 将 `remote-control.exe`、`rc_logon.dll` 和 `deploy.toml` 放进同一文件夹发给目标电脑，双击 `remote-control.exe` 即可自动完成配置、安装服务并上线入组。
 3. 生效后原 `deploy.toml` 会自动删除，同目录仅保留不含任何凭据的 `deploy.toml.applied` 完成回执（可直接删掉）。
 
 ### 方式 2：复制 PowerShell 一键命令
