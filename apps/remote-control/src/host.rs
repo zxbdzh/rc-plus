@@ -898,6 +898,9 @@ async fn stream(
         #[cfg(windows)]
         read_only,
         #[cfg(windows)]
+        power_supported: authorize_power(0, true, read_only, service_can_shutdown(service), power_grant()).is_ok()
+            && shared_services,
+        #[cfg(windows)]
         privacy: Some(privacy.clone()),
         #[cfg(windows)]
         allow_privacy,

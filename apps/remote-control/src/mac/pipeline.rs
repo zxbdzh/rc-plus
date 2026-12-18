@@ -1151,6 +1151,7 @@ fn stream(
             private_primary_switch: false,
             multi_touch_supported: false,
             host_mac: true,
+            power_supported: false,
             ..Default::default()
         },
     };
