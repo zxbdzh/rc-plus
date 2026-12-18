@@ -153,14 +153,14 @@ mod tests {
 }
 
 /// Remote shutdown is reserved for the Windows service's SYSTEM helper.
-pub(crate) fn remote_shutdown_available(service: bool) -> bool {
+pub(crate) fn remote_shutdown_supported(service: bool) -> bool {
     service && crate::install::current_process_is_system()
 }
 
 pub(crate) fn remote_shutdown(
     service: bool,
     restart: bool,
-    before_shutdown: impl FnOnce(),
+    before_shutdown: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, LUID};
@@ -175,7 +175,7 @@ pub(crate) fn remote_shutdown(
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::core::PCWSTR;
 
-    ensure!(remote_shutdown_available(service), "Remote power requires the Windows service");
+    ensure!(remote_shutdown_supported(service), "Run the Windows service to use remote power");
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _lock = LOCK.lock().map_err(|_| anyhow::anyhow!("Shutdown privilege lock failed"))?;
     unsafe {
@@ -198,7 +198,7 @@ pub(crate) fn remote_shutdown(
             ).context("Enable SeShutdownPrivilege")?;
             let status = GetLastError();
             ensure!(status == ERROR_SUCCESS, "SeShutdownPrivilege was not assigned ({status:?})");
-            before_shutdown();
+            before_shutdown()?;
             InitiateSystemShutdownExW(
                 PCWSTR::null(), PCWSTR::null(), 0, false, restart,
                 SHTDN_REASON_FLAG_PLANNED | SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_MAINTENANCE,

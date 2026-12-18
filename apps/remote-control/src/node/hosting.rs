@@ -206,6 +206,11 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         sh.vdisplay.clone(),
         sh.privacy.clone(),
         allow_privacy,
+        &|| host::PowerGrant {
+            enabled: false,
+            my_device: auto_accept,
+            same_peer: can_register(&sh.st.lock().unwrap(), device, &token),
+        },
         floor,
     )
     .await;

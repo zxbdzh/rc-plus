@@ -787,6 +787,11 @@ async fn handle(
     let generation = ch.output.generation();
     let active = !tx.is_paused() && ch.permitted(generation);
     match msg {
+        Msg::PowerRequest { request_id, .. } => ch.response.send(Msg::PowerReply {
+            request_id,
+            accepted: false,
+            reason: crate::i18n::tr("此平台不支持远程电源操作", "Remote power is unsupported on this platform").into(),
+        }).await?,
         Msg::Ping { t_us } => ch.response.send(Msg::Pong { t_us }).await?,
         Msg::RequestKeyframe => ch.key.store(true, Ordering::Release),
         Msg::Quality(q) => {

@@ -521,6 +521,7 @@ pub async fn session(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
+    power_grant: &(dyn Fn() -> PowerGrant + Send + Sync),
     floor: crate::cc::Floor,
 ) -> Result<()> {
     let id = conn.stable_id();
@@ -539,6 +540,7 @@ pub async fn session(
         vdisplay.clone(),
         privacy.clone(),
         allow_privacy,
+        power_grant,
         floor,
         &mut disconnect_grace,
         &mut cancelled_prepare,
@@ -877,6 +879,7 @@ async fn stream(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
+    power_grant: &(dyn Fn() -> PowerGrant + Send + Sync),
     floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
     cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
@@ -986,6 +989,7 @@ async fn stream(
         ..Default::default()
     });
     let (wtx, mut wrx) = mpsc::unbounded_channel::<Msg>();
+    let (power_tx, mut power_rx) = mpsc::channel::<(u32, tokio::sync::oneshot::Sender<()>)>(1);
     let _lease = if !shared_services {
         // CCD can block inside the display driver. Keep it off Tokio's network workers.
         let (child, p, peer, target, grant, sh, wtx) = (conn.clone(), privacy.clone(), peer_id.clone(),
@@ -1267,7 +1271,12 @@ async fn stream(
             #[cfg(target_os = "macos")]
             let mut mac_announced = false;
             loop {
+                let mut power_written = None;
                 let mut m = tokio::select! {
+                    Some((request_id, written)) = power_rx.recv() => {
+                        power_written = Some(written);
+                        Msg::PowerReply { request_id, accepted: true, reason: String::new() }
+                    }
                     m = wrx.recv() => match m {
                         // Mac rosters must carry both an output generation and an accepted revision.
                         #[cfg(target_os = "macos")]
@@ -1332,6 +1341,7 @@ async fn stream(
                 if send.write_all(&m.encode()).await.is_err() {
                     break;
                 }
+                if let Some(written) = power_written { let _ = written.send(()); }
                 if no_display_hint { no_display_hints.lock().unwrap().finish(true); }
             }
         });
@@ -1544,6 +1554,9 @@ async fn stream(
         eligible_parent,
         conn,
         allow_privacy,
+        power_grant,
+        &power_tx,
+        service,
         read_only,
         lock_keys,
         want_windows,
@@ -1935,6 +1948,7 @@ fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
         | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. } => !read_only && allow_privacy,
         Msg::Ping { .. } | Msg::RequestKeyframe | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
+        Msg::PowerRequest { .. } => false,
         _ => !read_only,
     }
 }
@@ -1943,6 +1957,48 @@ const TOUCH_PEER_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn touch_wait(now: Instant, poll_at: Instant, flush_at: Option<Instant>, peer_deadline: Instant) -> Duration {
     flush_at.unwrap_or(poll_at).min(poll_at).min(peer_deadline).saturating_duration_since(now)
+}
+
+pub(crate) struct PowerGrant {
+    pub enabled: bool,
+    pub my_device: bool,
+    pub same_peer: bool,
+}
+
+type PowerPermission = std::result::Result<(), &'static str>;
+
+fn authorize_power(
+    action: u8, viewer_power: bool, read_only: bool, service: bool, grant: PowerGrant,
+) -> PowerPermission {
+    use crate::i18n::tr;
+    if action > 1 { return Err(tr("未知的电源操作", "Unknown power action")); }
+    if read_only { return Err(tr("只读会话无法更改电源状态", "Read-only sessions cannot change power state")); }
+    if !cfg!(windows) { return Err(tr("此平台不支持远程电源操作", "Remote power is unsupported on this platform")); }
+    if !service { return Err(tr("远程电源操作需要 Windows 服务", "Remote power requires the Windows service")); }
+    if !viewer_power { return Err(tr("主控端未声明电源能力", "Viewer did not declare power support")); }
+    if !grant.same_peer { return Err(tr("会话已更换或断开", "The session changed or disconnected")); }
+    if !grant.my_device { return Err(tr("仅「我的设备」可执行电源操作", "Only My Devices can change power state")); }
+    if !grant.enabled { return Err(tr("远程关机和重启已关闭", "Remote shutdown and restart are disabled")); }
+    Ok(())
+}
+
+fn service_can_shutdown(service: bool) -> bool {
+    #[cfg(windows)]
+    return crate::power::remote_shutdown_supported(service);
+    #[cfg(not(windows))]
+    { let _ = service; false }
+}
+
+async fn after_power_reply<T>(
+    request_id: u32,
+    power_tx: &mpsc::Sender<(u32, tokio::sync::oneshot::Sender<()>)>,
+    execute: impl FnOnce() -> T,
+) -> anyhow::Result<T> {
+    let (written, wait_written) = tokio::sync::oneshot::channel();
+    power_tx.send((request_id, written)).await?;
+    tokio::time::timeout(Duration::from_secs(3), wait_written).await??;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    Ok(execute())
 }
 
 /// Applies the viewer's input until the control stream ends.
@@ -1966,6 +2022,9 @@ async fn control_loop(
     eligible_parent: Option<&Connection>,
     conn: &Connection,
     allow_privacy: bool,
+    power_grant: &(dyn Fn() -> PowerGrant + Send + Sync),
+    power_tx: &mpsc::Sender<(u32, tokio::sync::oneshot::Sender<()>)>,
+    service: bool,
     read_only: bool,
     lock_keys: bool,
     want_windows: bool,
@@ -2168,6 +2227,7 @@ async fn control_loop(
     let mut input_guard = crate::input_guard::InputGuard::new();
     let mut batch_verdict = crate::input_guard::InputVerdict::Accept;
     let mut last_client_key_req: Option<Instant> = None;
+    let mut viewer_power = false;
     const MIN_CLIENT_KEYFRAME_GAP: Duration = Duration::from_millis(450);
     let result = loop {
         let msg = match read_msg(recv).await {
@@ -2177,6 +2237,52 @@ async fn control_loop(
         let (msg, _ime_seq) = normalize_ime_up(msg);
         // Only a received peer message renews touch liveness, not a local UPDATE.
         *touch_peer_deadline.lock().unwrap() = Instant::now() + TOUCH_PEER_TIMEOUT;
+        // Power has its own deny-by-default authorization and always returns a reply.
+        if let Msg::PowerRequest { action, request_id } = msg {
+            let check = || {
+                let mut grant = power_grant();
+                grant.same_peer &= shared_services && conn.close_reason().is_none()
+                    && !sh.stop.load(Ordering::Acquire) && !crate::goaway::requested();
+                authorize_power(action, viewer_power, read_only, service_can_shutdown(service), grant)
+            };
+            let result = match check() {
+                Err(reason) => Err(reason),
+                Ok(()) => {
+                    log!("remote power: accepted action {action} (request {request_id})");
+                    after_power_reply(request_id, power_tx, || {
+                        #[cfg(windows)]
+                        {
+                            let mut denied = None;
+                            let result = crate::power::remote_shutdown(service, action == 1, || {
+                                if let Err(reason) = check() {
+                                    denied = Some(reason);
+                                    anyhow::bail!("power authorization changed");
+                                }
+                                close_sessions(net::CLOSE_SHUTDOWN);
+                                Ok(())
+                            });
+                            if let Some(reason) = denied { return Err(reason); }
+                            if let Err(e) = result {
+                                log!("remote power: action {action} failed: {e:#}");
+                                return Err(crate::i18n::tr("Windows 拒绝了电源操作", "Windows refused the power action"));
+                            }
+                            crate::goaway::request(net::CLOSE_SHUTDOWN);
+                            log!("remote power: executed action {action} (request {request_id})");
+                            Ok(())
+                        }
+                        #[cfg(not(windows))]
+                        { check() }
+                    }).await.unwrap_or_else(|_| Err(crate::i18n::tr(
+                        "无法发送电源回执", "Could not send the power acknowledgment",
+                    )))
+                }
+            };
+            if let Err(reason) = result {
+                log!("remote power: denied action {action} (request {request_id}): {reason}");
+                let _ = wtx.send(Msg::PowerReply { request_id, accepted: false, reason: reason.into() });
+            }
+            continue;
+        }
         if !host_message_allowed(&msg, read_only, allow_privacy) {
             let error = crate::i18n::tr(
                 "仅「我的设备」的非只读连接可以更改系统设置",
@@ -2231,6 +2337,7 @@ async fn control_loop(
             break Err(crate::monitors::DisplayUnavailable.into());
         }
         match msg {
+            Msg::ViewerCaps { power, .. } => viewer_power |= power,
             Msg::InputTick { ms } => {
                 let recv_ms = guard_epoch.elapsed().as_millis() as u64;
                 batch_verdict = input_guard.check(ms, recv_ms);
