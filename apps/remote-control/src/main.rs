@@ -43,6 +43,8 @@ mod theme;
 include!("desktop_modules.rs");
 #[cfg(linux_desktop)]
 include!("linux/modules.rs");
+#[cfg(any(win_mac_desktop, linux_desktop))]
+mod viewer_unlock;
 #[cfg(linux_desktop)]
 mod clipfiles;
 #[cfg(linux_desktop)]
