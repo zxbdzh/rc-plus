@@ -3,7 +3,10 @@ package com.rc.android
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import android.Manifest
+import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
@@ -19,13 +22,20 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.EditText
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
+import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.withResumed
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExperimentalAnimationApi
@@ -59,7 +69,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -86,6 +95,7 @@ import com.rc.android.model.SessionPhase
 import com.rc.android.model.ThemeMode
 import com.rc.android.model.backLeavesAtOnce
 import com.rc.android.state.RcViewModel
+import com.rc.android.state.UnlockAttempt
 import com.rc.android.ui.CreateVirtualDisplayOverlay
 import com.rc.android.ui.DevicesScreen
 import com.rc.android.ui.FileReceiveConsent
@@ -97,6 +107,7 @@ import com.rc.android.ui.IncomingTextBanner
 import com.rc.android.ui.QrScannerScreen
 import com.rc.android.ui.ReleaseNotesOverlay
 import com.rc.android.ui.TextPreviewSheet
+import com.rc.android.ui.UnlockPowerDialogs
 import com.rc.android.update.ReleaseNotesPayload
 import com.rc.android.update.ReleaseNotesStore
 import com.rc.android.ui.RcTheme
@@ -106,7 +117,7 @@ import com.rc.android.ui.SettingsScreen
 import com.rc.android.ui.liquidPress
 import com.rc.android.ui.resolveRcStrings
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val vm: RcViewModel by viewModels()
     private var invalidateImeInteraction: (() -> Unit)? = null
     private val gameMouse by lazy { GameMouseCapture(vm) }
@@ -114,6 +125,87 @@ class MainActivity : ComponentActivity() {
     private var lostWindowFocus = false
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private var unlockAuthentication: UnlockAttempt? = null
+    private var unlockBiometricPrompt: BiometricPrompt? = null
+    private val unlockCredentialResult = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val attempt = unlockAuthentication ?: return@registerForActivityResult
+        finishUnlockAuthentication(attempt, it.resultCode == RESULT_OK)
+    }
+
+    private fun finishUnlockAuthentication(attempt: UnlockAttempt, success: Boolean) {
+        if (unlockAuthentication !== attempt) return
+        unlockBiometricPrompt = null
+        if (!success) {
+            unlockAuthentication = null
+            vm.unlockPower.cancel(attempt)
+            return
+        }
+        lifecycleScope.launch {
+            // A lock-screen activity can return its result before this Activity resumes.
+            lifecycle.withResumed {
+                if (unlockAuthentication === attempt) {
+                    unlockAuthentication = null
+                    vm.unlockPower.authenticated(attempt)
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION") // API 29 cannot combine strong biometrics and device credentials.
+    private fun authenticateUnlock(attempt: UnlockAttempt, secret: ByteArray?) {
+        if (unlockAuthentication != null || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            secret?.fill(0)
+            vm.unlockPower.cancel(attempt)
+            return
+        }
+        if (!vm.unlockPower.beginAuthentication(attempt, secret)) return
+        unlockAuthentication = attempt
+        val s = resolveRcStrings(vm.ui.value.appLanguage)
+        val title = if (s.isEn) "Verify to unlock the remote PC" else "验证身份以解锁远程电脑"
+        val credentialLabel = if (s.isEn) "Use screen lock" else "使用手机锁屏密码"
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        fun launchCredential() {
+            unlockBiometricPrompt = null
+            val intent = keyguard?.createConfirmDeviceCredentialIntent(title, null)
+            if (intent != null) {
+                try {
+                    unlockCredentialResult.launch(intent)
+                    return
+                } catch (_: ActivityNotFoundException) {
+                    // A missing system credential activity must not authorize unlock.
+                }
+            }
+            finishUnlockAuthentication(attempt, false)
+        }
+        if (Build.VERSION.SDK_INT == 29 &&
+            BiometricManager.from(this).canAuthenticate(BIOMETRIC_STRONG) != BiometricManager.BIOMETRIC_SUCCESS
+        ) {
+            launchCredential()
+            return
+        }
+        val promptInfo = BiometricPrompt.PromptInfo.Builder().setTitle(title)
+        if (Build.VERSION.SDK_INT >= 30) {
+            promptInfo.setAllowedAuthenticators(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)
+        } else {
+            promptInfo.setAllowedAuthenticators(BIOMETRIC_STRONG)
+                .setNegativeButtonText(if (keyguard?.isDeviceSecure == true) credentialLabel else s.cancel)
+        }
+        val prompt = BiometricPrompt(this, mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                finishUnlockAuthentication(attempt, true)
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                if (unlockAuthentication !== attempt) return
+                if (Build.VERSION.SDK_INT == 29 && errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                    keyguard?.isDeviceSecure == true
+                ) launchCredential() else finishUnlockAuthentication(attempt, false)
+            }
+        })
+        unlockBiometricPrompt = prompt
+        prompt.authenticate(promptInfo.build())
+    }
 
     @OptIn(ExperimentalAnimationApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -508,6 +600,10 @@ class MainActivity : ComponentActivity() {
                                     onToggleRememberMonitorDpi = vm::toggleRememberMonitorDpi,
                                     onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
                                     onTogglePrivacyScreen = { vm.togglePrivacyScreen() },
+                                    onAskPower = { action ->
+                                        fullscreenMenuOpen = false
+                                        vm.askPower(action)
+                                    },
                                     onToggleAutoPrivacy = { vm.toggleAutoPrivacy() },
                                     onToggleLockOnDisconnect = { vm.toggleLockOnDisconnect() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
@@ -710,6 +806,8 @@ class MainActivity : ComponentActivity() {
                         onDismiss = { vm.textPreview.value = null },
                     )
 
+                    UnlockPowerDialogs(vm.unlockPower, state.activeDevice?.name.orEmpty(), ::authenticateUnlock)
+
                     // Floating Liquid Glass Toast
                     AnimatedVisibility(
                         visible = state.toastMessage != null,
@@ -763,6 +861,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        unlockAuthentication?.let(vm.unlockPower::cancel)
+        unlockAuthentication = null
+        unlockBiometricPrompt?.cancelAuthentication()
         vm.askNotificationPermission = null
         super.onDestroy()
     }

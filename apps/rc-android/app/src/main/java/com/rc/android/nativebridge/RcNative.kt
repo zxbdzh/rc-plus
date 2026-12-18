@@ -34,6 +34,9 @@ interface NativeCallback {
     fun onTouchCapability(sessionToken: Long, supported: Boolean)
     /** The host is a Mac: the session shows the Mac keyboard, shortcuts and controls. */
     fun onHostMac(sessionToken: Long, mac: Boolean)
+    fun onUnlockOffer(sessionToken: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray)
+    fun onUnlockResult(sessionToken: Long, nonce: ByteArray, status: Int)
+    fun onPowerReply(sessionToken: Long, requestId: Int, accepted: Boolean, reason: String)
     fun onVdriverStatus(sessionToken: Long, status: Int, error: String)
     fun onVdisplayError(sessionToken: Long, message: String)
     fun onGamepadRumble(sessionToken: Long, slot: Int, largeMotor: Int, smallMotor: Int)
@@ -107,6 +110,11 @@ object RcNative {
     external fun nativeInstallVirtualDisplayDriver()
     external fun nativeInstallGamepadDriver()
     external fun nativeSetPrivacyScreen(on: Boolean)
+    external fun nativeSetViewerCaps(unlock: Boolean, power: Boolean)
+    external fun nativeUnlockEndpoint(sessionToken: Long, binding: ByteArray): String
+    external fun nativePowerBinding(sessionToken: Long): ByteArray?
+    external fun nativeSubmitUnlock(sessionToken: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray, secret: ByteArray): Boolean
+    external fun nativeRequestPower(sessionToken: Long, binding: ByteArray, action: Int, requestId: Int): Boolean
     external fun nativeSetAutoPrivacy(idHex: String, sessionToken: Long, on: Boolean)
     external fun nativeSetLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean)
     external fun nativeSendLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean)

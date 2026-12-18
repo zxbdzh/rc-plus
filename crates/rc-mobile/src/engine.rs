@@ -6,7 +6,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -618,6 +618,12 @@ struct DesktopCallback {
     ui: Arc<dyn Callback>,
     activity: watch::Sender<Option<Desktop>>,
     generation: u64,
+    inner: Weak<Inner>,
+    viewer_caps: (bool, bool),
+}
+
+fn binding_matches(session: &ActiveSession, binding: &[u8]) -> bool {
+    session.session_binding().is_ok_and(|current| current.as_slice() == binding)
 }
 
 impl DesktopCallback {
@@ -656,11 +662,44 @@ impl Callback for DesktopCallback {
         self.ui.on_route_changed(token, relay_only);
     }
 
+    fn on_stream_info(&self, token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.with_session(token, |s| {
+                if s.generation == self.generation {
+                    s.set_viewer_caps(self.viewer_caps.0, self.viewer_caps.1);
+                }
+            });
+        }
+        self.ui.on_stream_info(token, width, height, encoder, fps, max_kbps);
+    }
+
+    fn on_ime_target(&self, token: u64, seq: u32, field: u32) {
+        // The viewer emits this reset before a same-token transport takeover. A
+        // new link must not negotiate caps while a command for the old link is being sent.
+        if seq == 0 && field == 0 && let Some(inner) = self.inner.upgrade() {
+            inner.with_session(token, |s| {
+                if s.generation == self.generation {
+                    s.set_viewer_caps(false, false);
+                }
+            });
+        }
+        self.ui.on_ime_target(token, seq, field);
+    }
+
+    fn on_unlock_offer(&self, token: u64, nonce: &[u8], recipient: &[u8], account: &[u8], binding: &[u8]) {
+        let Some(inner) = self.inner.upgrade() else { return };
+        let valid = inner.with_session(token, |s| {
+            s.generation == self.generation && binding_matches(s, binding)
+        });
+        if valid == Some(true) {
+            self.ui.on_unlock_offer(token, nonce, recipient, account, binding);
+        }
+    }
+
     forward_ui! {
         on_devices_updated(devices_json: &str);
         on_file_pending(json: &str);
         on_file_transfers_updated(json: &str);
-        on_stream_info(session_token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32);
         on_monitors(session_token: u64, monitors_json: &str, current_index: i32);
         on_windows(session_token: u64, windows_json: &str);
         on_app_icon(session_token: u64, app_key: &str, png: &[u8]);
@@ -671,7 +710,8 @@ impl Callback for DesktopCallback {
         on_cursor_use(session_token: u64, id: i32);
         on_cursor_hidden(session_token: u64);
         on_cursor_meta(session_token: u64, kind: i32);
-        on_ime_target(token: u64, seq: u32, field: u32);
+        on_unlock_result(token: u64, nonce: &[u8], status: u8);
+        on_power_reply(token: u64, request_id: u32, accepted: bool, reason: &str);
         on_cursor_pos(session_token: u64, visible: bool, x: i32, y: i32);
         on_relative_mouse(session_token: u64, active: bool);
         on_touch_capability(token: u64, supported: bool);
@@ -712,6 +752,7 @@ struct Inner {
     last_lan_ifaces: Mutex<Option<Vec<(Ipv4Addr, u8)>>>,
     session: Mutex<Option<ActiveSession>>,
     session_gen: AtomicU64,
+    viewer_caps: Mutex<(bool, bool)>,
     display_save_revision: AtomicU64,
     confirmed_display_writes: Mutex<BTreeMap<String, (u64, String)>>,
     known_virtual_ids: Mutex<HashSet<String>>,
@@ -735,6 +776,12 @@ struct Inner {
 }
 
 impl Inner {
+    fn with_session<T>(&self, token: u64, f: impl FnOnce(&ActiveSession) -> T) -> Option<T> {
+        self.session.lock().unwrap().as_ref()
+            .filter(|s| token != 0 && s.token == token && s.generation == self.session_gen.load(Ordering::SeqCst))
+            .map(f)
+    }
+
     fn is_background(&self) -> bool {
         *self.bg_tx.borrow()
     }
@@ -917,6 +964,7 @@ impl Engine {
             last_lan_ifaces: Mutex::new(None),
             session: Mutex::new(None),
             session_gen: AtomicU64::new(0),
+            viewer_caps: Mutex::default(),
             display_save_revision: AtomicU64::new(0),
             confirmed_display_writes: Mutex::new(BTreeMap::new()),
             known_virtual_ids: Mutex::new(HashSet::new()),
@@ -1621,6 +1669,9 @@ impl Engine {
             net,
             Arc::new(DesktopCallback {
                 ui: self.inner.cb.clone(), activity: self.inner.desktop.clone(), generation,
+                inner: Arc::downgrade(&self.inner),
+                // Mobile desktop connections request a writable session (VdisplayHello).
+                viewer_caps: *self.inner.viewer_caps.lock().unwrap(),
             }),
             watch_windows,
             session_token,
@@ -1647,6 +1698,39 @@ impl Engine {
             let _ = ready_tx.send(());
         });
         Ok(())
+    }
+
+    pub fn set_viewer_caps(&self, unlock: bool, power: bool) {
+        *self.inner.viewer_caps.lock().unwrap() = (unlock, power);
+    }
+
+    pub fn unlock_endpoint(&self, token: u64, binding: &[u8]) -> Option<String> {
+        self.inner.with_session(token, |s| {
+            (s.host_supports_unlock() && binding_matches(s, binding)).then(|| s.target.to_string())
+        }).flatten()
+    }
+
+    pub fn power_binding(&self, token: u64) -> Option<[u8; 32]> {
+        self.inner.with_session(token, |s| {
+            s.host_supports_power().then(|| s.session_binding().ok()).flatten()
+        }).flatten()
+    }
+
+    pub fn submit_unlock(&self, token: u64, nonce: Vec<u8>, recipient: &[u8], account: &[u8], binding: &[u8], secret: Vec<u8>) -> Result<()> {
+        let secret = zeroize::Zeroizing::new(secret);
+        self.inner.with_session(token, |s| {
+            anyhow::ensure!(binding_matches(s, binding), "session binding changed");
+            let transcript = rc_unlock::transcript(&nonce, recipient, account, binding);
+            let (enc, ciphertext) = rc_unlock::seal(recipient, &transcript, &secret)?;
+            s.send_unlock_submit(nonce, enc, ciphertext)
+        }).unwrap_or_else(|| Err(anyhow!("session disconnected")))
+    }
+
+    pub fn request_power(&self, token: u64, binding: &[u8], action: u8, request_id: u32) -> Result<()> {
+        self.inner.with_session(token, |s| {
+            anyhow::ensure!(binding_matches(s, binding), "session binding changed");
+            s.send_power_request(action, request_id)
+        }).unwrap_or_else(|| Err(anyhow!("session disconnected")))
     }
 
     pub fn set_relay_only(&self, relay_only: bool) {
@@ -4423,7 +4507,10 @@ mod keep_tests {
     async fn desktop_route_gates_scans_and_release_wakes_other_peers() {
         let dir = std::env::temp_dir().join(format!("rc-desktop-gate-{}", SecretKey::generate().public()));
         let inner = offline_inner(&dir);
-        let cb = DesktopCallback { ui: inner.cb.clone(), activity: inner.desktop.clone(), generation: 7 };
+        let cb = DesktopCallback {
+            ui: inner.cb.clone(), activity: inner.desktop.clone(), generation: 7,
+            inner: Arc::downgrade(&inner), viewer_caps: (false, false),
+        };
         let target = inner.me;
         let other = SecretKey::generate().public();
         let mut rx = inner.desktop.subscribe();
@@ -4853,6 +4940,7 @@ mod keep_tests {
             broadcasts: Mutex::new(Vec::new()),
             session: Mutex::new(None),
             session_gen: AtomicU64::new(0),
+            viewer_caps: Mutex::default(),
             display_save_revision: AtomicU64::new(0),
             confirmed_display_writes: Mutex::new(BTreeMap::new()),
             known_virtual_ids: Mutex::new(HashSet::new()),
@@ -5015,6 +5103,7 @@ mod keep_tests {
             broadcasts: Mutex::new(Vec::new()),
             session: Mutex::new(None),
             session_gen: AtomicU64::new(0),
+            viewer_caps: Mutex::default(),
             known_virtual_ids: Mutex::new(HashSet::new()),
             pending_vdisplay: Mutex::new(None),
             display_save_revision: AtomicU64::new(0),

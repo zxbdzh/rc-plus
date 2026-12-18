@@ -9,9 +9,9 @@ use std::{
 
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JClass, JMethodID, JObject, JString, JValue},
+    objects::{GlobalRef, JByteArray, JClass, JMethodID, JObject, JString, JValue},
     signature::{Primitive, ReturnType},
-    sys::{jboolean, jint, jlong, jstring},
+    sys::{jboolean, jbyteArray, jint, jlong, jstring},
 };
 
 use rc_mobile::{
@@ -450,6 +450,41 @@ impl Callback for JniCallback {
                     "(JLjava/lang/String;)V",
                     &[JValue::Long(token as jlong), JValue::Object(&msg)],
                 );
+            }
+        });
+    }
+
+    fn on_unlock_offer(&self, token: u64, nonce: &[u8], recipient: &[u8], account: &[u8], binding: &[u8]) {
+        self.with_env(|env, obj| {
+            if let (Ok(nonce), Ok(recipient), Ok(account), Ok(binding)) = (
+                env.byte_array_from_slice(nonce), env.byte_array_from_slice(recipient),
+                env.byte_array_from_slice(account), env.byte_array_from_slice(binding),
+            ) {
+                let _ = env.call_method(obj, "onUnlockOffer", "(J[B[B[B[B)V", &[
+                    JValue::Long(token as jlong), JValue::Object(&nonce), JValue::Object(&recipient),
+                    JValue::Object(&account), JValue::Object(&binding),
+                ]);
+            }
+        });
+    }
+
+    fn on_unlock_result(&self, token: u64, nonce: &[u8], status: u8) {
+        self.with_env(|env, obj| {
+            if let Ok(nonce) = env.byte_array_from_slice(nonce) {
+                let _ = env.call_method(obj, "onUnlockResult", "(J[BI)V", &[
+                    JValue::Long(token as jlong), JValue::Object(&nonce), JValue::Int(i32::from(status)),
+                ]);
+            }
+        });
+    }
+
+    fn on_power_reply(&self, token: u64, request_id: u32, accepted: bool, reason: &str) {
+        self.with_env(|env, obj| {
+            if let Ok(reason) = env.new_string(reason) {
+                let _ = env.call_method(obj, "onPowerReply", "(JIZLjava/lang/String;)V", &[
+                    JValue::Long(token as jlong), JValue::Int(request_id as jint),
+                    JValue::Bool(accepted.into()), JValue::Object(&reason),
+                ]);
             }
         });
     }
@@ -1314,6 +1349,58 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInstallGa
     if let Some(eng) = get_engine() {
         eng.install_gamepad_driver();
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetViewerCaps(
+    _env: JNIEnv<'_>, _cls: JClass<'_>, unlock: jboolean, power: jboolean,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_viewer_caps(unlock != 0, power != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeUnlockEndpoint(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, token: jlong, binding: JByteArray<'_>,
+) -> jstring {
+    let endpoint = get_engine().and_then(|eng| {
+        eng.unlock_endpoint(token as u64, &env.convert_byte_array(&binding).ok()?)
+    });
+    to_jstring(&mut env, endpoint.as_deref().unwrap_or_default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativePowerBinding(
+    env: JNIEnv<'_>, _cls: JClass<'_>, token: jlong,
+) -> jbyteArray {
+    get_engine().and_then(|eng| eng.power_binding(token as u64))
+        .and_then(|binding| env.byte_array_from_slice(&binding).ok())
+        .map_or(std::ptr::null_mut(), JByteArray::into_raw)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSubmitUnlock(
+    env: JNIEnv<'_>, _cls: JClass<'_>, token: jlong, nonce: JByteArray<'_>, recipient: JByteArray<'_>,
+    account: JByteArray<'_>, binding: JByteArray<'_>, secret: JByteArray<'_>,
+) -> jboolean {
+    let Some(eng) = get_engine() else { return 0 };
+    let (Ok(nonce), Ok(recipient), Ok(account), Ok(binding), Ok(secret)) = (
+        env.convert_byte_array(&nonce), env.convert_byte_array(&recipient),
+        env.convert_byte_array(&account), env.convert_byte_array(&binding), env.convert_byte_array(&secret),
+    ) else { return 0 };
+    let sent = eng.submit_unlock(token as u64, nonce, &recipient, &account, &binding, secret).is_ok();
+    sent.into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRequestPower(
+    env: JNIEnv<'_>, _cls: JClass<'_>, token: jlong, binding: JByteArray<'_>, action: jint, request_id: jint,
+) -> jboolean {
+    let (Some(eng), Ok(binding), Ok(action)) = (get_engine(), env.convert_byte_array(&binding), u8::try_from(action)) else {
+        return 0;
+    };
+    eng.request_power(token as u64, &binding, action, request_id as u32).is_ok().into()
 }
 
 #[unsafe(no_mangle)]

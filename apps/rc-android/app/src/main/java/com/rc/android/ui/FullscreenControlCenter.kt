@@ -180,6 +180,7 @@ internal fun FullscreenControlCenterPopover(
     onToggleAutoPrivacy: () -> Unit,
     onToggleLockOnDisconnect: () -> Unit,
     onSendCtrlAltDel: () -> Unit,
+    onAskPower: (Int) -> Unit,
     onDisconnect: () -> Unit,
     edgeAutoHide: Boolean,
     onToggleEdgeAutoHide: (Boolean) -> Unit,
@@ -341,6 +342,7 @@ internal fun FullscreenControlCenterPopover(
                         onToggleAutoPrivacy = onToggleAutoPrivacy,
                         onToggleLockOnDisconnect = onToggleLockOnDisconnect,
                         onSendCtrlAltDel = onSendCtrlAltDel,
+                        onAskPower = onAskPower,
                         onDisconnect = onDisconnect,
                         onShowToast = onShowToast,
                     )
@@ -1139,6 +1141,7 @@ private fun ControlCenterSecurityPage(
     onToggleAutoPrivacy: () -> Unit,
     onToggleLockOnDisconnect: () -> Unit,
     onSendCtrlAltDel: () -> Unit,
+    onAskPower: (Int) -> Unit,
     onDisconnect: () -> Unit,
     onShowToast: (String) -> Unit,
 ) {
@@ -1206,6 +1209,12 @@ private fun ControlCenterSecurityPage(
                 trailingText = s.fsSecurityScreenHint,
                 onClick = onSendCtrlAltDel,
             )
+        }
+        if (state.hostSupportsPower && state.sessionPhase == SessionPhase.Connected) {
+            for (action in 0..1) {
+                Spacer(modifier = Modifier.height(6.dp))
+                P2ActionRow(title = powerActionLabel(action, s.isEn), danger = true) { onAskPower(action) }
+            }
         }
         Spacer(modifier = Modifier.height(6.dp))
         P2ActionRow(

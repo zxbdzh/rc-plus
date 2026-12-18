@@ -5021,11 +5021,13 @@ dependencies = [
  "rc-proto",
  "rc-relay",
  "rc-stream",
+ "rc-unlock",
  "rc-viewer",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

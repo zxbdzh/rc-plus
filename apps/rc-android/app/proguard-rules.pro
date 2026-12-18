@@ -24,6 +24,9 @@
     public void onRelativeMouse(long, boolean);
     public void onTouchCapability(long, boolean);
     public void onHostMac(long, boolean);
+    public void onUnlockOffer(long, byte[], byte[], byte[], byte[]);
+    public void onUnlockResult(long, byte[], int);
+    public void onPowerReply(long, int, boolean, java.lang.String);
     public void onVdriverStatus(long, int, java.lang.String);
     public void onVdisplayError(long, java.lang.String);
     public void onGamepadRumble(long, int, int, int);

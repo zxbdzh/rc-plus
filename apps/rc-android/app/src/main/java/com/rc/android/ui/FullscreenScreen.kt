@@ -252,6 +252,7 @@ fun FullscreenScreen(
     onToggleRememberMonitorDpi: () -> Unit = {},
     onInstallVirtualDisplayDriver: () -> Unit,
     onTogglePrivacyScreen: () -> Unit = {},
+    onAskPower: (Int) -> Unit = {},
     onToggleAutoPrivacy: () -> Unit = {},
     onToggleLockOnDisconnect: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
@@ -1964,6 +1965,7 @@ fun FullscreenScreen(
                 onExportKbmShareCode = onExportKbmShareCode,
                 onImportKbmShareCode = onImportKbmShareCode,
                 onTogglePrivacyScreen = onTogglePrivacyScreen,
+                onAskPower = onAskPower,
                 onToggleAutoPrivacy = onToggleAutoPrivacy,
                 onToggleLockOnDisconnect = onToggleLockOnDisconnect,
                 onSendCtrlAltDel = if (state.hostMac) {
