@@ -39,7 +39,7 @@
 ### 日常调试（默认）
 
 ```bash
-# Windows：快速类型检查 / 单元测试 / 调试构建（在 tools/remote-control 目录下）
+# Windows：快速类型检查 / 单元测试 / 调试构建（在仓库根目录下）
 cargo check -p remote-control
 cargo test -p rc-ident -p rc-proto -p rc-stream -p remote-control
 cargo build -p remote-control
