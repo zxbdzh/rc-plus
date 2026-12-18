@@ -55,7 +55,7 @@
 
 1. 被控端探测到控制台会话已锁（`desktop::lock_screen_shown()`），且主控端已声明解锁能力、该设备已开解锁授权位 → 发 `offer`：一次性 X25519 接收公钥、nonce、账号 SID、会话绑定。
 2. 主控端核对会话绑定与本端一致（连接已由 iroh 双向认证，绑定取自 TLS exporter，offer 不另加身份签名）→ 弹本机验证（见 §7）→ 取出密码 → HPKE 封装 → 发 `submit`。
-3. 被控端校验 nonce、有效期、会话绑定仍一致，解密后写入共享内存（ACL：SYSTEM + 控制台用户），置命名事件。
+3. 被控端校验 nonce、有效期、会话绑定仍一致，解密后写入共享内存（数据访问仅 SYSTEM；控制台用户 ACE 若保留只能是 read-control 元数据），置命名事件。
 4. LogonUI 内的 Credential Provider 认领请求，`CredProtectW` 包裹密码，打包 `KERB_INTERACTIVE_UNLOCK_LOGON` 交给 Negotiate 包；被控端回 `result`：`accepted` / `rejected` / `expired`。
 5. `rejected` / `expired`：主控端提示原因、删除已存密码，保留远端键鼠让用户自己在锁屏界面重试。
 
@@ -63,6 +63,8 @@
 
 - 只读会话一律拒绝解锁与电源动作。
 - 共享内存与事件都用 `Local\` 命名空间（按会话隔离）。
+- 共享内存不给控制台用户数据权限：`CRYPTPROTECTMEMORY_CROSS_PROCESS` 下任何能读到密文的进程都能解，终端对端就是以该用户身份运行的。
+- 交接只在服务模式（SYSTEM）提供；非服务模式不提供解锁。
 - 密码在被控端只存在于内存与共享内存，消费后立即清零；有效期 10 秒级，超时即作废。
 - Credential Provider 校验 LogonUI 进程号、共享内存属主 SID、账号 SID、nonce，防止串进程与重放。
 
