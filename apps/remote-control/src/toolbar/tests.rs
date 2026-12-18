@@ -379,6 +379,7 @@ fn test_look() -> Look {
         audio_enabled: true,
         audio_mute_host: false,
         host_mac: false,
+        power_supported: false,
     }
 }
 
@@ -461,6 +462,24 @@ fn more_menu_exposes_privacy_and_lock_on_disconnect() {
     assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
     assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::ToggleLockOnDisconnect)));
     assert!(hits_denied.iter().any(|(a, _)| matches!(a, MonAction::MoreOpenGuide)));
+}
+
+#[test]
+fn more_menu_shows_power_actions_only_in_supported_writable_sessions() {
+    use crate::view::power::PowerAction;
+    let st = test_state();
+    let mut look = test_look();
+    for (input, supported, mac) in [
+        (true, false, false), (false, true, false), (true, true, false), (true, false, true),
+    ] {
+        look.input = input;
+        look.power_supported = supported;
+        look.host_mac = mac;
+        let hits = paint_hits(&more_menu_layout(&|v| v, &st, &look, &PAL_DARK), &st);
+        for action in [PowerAction::Shutdown, PowerAction::Restart] {
+            assert_eq!(hits.iter().any(|(a, _)| *a == MonAction::MorePower(action)), input && supported);
+        }
+    }
 }
 
 #[test]

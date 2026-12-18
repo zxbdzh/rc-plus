@@ -54,6 +54,7 @@ pub(super) fn spawn_ctrl_read(
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
     pause_route: Option<(Endpoint, Connection)>,
     input: bool,
+    power: Arc<power::PowerConnection>,
 ) -> (AbortHandle, Arc<AtomicBool>, Arc<Mutex<DpiRestore>>) {
     let device = input.then(crate::quality::current_device_id).flatten();
     let dpi = Arc::new(Mutex::new(DpiRestore { device, seen: HashSet::new(), early: Some(Vec::new()) }));
@@ -70,6 +71,7 @@ pub(super) fn spawn_ctrl_read(
     });
     let task = rt.spawn(async move {
         let mut missing_pin = None;
+        let mut power_caps_sent = false;
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();
             // A reopened capture can have the same size on another desktop.
@@ -82,6 +84,7 @@ pub(super) fn spawn_ctrl_read(
             match m {
                 Msg::LockKeysReady => ack.store(true, Ordering::Release),
                 Msg::Info { width, height, encoder, streaming: s } => {
+                    power.info(input && s.power_supported, &mut power_caps_sent);
                     HOST_POPOUTS.store(s.detached_display_supported, Ordering::Release);
                     HOST_PRIVATE_SWITCH.store(s.private_primary_switch, Ordering::Release);
                     log!(
@@ -93,6 +96,7 @@ pub(super) fn spawn_ctrl_read(
                     crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
+                Msg::PowerReply { request_id, accepted, reason } => power.reply(request_id, accepted, reason),
                 Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),
                 Msg::Waiting => {
                     sh.waiting.store(true, Ordering::SeqCst);
@@ -245,6 +249,7 @@ pub(super) fn spawn_ctrl_read(
                 _ => {}
             }
         }
+        power.stream_ended();
     })
     .abort_handle();
     (task, lock_keys, dpi)

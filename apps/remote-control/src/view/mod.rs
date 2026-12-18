@@ -49,6 +49,7 @@ mod render;
 
 mod connection;
 mod control;
+pub(crate) mod power;
 #[cfg(windows)]
 mod decode;
 mod session;

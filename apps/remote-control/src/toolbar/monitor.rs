@@ -1528,6 +1528,22 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
         });
         y += rh;
     }
+    if look.input && look.power_supported {
+        use crate::view::power::PowerAction;
+        for action in [PowerAction::Shutdown, PowerAction::Restart] {
+            elems.push(MonElem::Button {
+                r: rect(pad, y, w - pad, y + rh),
+                radius: px(8),
+                text: action.label().into(),
+                action: MonAction::MorePower(action),
+                style: BtnStyle::Danger,
+                active: false,
+                disabled: false,
+                font: MonFont::Regular,
+            });
+            y += rh;
+        }
+    }
     MonLayout { size: (w, y + pad), radius: px(12), elems }
 }
 

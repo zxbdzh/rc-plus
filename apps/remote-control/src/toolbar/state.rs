@@ -407,6 +407,7 @@ pub(super) enum MonAction {
     ToggleRememberVdisplays,
     MoreGameMouse,
     MoreSendSas,
+    MorePower(crate::view::power::PowerAction),
     MoreTerminal,
     MoreOpenGuide,
     MoreBackFromGuide,
@@ -492,6 +493,7 @@ pub(super) struct Look {
     pub(super) audio_mute_host: bool,
     /// The host is a Mac: its own menus (`mac_host`).
     pub(super) host_mac: bool,
+    pub(super) power_supported: bool,
 }
 
 pub(super) fn look() -> Look {
@@ -533,6 +535,7 @@ pub(super) fn look() -> Look {
         audio_enabled: audio::config::viewer_enabled(),
         audio_mute_host: audio::config::host_muted(),
         host_mac: quality::host_mac(),
+        power_supported: crate::view::power::is_supported(),
     }
 }
 

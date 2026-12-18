@@ -30,6 +30,7 @@ fn terminal_close_code(reason: &ConnectionError) -> Option<u32> {
                 | net::CLOSE_LOCKED
                 | net::CLOSE_DISCONNECTED
                 | net::CLOSE_STOPPED
+                | net::CLOSE_SHUTDOWN
                 | net::CLOSE_TAKEN_OVER
                 | crate::proto::CLOSE_DISPLAY_UNAVAILABLE
                 | crate::proto::CLOSE_CAPTURE_FAILED
@@ -165,7 +166,7 @@ pub(super) fn run_connected(
             }
         }
     });
-    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Option<(SendStream, bool)>>();
+    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Option<(SendStream, bool, mpsc::UnboundedReceiver<Msg>)>>();
     rt.spawn(async move {
         // Coalesce high-polling-rate mouse moves (e.g. 500–1000 Hz gaming mice)
         // to ~125 Hz during continuous motion while sending the first move
@@ -174,6 +175,7 @@ pub(super) fn run_connected(
         // uplink floods and Windows 11 Explorer/WebView2 drag stutter.
         const MOUSE_PACE: Duration = Duration::from_millis(8);
         let mut current: Option<SendStream> = None;
+        let mut power_rx: Option<mpsc::UnboundedReceiver<Msg>> = None;
         let mut batch: Vec<StampedMsg> = Vec::with_capacity(16);
         let mut wire: Vec<u8> = Vec::with_capacity(256);
         let mut pending_move: Option<(u16, u16, Option<u32>)> = None;
@@ -182,7 +184,8 @@ pub(super) fn run_connected(
             tokio::select! {
                 biased;
                 w = writer_rx.recv() => match w {
-                    Some(Some((mut stream, lock_keys))) => {
+                    Some(Some((mut stream, lock_keys, new_power_rx))) => {
+                        power_rx = None;
                         window::enable_lock_keys(false);
                         pending_move = None;
                         last_move_sent = None;
@@ -205,6 +208,7 @@ pub(super) fn run_connected(
                             }
                         }
                         current = Some(stream);
+                        power_rx = Some(new_power_rx);
                         window::enable_lock_keys(lock_keys);
                     }
                     Some(None) => {
@@ -212,9 +216,22 @@ pub(super) fn run_connected(
                         pending_move = None;
                         last_move_sent = None;
                         current = None;
+                        power_rx = None;
                     }
                     None => break,
                 },
+                msg = async { power_rx.as_mut().unwrap().recv().await }, if power_rx.is_some() => {
+                    if let (Some(msg), Some(stream)) = (msg, current.as_mut()) {
+                        if stream.write_all(&msg.encode()).await.is_err() {
+                            window::enable_lock_keys(false);
+                            current = None;
+                            pending_move = None;
+                            power_rx = None;
+                        }
+                    } else {
+                        power_rx = None;
+                    }
+                }
                 m = ctrl_rx.recv() => {
                     let Some(first) = m else { break };
                     batch.clear();
@@ -266,6 +283,7 @@ pub(super) fn run_connected(
                             window::enable_lock_keys(false);
                             current = None;
                             pending_move = None;
+                            power_rx = None;
                         }
                     } else {
                         batch.clear();
@@ -288,6 +306,7 @@ pub(super) fn run_connected(
                             if s.write_all(&wire).await.is_err() {
                                 window::enable_lock_keys(false);
                                 current = None;
+                                power_rx = None;
                             }
                         }
                     }
@@ -416,7 +435,8 @@ pub(super) fn run_connected(
                     primary.then(|| audio_tx.clone()),
                 ))
                 .abort_handle();
-            let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn), !a.view_only);
+            let (power, power_rx) = power::PowerConnection::new();
+            let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn), !a.view_only, power.clone());
             if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
                 rt.spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));
             }
@@ -462,7 +482,8 @@ pub(super) fn run_connected(
                 Ok((w, h, enc)) => {
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
-                    let _ = writer_tx.send(Some((send, lock_keys.load(Ordering::Acquire))));
+                    let _ = writer_tx.send(Some((send, lock_keys.load(Ordering::Acquire), power_rx)));
+                    power::set_active(Some(power));
                     dpi.lock().unwrap().connected(&sh.ctrl);
                     if window::privacy_allowed() && !window::detached() {
                         let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
@@ -639,6 +660,7 @@ pub(super) fn run_connected(
                             vec![],
                             true,
                         );
+                        power::set_active(None);
                         let _ = writer_tx.send(None);
                         read_handle.abort();
                         video_handle.abort();
@@ -661,6 +683,7 @@ pub(super) fn run_connected(
                         *sh.active_ep.lock().unwrap() = route.ep.clone();
                     }
                     Err(reason) => {
+                        power::set_active(None);
                         window::game_mouse::connected(false);
                         let silent = sh.silent.load(Ordering::SeqCst);
                         let leaving = sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed);
@@ -862,7 +885,8 @@ pub(super) fn run_connected(
                         primary.then(|| audio_tx.clone()),
                     ))
                     .abort_handle();
-                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn), !view_only);
+                    let (power, power_rx) = power::PowerConnection::new();
+                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn), !view_only, power.clone());
                     if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&new_conn) {
                         tokio::spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));
                     }
@@ -916,7 +940,7 @@ pub(super) fn run_connected(
                             frames.wake();
                         }
                         let running = new_video.take().unwrap_or_else(start_video);
-                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), dpi, first_video));
+                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), dpi, first_video, power, power_rx));
                         break;
                     }
                     new_read.abort();
@@ -947,7 +971,7 @@ pub(super) fn run_connected(
                     }
                     return;
                 }
-                let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys, dpi, first_video)) = reconnected else {
+                let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys, dpi, first_video, power, power_rx)) = reconnected else {
                     if !sh.quit.load(Ordering::Relaxed) && !wstate.closed.load(Ordering::Relaxed) {
                         log!("reconnect timed out after {} s", REJOIN_FOR.as_secs());
                         status(&format!("closed\t{}", tr("重连超时", "Reconnect timed out")));
@@ -962,7 +986,8 @@ pub(super) fn run_connected(
                 log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", net::path_label(k));
                 audio_reset.store(true, Ordering::Release);
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
-                let _ = writer_tx.send(Some((new_send, lock_keys)));
+                let _ = writer_tx.send(Some((new_send, lock_keys, power_rx)));
+                power::set_active(Some(power));
                 dpi.lock().unwrap().connected(&sh.ctrl);
                 if window::privacy_allowed() && !window::detached() {
                     let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
@@ -1231,8 +1256,9 @@ mod tests {
         ] {
             assert_eq!(rejoin_for(&app_close(code), false), None, "code {code}");
         }
-        for code in [net::CLOSE_DENIED, net::CLOSE_BUSY, net::CLOSE_LOCKED, net::CLOSE_NO_ANSWER] {
+        for code in [net::CLOSE_DENIED, net::CLOSE_BUSY, net::CLOSE_LOCKED, net::CLOSE_NO_ANSWER, net::CLOSE_SHUTDOWN] {
             assert_eq!(terminal_close_code(&app_close(code)), Some(code));
+            assert_eq!(rejoin_for(&app_close(code), true), None);
         }
         assert_eq!(terminal_close_code(&app_close(net::CLOSE_HANDOFF)), None);
     }

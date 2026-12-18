@@ -33,7 +33,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
     NSEvent, NSEventMask, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSResponder,
     NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSApplicationPresentationOptions,
-    NSAlert, NSMenuDelegate, NSMenuToolbarItem, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
+    NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSMenuDelegate, NSMenuToolbarItem, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
     NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier, NSWindowToolbarStyle,
 };
 use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSize, NSString};
@@ -47,6 +47,7 @@ use crate::{
     lobby::{ViewerSocket, profile_id},
     macdecode::Picture,
     proto::Msg,
+    view::power::{self, PowerAction},
     window::{self, WindowState},
 };
 
@@ -692,6 +693,8 @@ fn privacy_status() -> session_menu::PrivacyStatus {
 /// tag, also in a copy AppKit makes of a toolbar menu).
 const PRIVACY_NOTE_TAG: isize = 0x5243_0100;
 const PRIVACY_INSTALL_TAG: isize = 0x5243_0101;
+const SHUTDOWN_TAG: isize = 0x5243_0102;
+const RESTART_TAG: isize = 0x5243_0103;
 /// The "Privacy Screen" item's tag: what clicking it asks for, as shown when the
 /// menu opened (the state may change before the click).
 const PRIVACY_TURN_ON: isize = 1;
@@ -1070,8 +1073,12 @@ define_class!(
                 add_panel_tag(self.mtm(), menu, kind);
                 add_rows(self.mtm(), menu, self, panel_rows(kind, self.ivars().window_baseline.get()));
             } else {
-                // A session menu (menubar or toolbar): its privacy rows.
                 update_privacy_rows(menu);
+                for tag in [SHUTDOWN_TAG, RESTART_TAG] {
+                    if let Some(item) = menu.itemWithTag(tag) {
+                        item.setHidden(!power::is_supported());
+                    }
+                }
             }
         }
 
@@ -1328,6 +1335,23 @@ define_class!(
             alert.beginSheetModalForWindow_completionHandler(&owner, None);
         }
 
+        #[unsafe(method(confirmPower:))]
+        fn confirm_power(&self, sender: &NSMenuItem) {
+            let action = match sender.tag() {
+                SHUTDOWN_TAG => PowerAction::Shutdown,
+                RESTART_TAG => PowerAction::Restart,
+                _ => return,
+            };
+            power::confirm(action, || {
+                let alert = NSAlert::new(self.mtm());
+                alert.setAlertStyle(NSAlertStyle::Warning);
+                alert.setMessageText(&NSString::from_str(&action.prompt()));
+                alert.addButtonWithTitle(&NSString::from_str(tr("取消", "Cancel")));
+                alert.addButtonWithTitle(&NSString::from_str(action.label()));
+                alert.runModal() == NSAlertSecondButtonReturn
+            });
+        }
+
         #[unsafe(method(toggleFull:))]
         fn toggle_full(&self, _sender: Option<&AnyObject>) {
             FULLSCREEN_REQ.store(true, Ordering::SeqCst);
@@ -1547,6 +1571,12 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     let status_item = item(mtm, Panel::Status.title(), None, "", None);
     status_item.setSubmenu(Some(&dynamic_menu(mtm, target, Panel::Status)));
     session.addItem(&status_item);
+    for (action, tag) in [(PowerAction::Shutdown, SHUTDOWN_TAG), (PowerAction::Restart, RESTART_TAG)] {
+        let entry = item(mtm, action.label(), Some(sel!(confirmPower:)), "", Some(target));
+        entry.setTag(tag);
+        entry.setHidden(!power::is_supported());
+        session.addItem(&entry);
+    }
     session.addItem(&item(
         mtm,
         tr("快捷键指南", "Keyboard Shortcuts"),
@@ -1907,6 +1937,14 @@ pub fn run_loop() {
             }
             if CHROME_DIRTY.swap(false, Ordering::Relaxed) {
                 update_chrome(&win, &target);
+            }
+            if win.attachedSheet().is_none() && let Some(reason) = power::take_denial() {
+                let alert = NSAlert::new(mtm);
+                alert.setAlertStyle(NSAlertStyle::Warning);
+                alert.setMessageText(&NSString::from_str(tr("电源操作被拒绝", "Power action denied")));
+                alert.setInformativeText(&NSString::from_str(&reason));
+                alert.addButtonWithTitle(&NSString::from_str(tr("好", "OK")));
+                alert.beginSheetModalForWindow_completionHandler(&win, None);
             }
             if menus_changed {
                 let menus = target.ivars().sessions.borrow().clone();
