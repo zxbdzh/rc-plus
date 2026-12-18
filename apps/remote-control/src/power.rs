@@ -199,8 +199,9 @@ pub(crate) fn remote_shutdown(
             let status = GetLastError();
             ensure!(status == ERROR_SUCCESS, "SeShutdownPrivilege was not assigned ({status:?})");
             before_shutdown()?;
+            // Leave time to notify the viewers once Windows accepts the shutdown.
             InitiateSystemShutdownExW(
-                PCWSTR::null(), PCWSTR::null(), 0, false, restart,
+                PCWSTR::null(), PCWSTR::null(), 1, false, restart,
                 SHTDN_REASON_FLAG_PLANNED | SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_MAINTENANCE,
             ).context("Initiate planned shutdown")
         })();

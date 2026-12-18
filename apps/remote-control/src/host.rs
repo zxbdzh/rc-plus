@@ -521,7 +521,7 @@ pub async fn session(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
-    power_grant: &(dyn Fn() -> PowerGrant + Send + Sync),
+    power_grant: Arc<dyn Fn() -> PowerGrant + Send + Sync>,
     floor: crate::cc::Floor,
 ) -> Result<()> {
     let id = conn.stable_id();
@@ -879,7 +879,7 @@ async fn stream(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
-    power_grant: &(dyn Fn() -> PowerGrant + Send + Sync),
+    power_grant: Arc<dyn Fn() -> PowerGrant + Send + Sync>,
     floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
     cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
@@ -898,8 +898,11 @@ async fn stream(
         #[cfg(windows)]
         read_only,
         #[cfg(windows)]
-        power_supported: authorize_power(0, true, read_only, service_can_shutdown(service), power_grant()).is_ok()
-            && shared_services,
+        power_supported: shared_services.then(|| {
+            let grant = power_grant.clone();
+            Box::new(move || authorize_power(0, true, read_only, service_can_shutdown(service), grant()).is_ok())
+                as Box<dyn Fn() -> bool + Send + Sync>
+        }),
         #[cfg(windows)]
         privacy: Some(privacy.clone()),
         #[cfg(windows)]
@@ -1557,7 +1560,7 @@ async fn stream(
         eligible_parent,
         conn,
         allow_privacy,
-        power_grant,
+        &*power_grant,
         &power_tx,
         service,
         read_only,
@@ -2261,7 +2264,6 @@ async fn control_loop(
                                     denied = Some(reason);
                                     anyhow::bail!("power authorization changed");
                                 }
-                                close_sessions(net::CLOSE_SHUTDOWN);
                                 Ok(())
                             });
                             if let Some(reason) = denied { return Err(reason); }
@@ -2270,6 +2272,7 @@ async fn control_loop(
                                 return Err(crate::i18n::tr("Windows 拒绝了电源操作", "Windows refused the power action"));
                             }
                             crate::goaway::request(net::CLOSE_SHUTDOWN);
+                            close_sessions(net::CLOSE_SHUTDOWN);
                             log!("remote power: executed action {action} (request {request_id})");
                             Ok(())
                         }
@@ -2996,6 +2999,68 @@ mod tests {
         assert!(!host_message_allowed(&up, true, true));
         assert!(host_message_allowed(&up, false, false));
         assert!(super::normalize_ime_up(up).1.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn authorize_power_requires_every_grant() {
+        use super::{PowerGrant, authorize_power};
+
+        for action in [0, 1, 2] {
+            for flags in 0u8..64 {
+                let on = |bit: u8| flags & (1 << bit) != 0;
+                let grant = PowerGrant { enabled: on(0), my_device: on(1), same_peer: on(2) };
+                let authorize = authorize_power(action, on(3), !on(4), on(5), grant);
+                assert_eq!(authorize.is_ok(), action < 2 && flags == 63, "action {action}, flags {flags:06b}");
+                assert!(!host_message_allowed(&Msg::PowerRequest { action, request_id: 0 }, !on(4), on(1)));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn after_power_reply_waits_for_write_and_rechecks_live_grant() {
+        use super::{PowerGrant, after_power_reply, authorize_power};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::mpsc;
+
+        let enabled = AtomicBool::new(true);
+        let rechecked = AtomicBool::new(false);
+        let check = || {
+            rechecked.store(true, Ordering::Relaxed);
+            authorize_power(1, true, false, true, PowerGrant {
+                enabled: enabled.load(Ordering::Relaxed), my_device: true, same_peer: true,
+            })
+        };
+        assert!(check().is_ok());
+        rechecked.store(false, Ordering::Relaxed);
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let operation = after_power_reply(42, &tx, check);
+        tokio::pin!(operation);
+        let (id, written) = tokio::select! {
+            res = &mut operation => panic!("executed before reply: {res:?}"),
+            reply = rx.recv() => reply.unwrap(),
+        };
+        assert_eq!(id, 42);
+        assert!(!rechecked.load(Ordering::Relaxed));
+        enabled.store(false, Ordering::Relaxed);
+        written.send(()).unwrap();
+        assert!(operation.await.unwrap().is_err());
+        assert!(rechecked.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn after_power_reply_skips_execution_if_control_write_fails() {
+        use super::after_power_reply;
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let (result, ()) = tokio::join!(after_power_reply(42, &tx, || panic!("power executed")), async {
+            let (_, written) = rx.recv().await.unwrap();
+            drop(written);
+        });
+        assert!(result.is_err());
     }
 
     #[test]
