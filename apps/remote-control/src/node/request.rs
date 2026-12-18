@@ -236,14 +236,16 @@ impl Node {
                     "lock" => Ok(self.settings(|s| s.lock_control = on)),
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
                     #[cfg(all(windows, win_mac_desktop))]
-                    "remote-power" => {
-                        ensure!(matches!(&f[2..], ["0" | "1"]), "remote-power expects 0 or 1");
-                        let mut st = self.sh.st.lock().unwrap();
-                        st.settings.save_allow_remote_power(&store::settings_path(&self.sh.opts.key), on)?;
-                        drop(st);
-                        self.sh.changed();
-                        Ok(String::new())
-                    }
+                    "remote-power" => match &f[2..] {
+                        ["0" | "1"] => {
+                            let mut st = self.sh.st.lock().unwrap();
+                            let result = st.settings.save_allow_remote_power(&store::settings_path(&self.sh.opts.key), on);
+                            drop(st);
+                            if result.is_ok() { self.sh.changed(); }
+                            result.map(|()| String::new())
+                        }
+                        _ => Err(anyhow!("remote-power expects 0 or 1")),
+                    },
                     #[cfg(win_mac_desktop)]
                     "wake-display" => match &f[2..] {
                         ["0" | "1"] => self.sh.set_wake_display_on_connect(on).map(|()| String::new()),

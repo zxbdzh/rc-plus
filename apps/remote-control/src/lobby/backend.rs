@@ -288,7 +288,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                 s.privacy_overlay = on(17);
             }
             #[cfg(windows)]
-            "remote-power" => s.allow_remote_power = on(1),
+            "remote-power" => s.allow_remote_power = g(1) == "1",
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "files-active" => s.files_active = true,
             "files-supported" => s.files_supported = true,
