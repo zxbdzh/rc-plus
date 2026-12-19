@@ -59,7 +59,7 @@ The phone screen works like a laptop trackpad and moves a mouse cursor. Best for
 | One-finger tap | Left click |
 | Double-tap and lift (two quick taps) | Left double-click (e.g. maximize a title bar, open a file) |
 | Tap, then immediately press and drag | Left-button drag (move windows, drag files, select regions — without triggering a double-click) |
-| One-finger hold then lift | Right click (dedicated to right-click, never drags) |
+| One-finger hold (after the buzz) | Hold the left button: move to drag or select, lift to release (hold in place and lift = one left click) |
 | Two-finger tap | Right click |
 | Two-finger parallel slide (vertical / horizontal, even when zoomed) | Scroll the PC page (with smooth inertial fling) |
 | Two-finger spread / pinch | Zoom the local canvas (with subtle viewport framing while zooming) |
@@ -70,14 +70,13 @@ The phone screen works like a laptop trackpad and moves a mouse cursor. Best for
 
 ## 5. Direct-touch mode
 
-Your finger lands exactly where it touches on the PC screen, with **one consistent rule at every zoom level**: **tap to click, swipe to pan the canvas, hold until it buzzes — lift to right-click, or drag away to select/drag.**
+Your finger lands exactly where it touches on the PC screen, with **one consistent rule at every zoom level**: **tap to click, swipe to pan the canvas, hold until it buzzes — the left button stays held, drag away to select/drag.**
 
 | Gesture | Result |
 |---|---|
 | One-finger tap | Immediate left click at finger position (0 ms delay; rapid taps = native double-click) |
 | One-finger direct swipe | Pan the zoomed canvas (at 1.0× zoom it sends no mouse events so it never accidentally drags desktop items) |
-| One-finger hold until buzz → lift in place | Right click (includes a lift deadzone to prevent accidental drags) |
-| One-finger hold until buzz → drag away | Left-button drag / text selection (anchored at the initial touch point; auto-pans near screen edges; releases on lift) |
+| One-finger hold until buzz | Left button held at the initial touch point: move to drag / select text, auto-pans near screen edges, releases on lift (hold in place and lift = one left click) |
 | Two-finger tap | Right click at the midpoint of both fingers |
 | Two-finger parallel slide (vertical / horizontal, even when zoomed) | Scroll the PC page (aligned to the window at the two-finger midpoint, with smooth inertial fling) |
 | Two-finger spread / pinch | Zoom the local canvas |
@@ -92,7 +91,7 @@ Visual rings under your finger show what the PC received:
 | Indicator | Meaning |
 |---|---|
 | White ripple | Left click |
-| Yellow progress ring / hollow ring | Long-press armed (in Direct mode: lift for right-click, drag away for left-drag) |
+| Yellow progress ring / hollow ring | Long-press armed (after the buzz the left button is held; move to drag) |
 | Yellow ripple | Right click |
 | Blue ring (with reticle above) | Direct-mode left-button drag / text selection active |
 

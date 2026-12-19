@@ -3549,7 +3549,7 @@ const I18N_A = {
     btnWx: '模拟微信分享图', btnAsk: '模拟请求记住', btnDrop: '模拟断线', btnBack: '◁ 系统返回', btnReset: '重置',
     tipDevices: '点<b>书房台式机</b>进导播台（自带 16:9 主屏、9:16 竖屏、21:9 带鱼屏）；顶部可切<b>竖屏 / 横屏 / 折叠屏 / 平板</b>、<b>浅色 / 深色</b>和<b>中文 / EN</b>，设置里也有<b>外观与语言</b>。',
     tipHub: '切换<b>主屏 1 / 屏幕 2 / 带鱼屏</b>或点 <b>+</b> 新建 32:9 / 9:21 / 4:3：外框、卡片列数与 Dock 均纹丝不动；在「屏幕 2」点右侧卡片切<b>纯白文档 / Edge 彩色页 / 黑底终端</b>，可直接看色度门控微光效果。',
-    tipFull: '拖动 = 移光标，单击 = 点击，长按 / 右键 = 右键菜单；鼠标滚轮 = 双指缩放，放大后用左下摇杆平移；右下轮盘滚动代码；⌨ 打开按键条。',
+    tipFull: '拖动 = 移光标，单击 = 点击，长按 = 按住左键拖拽，双指轻点 / 右键 = 右键菜单；鼠标滚轮 = 双指缩放，放大后用左下摇杆平移；右下轮盘滚动代码；⌨ 打开按键条。',
     // Devices
     pullRefresh: '下拉刷新', releaseRefresh: '松手刷新', scanningLan: '正在扫描局域网…',
     available: '发现设备', offline: '离线', countUnit: n => `${n} 台`,
@@ -3658,7 +3658,7 @@ const I18N_A = {
     btnWx: 'WeChat QR', btnAsk: 'Trust Request', btnDrop: 'Drop', btnBack: '◁ Back', btnReset: 'Reset',
     tipDevices: 'Tap <b>Study Desktop</b> to enter the Stage (16:9 main, 9:16 portrait, 21:9 ultrawide); switch <b>form factor / theme / language</b> above, or check <b>Appearance & Language</b> in Settings.',
     tipHub: 'Switch <b>Main 1 / Display 2 / Ultrawide</b> or tap <b>+</b> to add 32:9 / 9:21 / 4:3 virtual screens without shifting layout; try white doc / Edge / dark terminal cards on Display 2 to see chroma-gated ambient glow.',
-    tipFull: 'Drag to move cursor, tap to click, long-press / right-click for menu; scroll wheel = pinch zoom (use bottom-left joystick to pan); bottom-right wheel scrolls; ⌨ opens key bar.',
+    tipFull: 'Drag to move cursor, tap to click, hold to press-and-drag with the left button, 2-finger tap / right-click for menu; scroll wheel = pinch zoom (use bottom-left joystick to pan); bottom-right wheel scrolls; ⌨ opens key bar.',
     pullRefresh: 'Pull to refresh', releaseRefresh: 'Release to refresh', scanningLan: 'Scanning local network…',
     available: 'Computers', offline: 'Offline', countUnit: n => `${n}`,
     emptyScanning: 'Scanning for computers on LAN…',
@@ -5345,7 +5345,7 @@ document.addEventListener('pointerdown', e => {
     if (G && !G.moved) {
       G.long = true;
       if (G.ring) { G.ring.remove(); G.ring = null; }
-      rightClick();
+      const pt = cursorClient(); if (pt) ripple(pt[0], pt[1]);
     }
   }, 320);
 });
@@ -5386,13 +5386,13 @@ document.addEventListener('pointerup', e => {
   if (!G || e.pointerId !== G.id) return;
   clearTimeout(G.lt); clearTimeout(G.rt);
   if (G.ring) { G.ring.remove(); G.ring = null; }
-  if (!G.moved && !G.long) clickPc();
+  if (!G.moved) clickPc();
   G = null;
 });
 document.addEventListener('pointercancel', cancelGestures);
 window.addEventListener('blur', cancelGestures);
 document.addEventListener('contextmenu', e => {
-  if (e.target.closest('#fullv') && !e.target.closest(FULLV_OVERLAY_SEL)) { e.preventDefault(); if (A.full.mode === 'direct') moveTo(e.clientX, e.clientY); rightClick(); }
+  if (e.target.closest('#fullv') && !e.target.closest(FULLV_OVERLAY_SEL)) { e.preventDefault(); if (e.pointerType === 'touch') return; if (A.full.mode === 'direct') moveTo(e.clientX, e.clientY); rightClick(); }
 });
 document.addEventListener('wheel', e => {
   if (!e.target.closest('#fullv') || e.target.closest(FULLV_OVERLAY_SEL)) return;
@@ -7344,12 +7344,12 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     const tiles = dm ? [
       { t: L('单指轻点', 'Single-finger tap'), d: L('零延迟左键单击，连点即双击', 'Zero-latency left click; double-tap for double click'), a: '<div class="v122-ring"></div><div class="v122-dot"></div>' },
       { t: L('放大后单指滑', '1-finger pan when zoomed'), d: L('双指放大后平移画布，不误拖文件', 'Pan zoomed view without dragging files by mistake'), a: '<div class="v122-pan"></div>' },
-      { t: L('按住 0.3 秒', 'Hold 0.3s'), d: L('原地松手右键；拖走切蓝环划选或拖拽', 'Release for right-click; drag for blue-ring box select'), a: '<div class="v122-hold"></div>' },
+      { t: L('按住 0.3 秒', 'Hold 0.3s'), d: L('震动后按住左键；移动即拖拽或划选', 'Buzz holds left button; move to drag or select'), a: '<div class="v122-hold"></div>' },
       { t: L('双指与轮盘', 'Two fingers & wheel'), d: L('轻点右键 · 捏合缩放 · 平行滑或右下轮盘滚轮', 'Tap right-click · Pinch zoom · 2-finger or bottom-right wheel'), a: '<div class="v122-pinch"><i></i><i></i></div>' },
     ] : [
       { t: L('单指移光标', '1-finger cursor'), d: L('滑动控指针，轻点左键单击', 'Slide to move pointer, tap for left click'), a: '<div class="v122-pan"></div>' },
       { t: L('双击按住拖', 'Double-tap & hold'), d: L('震动锁定左键，拖拽或框选', 'Buzz locks left button for drag or box select'), a: '<div class="v122-hold"></div>' },
-      { t: L('呼出右键', 'Right click'), d: L('单指长按或双指轻点', 'Long-press 1 finger or tap 2 fingers'), a: '<div class="v122-ring"></div><div class="v122-dot"></div>' },
+      { t: L('呼出右键', 'Right click'), d: L('双指轻点', 'Tap 2 fingers'), a: '<div class="v122-ring"></div><div class="v122-dot"></div>' },
       { t: L('缩放与滚动', 'Zoom & scroll'), d: L('捏合缩放画布 · 平行滑或右下轮盘滚轮', 'Pinch to zoom · 2-finger or bottom-right wheel scroll'), a: '<div class="v122-pinch"><i></i><i></i></div>' },
     ];
     return `<div class="v122-guide-ov" data-k="v122-guide-ov" onpointerdown="event.stopPropagation()" onclick="A.full.touchDemoOpen=false;render()">
@@ -7444,13 +7444,13 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         <div class="p3m-wcard">
           <div class="p3m-wrow"><span>${L('直触模式', 'Direct mode')}</span>${dm ? `<span style="background:#f5f5f7;color:#141519;padding:1px 6px;border-radius:999px;font-size:9.5px">${L('当前', 'Active')}</span>` : ''}</div>
           <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
-            ${L('• <b>单指轻点</b>：即时左键单击，连点即原生双击<br>• <b>放大后单指滑</b>：平移画布，未放大时不会误拖文件<br>• <b>单指按住 0.3 秒</b>：原地松手右键，拖走切蓝环划选或拖拽<br>• <b>双指与轮盘</b>：轻点右键 · 捏合缩放 · 平行滑或右下轮盘滚轮', '• <b>1-finger tap</b>: instant left click; double-tap for double click<br>• <b>1-finger pan when zoomed</b>: pan view without dragging files<br>• <b>1-finger hold 0.3s</b>: release for right-click; drag for box select<br>• <b>Two fingers & wheel</b>: tap right-click · pinch zoom · parallel or bottom-right wheel')}
+            ${L('• <b>单指轻点</b>：即时左键单击，连点即原生双击<br>• <b>放大后单指滑</b>：平移画布，未放大时不会误拖文件<br>• <b>单指按住 0.3 秒</b>：震动后按住左键，移动即拖拽或划选，松手抬起<br>• <b>双指与轮盘</b>：轻点右键 · 捏合缩放 · 平行滑或右下轮盘滚轮', '• <b>1-finger tap</b>: instant left click; double-tap for double click<br>• <b>1-finger pan when zoomed</b>: pan view without dragging files<br>• <b>1-finger hold 0.3s</b>: buzz holds left button; move to drag or select, lift to release<br>• <b>Two fingers & wheel</b>: tap right-click · pinch zoom · parallel or bottom-right wheel')}
           </div>
         </div>
         <div class="p3m-wcard">
           <div class="p3m-wrow"><span>${L('触控板模式', 'Trackpad mode')}</span>${!dm ? `<span style="background:#f5f5f7;color:#141519;padding:1px 6px;border-radius:999px;font-size:9.5px">${L('当前', 'Active')}</span>` : ''}</div>
           <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
-            ${L('• <b>单指滑动 / 轻点</b>：移动远程光标、轻点左键<br>• <b>双击按住不放</b>：震动锁定左键，拖拽或框选<br>• <b>长按 / 双指轻点</b>：呼出右键菜单<br>• <b>缩放与滚动</b>：双指捏合缩放 · 平行滑或右下轮盘滚动', '• <b>1-finger slide / tap</b>: move remote cursor, tap to left-click<br>• <b>Double-tap & hold</b>: buzz locks left button for drag/select<br>• <b>Long-press / 2-finger tap</b>: open context menu<br>• <b>Zoom & scroll</b>: pinch zoom · 2-finger or bottom-right wheel')}
+            ${L('• <b>单指滑动 / 轻点</b>：移动远程光标、轻点左键<br>• <b>双击按住不放</b>：震动锁定左键，拖拽或框选<br>• <b>长按</b>：震动后按住左键，移动即拖拽，松手抬起<br>• <b>双指轻点</b>：呼出右键菜单<br>• <b>缩放与滚动</b>：双指捏合缩放 · 平行滑或右下轮盘滚动', '• <b>1-finger slide / tap</b>: move remote cursor, tap to left-click<br>• <b>Double-tap & hold</b>: buzz locks left button for drag/select<br>• <b>Long-press</b>: buzz holds left button, move to drag, lift to release<br>• <b>2-finger tap</b>: open context menu<br>• <b>Zoom & scroll</b>: pinch zoom · 2-finger or bottom-right wheel')}
           </div>
         </div>
         <div class="p3m-wcard">

@@ -292,7 +292,7 @@ data class RcStrings(
     val fbHapticMedium get() = if (isEn) "Med" else "中"
     val fbHapticStrong get() = if (isEn) "Strong" else "强"
     val fbNativeNote get() = if (isEn) "Native multi-touch circles are drawn by Windows and are not controlled here." else "原生多点触控的画面圆圈由 Windows 系统绘制，不受此处控制"
-    val fbHoldCueWarning get() = if (isEn) "Long-press right-click currently has no visual or haptic cue." else "长按右键当前无视觉和震动提示"
+    val fbHoldCueWarning get() = if (isEn) "Long-press hold currently has no visual or haptic cue." else "长按按住左键当前无视觉和震动提示"
     val fbResetDefault get() = if (isEn) "Reset" else "恢复默认"
     val fbNavSubtitle get() = if (isEn) "Ripple · hold ring · haptic strength" else "波纹 · 长按圈 · 震动强度"
     val fbScrollWheelTitle get() = if (isEn) "Floating Scroll Wheel" else "悬浮滚轮"

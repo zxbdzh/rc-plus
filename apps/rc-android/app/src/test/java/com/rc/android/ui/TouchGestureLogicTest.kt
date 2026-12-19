@@ -70,7 +70,7 @@ class TouchGestureLogicTest {
             override fun onTapDragArmedHaptic() {
                 tapDragHapticCount++
             }
-            override fun onLongPressRightBuzz() {
+            override fun onLongPressBuzz() {
                 buzzCount++
             }
             override fun onLongPressArmed() {
@@ -254,7 +254,7 @@ class TouchGestureLogicTest {
         d.onFirstDown(Offset(120f, 120f), 1000)
         d.onLongPressTimeout()
         d.onPointerUpdate(emptyList(), 1600)
-        assertTrue("R:up" in direct.events)
+        assertTrue("L:up" in direct.events)
         d.onFirstDown(Offset.Zero, 2000)
         d.onLongPressTimeout()
         d.onPointerUpdate(listOf(Offset(50f, 0f)), 2500)
@@ -400,7 +400,7 @@ class TouchGestureLogicTest {
     }
 
     @Test
-    fun trackpadLongPressArmsOnTimeoutAndFiresRightClickOnLift() {
+    fun trackpadLongPressHoldsLeftFromTimeoutUntilLift() {
         val host = FakeTrackpadHost()
         val ctrl = host.newController()
 
@@ -411,28 +411,26 @@ class TouchGestureLogicTest {
         ctrl.onLongPressTimeout()
 
         assertEquals(PadGesture.LongPressed, ctrl.mode)
-        assertFalse(ctrl.leftButtonDown)
+        assertTrue(ctrl.leftButtonDown)
         assertEquals(1, host.buzzCount)
         assertTrue(host.longPressArmed)
-        assertTrue(host.events.isEmpty())
+        assertEquals(listOf("move(0.50,0.50)", "L:down"), host.events)
 
-        // Small wobble within touchSlop stays armed
+        // Small wobble within dragMicroSlopPx stays armed
         ctrl.onPointerUpdate(listOf(Offset(510f, 505f)), 500L)
         assertEquals(PadGesture.LongPressed, ctrl.mode)
         assertTrue(host.longPressArmed)
-        assertTrue(host.events.isEmpty())
+        assertEquals(listOf("move(0.50,0.50)", "L:down"), host.events)
 
-        // Lifting while armed fires right-click cleanly
+        // Lifting releases the held button: a still long-press is one left click, never a right-click
         assertTrue(ctrl.onPointerUpdate(emptyList(), 550L))
         assertFalse(host.longPressArmed)
-        assertEquals(
-            listOf("rippleR", "move(0.50,0.50)", "R:down", "R:up", "relMod"),
-            host.events,
-        )
+        assertFalse(ctrl.leftButtonDown)
+        assertEquals(listOf("move(0.50,0.50)", "L:down", "L:up", "relMod"), host.events)
     }
 
     @Test
-    fun trackpadLongPressMovePastSlopCancelsRightClickAndEntersMove() {
+    fun trackpadLongPressMovePastSlopDragsWithLeftHeld() {
         val host = FakeTrackpadHost()
         val ctrl = host.newController()
 
@@ -441,16 +439,18 @@ class TouchGestureLogicTest {
         assertEquals(PadGesture.LongPressed, ctrl.mode)
         assertTrue(host.longPressArmed)
 
-        // Sliding past touchSlop cancels right-click and transitions to normal cursor move
+        // Sliding past dragMicroSlopPx keeps the left button held and drags
         ctrl.onPointerUpdate(listOf(Offset(560f, 500f)), 520L)
-        assertEquals(PadGesture.TrackpadMove, ctrl.mode)
+        assertEquals(PadGesture.Dragging, ctrl.mode)
         assertFalse(host.longPressArmed)
-        assertFalse(ctrl.leftButtonDown)
+        assertTrue(ctrl.leftButtonDown)
         assertTrue(host.deltaDts.first() in 4f..32f)
 
         assertTrue(ctrl.onPointerUpdate(emptyList(), 560L))
+        assertFalse(ctrl.leftButtonDown)
         assertEquals(0, host.events.count { it.startsWith("R:") })
-        assertEquals(0, host.events.count { it.startsWith("L:") })
+        assertEquals(1, host.events.count { it == "L:down" })
+        assertEquals(1, host.events.count { it == "L:up" })
     }
 
     @Test
@@ -637,7 +637,7 @@ class TouchGestureLogicTest {
     }
 
     @Test
-    fun directLongPressLiftInside10dpDeadzoneFiresRightClick() {
+    fun directLongPressHoldsLeftAndLiftReleases() {
         val host = FakeDirectHost()
         val ctrl = host.newController(densityScale = 1f)
 
@@ -649,17 +649,19 @@ class TouchGestureLogicTest {
         assertEquals(DirectGesture.Hold, ctrl.mode)
         assertEquals(1, host.buzzCount)
         assertTrue(host.holdArmed)
-        assertFalse(ctrl.leftButtonDown)
+        assertTrue(ctrl.leftButtonDown)
+        assertEquals(listOf("to(300,400)", "L:down"), host.events)
 
-        // Small thumb wobble (< 10dp deadzone) must NOT trigger left-drag
+        // Small thumb wobble (< 10dp deadzone) must NOT move the held pointer
         ctrl.onPointerUpdate(listOf(Offset(306f, 404f)), 430L)
         assertEquals(DirectGesture.Hold, ctrl.mode)
-        assertFalse(ctrl.leftButtonDown)
+        assertEquals(listOf("to(300,400)", "L:down"), host.events)
 
-        // Lifting fires right-click cleanly at original press point
+        // Lifting releases the held button at the original press point: one left click, never a right-click
         assertTrue(ctrl.onPointerUpdate(emptyList(), 450L))
         assertFalse(host.holdArmed)
-        assertEquals(listOf("rippleR", "to(300,400)", "R:down", "R:up", "relMod"), host.events)
+        assertFalse(ctrl.leftButtonDown)
+        assertEquals(listOf("to(300,400)", "L:down", "to(300,400)", "L:up", "relMod"), host.events)
     }
 
     @Test
