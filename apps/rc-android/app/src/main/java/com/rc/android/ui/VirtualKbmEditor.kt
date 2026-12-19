@@ -156,7 +156,7 @@ internal class KbmEditorState private constructor(
         val haptic = when (type) {
             KbmControlType.FIRE_AIM -> KbmControlHaptic.STRONG
             KbmControlType.STICK, KbmControlType.LOOK_ORB -> KbmControlHaptic.LIGHT
-            KbmControlType.KEY, KbmControlType.WHEEL -> KbmControlHaptic.MEDIUM
+            KbmControlType.KEY, KbmControlType.WHEEL, KbmControlType.RMB_MODE -> KbmControlHaptic.MEDIUM
         }
         val (x, y) = findEmptySlot()
         return insert(KbmControl("", type, x, y, binding = binding, haptic = haptic))
@@ -182,6 +182,7 @@ internal class KbmEditorState private constructor(
     fun setTurboRate(id: String, rateHz: Int) = edit(id) {
         it.copy(turboRateHz = rateHz.coerceIn(KBM_MIN_TURBO_RATE_HZ, KBM_MAX_TURBO_RATE_HZ))
     }
+    fun setSensitivity(id: String, value: Float) = edit(id) { it.copy(sensitivity = value).clamped() }
     fun setHaptic(id: String, haptic: KbmControlHaptic) = edit(id) { it.copy(haptic = haptic) }
     fun cycleMode(id: String) = edit(id) {
         when (it.type) {
@@ -244,6 +245,7 @@ private val AddControlOrder = listOf(
     KbmControlType.FIRE_AIM,
     KbmControlType.KEY,
     KbmControlType.WHEEL,
+    KbmControlType.RMB_MODE,
 )
 
 private fun KbmStrings.typeName(type: KbmControlType) = when (type) {
@@ -252,6 +254,7 @@ private fun KbmStrings.typeName(type: KbmControlType) = when (type) {
     KbmControlType.LOOK_ORB -> typeLookOrb
     KbmControlType.STICK -> typeStick
     KbmControlType.WHEEL -> typeWheel
+    KbmControlType.RMB_MODE -> typeRmbMode
 }
 
 private fun KbmStrings.modeName(c: KbmControl) = when (c.type) {
@@ -495,6 +498,7 @@ internal fun VirtualKbmEditor(
                 KbmControlType.STICK -> "WASD"
                 KbmControlType.WHEEL -> "✦"
                 KbmControlType.LOOK_ORB -> "↻"
+                KbmControlType.RMB_MODE -> strings.rmbModeBadge
                 else -> c.binding?.compactDisplayText()?.ifBlank { "+" } ?: "+"
             }
             Box(
@@ -720,7 +724,7 @@ internal fun VirtualKbmEditor(
                             draftScale = null
                             state = state.select(null)
                         }
-                        if (selected.type != KbmControlType.LOOK_ORB && selected.type != KbmControlType.STICK) {
+                        if (selected.type != KbmControlType.LOOK_ORB && selected.type != KbmControlType.STICK && selected.type != KbmControlType.RMB_MODE) {
                             EditorButton(
                                 label = if (selected.type == KbmControlType.WHEEL) strings.propSectors else strings.propBind,
                                 interactive = dockInteractive,
@@ -759,7 +763,7 @@ internal fun VirtualKbmEditor(
                         KbmControlType.STICK -> KbmHapticCue.STICK_EDGE
                         KbmControlType.LOOK_ORB -> KbmHapticCue.LOOK_TOUCH
                         KbmControlType.WHEEL -> KbmHapticCue.WHEEL_OPEN
-                        KbmControlType.KEY -> KbmHapticCue.KEY_CLICK
+                        KbmControlType.KEY, KbmControlType.RMB_MODE -> KbmHapticCue.KEY_CLICK
                     }
                     Row(
                         Modifier
@@ -787,6 +791,58 @@ internal fun VirtualKbmEditor(
                                 }
                             }
                         }
+                    }
+                }
+                if (selected.type == KbmControlType.LOOK_ORB || selected.type == KbmControlType.FIRE_AIM) {
+                    var draftSensitivity by remember(selected.id, selected.sensitivity) { mutableStateOf<Float?>(null) }
+                    val displaySensitivity = draftSensitivity ?: selected.sensitivity
+                    Row(
+                        Modifier
+                            .height(32.dp)
+                            .then(if (dockInteractive) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = strings.sensitivityLabel,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                        )
+                        EditorButton(
+                            label = "-",
+                            enabled = displaySensitivity > KBM_MIN_SENSITIVITY,
+                            interactive = dockInteractive,
+                        ) {
+                            draftSensitivity = null
+                            state = state.setSensitivity(selected.id, displaySensitivity - 0.1f)
+                        }
+                        Slider(
+                            value = displaySensitivity,
+                            valueRange = KBM_MIN_SENSITIVITY..KBM_MAX_SENSITIVITY,
+                            enabled = dockInteractive,
+                            onValueChange = { draftSensitivity = it },
+                            onValueChangeFinished = {
+                                draftSensitivity?.let { state = state.setSensitivity(selected.id, it) }
+                                draftSensitivity = null
+                            },
+                            modifier = Modifier.width(120.dp),
+                        )
+                        EditorButton(
+                            label = "+",
+                            enabled = displaySensitivity < KBM_MAX_SENSITIVITY,
+                            interactive = dockInteractive,
+                        ) {
+                            draftSensitivity = null
+                            state = state.setSensitivity(selected.id, displaySensitivity + 0.1f)
+                        }
+                        Text(
+                            text = "${(displaySensitivity * 100).roundToInt()}%",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
                     }
                 }
                 if (isTurboSelected) {

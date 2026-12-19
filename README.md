@@ -32,7 +32,7 @@
 - **高刷高清、跨平台互控**：Windows、macOS（测试版）与 Linux（测试版，支持 X11 / Wayland 及无头服务端）均可互控，最高 144 fps、4:4:4 清晰文字和无损音质（Windows / macOS 被控静音也能听声音），支持双向文件剪贴板、跨屏拉窗、自定义快捷键与一键隐藏（老板键）；Windows 被控另支持无屏建虚拟屏（60–240Hz 刷新率）、按屏独立缩放、多屏独立副窗、游戏鼠标与锁屏控制。
 - **双向文件与文本传输**：Windows / macOS / Linux / Android / iOS 全端支持直传文件、文件夹与文本，支持断点续传、离线队列投递、接收确认/拒收与自定义保存目录；锁屏或撤权时实时中断保护。
 - **隐私屏**：远控时一键遮住对方屏幕并锁住本地键鼠，防旁人偷看，支持连上自动开、断开自动锁屏（支持 Windows 与 macOS 被控）。
-- **手机 / 平板导播台**：Android 与 iOS（测试版）都能控 Windows、macOS 与 Linux，连上就能实时预览桌面与所有窗口；支持触控板 / 直触双模式、悬浮键盘和外接键鼠；Android 另有双向剪贴板同步、虚拟屏刷新率选择、原生多点触控、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准与分享码导入导出，见 [Android 指南](docs/guides/android.md)），iOS 另有画中画与 Apple Pencil（[iOS 指南](docs/guides/ios.md)）。
+- **手机 / 平板导播台**：Android 与 iOS（测试版）都能控 Windows、macOS 与 Linux，连上就能实时预览桌面与所有窗口；支持触控板 / 直触双模式、悬浮键盘和外接键鼠；Android 另有双向剪贴板同步、虚拟屏刷新率选择、原生多点触控、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、右键模式键、按键独立灵敏度、小键盘与鼠标侧键、分享码导入导出，见 [Android 指南](docs/guides/android.md)），iOS 另有画中画与 Apple Pencil（[iOS 指南](docs/guides/ios.md)）。
 - **Xbox 手柄**：Windows 被控支持实体手柄直通与 Android 屏幕虚拟手柄（最多 4 个、带震动）。
 - **原生 AI Agent 与命令行**：一键装好 Skill，Claude Code / Codex 就能跨电脑干两件事——**像人一样直接看屏幕点桌面软件**（截屏、识别按钮、点击输入，无需命令行），以及**远程跑命令、传文件**。
 - **轻量免账号**：Windows 单个约 24 MB exe 双击即用，macOS 为原生 App（[macOS 指南](docs/guides/macos.md)），Linux 提供 `desktop` / `desktop-legacy`（`.deb`）与 `headless`（`.tar.gz`）三种变体，免注册登录，支持自定义主题与扫码连接。
@@ -108,7 +108,7 @@
 
 双端均支持控制 **Windows、macOS 与 Linux**（连接 Mac 自动切换 Mac 键位与快捷键），并支持与电脑双向互传文件、相册图片与文本：
 
-- **Android**：下载 `remote-control.apk`（约 7.4 MB，Android 10+，arm64），支持局域网发现、离线扫码、电脑导播台、双向剪贴板同步、虚拟屏刷新率选择、触控板 / 直触双模式、外接游戏鼠标、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、分享码导入导出），详见 [Android 使用指南](docs/guides/android.md)。
+- **Android**：下载 `remote-control.apk`（约 7.4 MB，Android 10+，arm64），支持局域网发现、离线扫码、电脑导播台、双向剪贴板同步、虚拟屏刷新率选择、触控板 / 直触双模式、外接游戏鼠标、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、右键模式键、按键独立灵敏度、小键盘与鼠标侧键、分享码导入导出），详见 [Android 使用指南](docs/guides/android.md)。
 - **iOS / iPadOS（测试版，iOS 16+）**：从 GitHub Actions 获取未签名 IPA 自签安装，支持导播台、画中画（PiP）、Apple Pencil 与 iPad 外接键鼠，详见 [iOS 使用指南](docs/guides/ios.md)。
 
 <p align="center">

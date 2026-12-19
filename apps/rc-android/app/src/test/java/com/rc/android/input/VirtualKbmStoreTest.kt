@@ -677,4 +677,30 @@ class VirtualKbmStoreTest {
             }
         }
     }
+
+    @Test fun perControlSensitivityRmbModeAndSideButtonsRoundTrip() {
+        val controls = listOf(
+            KbmControl("orb", KbmControlType.LOOK_ORB, 20f, 50f, sensitivity = 1.8f),
+            KbmControl("fire", KbmControlType.FIRE_AIM, 40f, 50f, binding = KbmBinding(mouseAction = KbmMouseAction.LMB)),
+            KbmControl("rmb", KbmControlType.RMB_MODE, 60f, 50f),
+            KbmControl("side", KbmControlType.KEY, 70f, 50f, binding = KbmBinding(mouseAction = KbmMouseAction.SIDE1)),
+            KbmControl("num", KbmControlType.KEY, 80f, 50f, binding = KbmBinding(listOf("Num7"))),
+        )
+        val profile = KbmProfile("p", "name", false, KbmCameraMode.FPS_LOOK, layouts = KbmLayouts(controls, controls))
+        val code = VirtualKbmCodec.encodeShareCode(profile)
+        assertTrue(code.contains("\"sensitivity\":1.8"))
+        assertTrue(code.contains("\"type\":\"rmb_mode\""))
+        assertTrue(code.contains("\"mouseAction\":\"Mouse4\""))
+        assertEquals(profile.copy(id = "fresh", builtin = false), decode(code))
+    }
+
+    @Test fun defaultControlSensitivityStaysOutOfTheShareCode() {
+        val profile = KbmProfile("p", "name", false, KbmCameraMode.FPS_LOOK,
+            layouts = KbmLayouts(listOf(KbmControl("orb", KbmControlType.LOOK_ORB, 20f, 50f)), emptyList()))
+        val code = VirtualKbmCodec.encodeShareCode(profile)
+        // Only the profile-level field is written; a control at 1.0 adds nothing.
+        assertEquals(1, Regex("\"sensitivity\"").findAll(code).count())
+        val decoded = decode(share("""{"id":"orb","type":"look_orb","x":20,"y":50}"""))
+        assertEquals(1f, decoded.layouts.landscape.single().sensitivity, 0f)
+    }
 }

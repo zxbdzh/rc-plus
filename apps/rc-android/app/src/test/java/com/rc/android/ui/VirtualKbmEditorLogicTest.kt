@@ -384,4 +384,21 @@ class VirtualKbmEditorLogicTest {
         editor = editor.cycleMode(fire.id)
         assertEquals(KbmTriggerMode.HOLD, editor.selected?.triggerMode)
     }
+
+    @Test fun rmbModeControlNeedsNoBindingAndSensitivityIsClamped() {
+        val added = KbmEditorState(emptyList()).addControl(KbmControlType.RMB_MODE).selected!!
+        assertNull(added.binding)
+        assertEquals(KbmControlHaptic.MEDIUM, added.haptic)
+        assertEquals(1f, added.sensitivity)
+
+        val orb = KbmControl("orb1", KbmControlType.LOOK_ORB, 30f, 40f)
+        var editor = KbmEditorState(listOf(orb)).select(orb.id).setSensitivity(orb.id, 1.5f)
+        assertEquals(1.5f, editor.selected!!.sensitivity)
+        editor = editor.setSensitivity(orb.id, 99f)
+        assertEquals(KBM_MAX_SENSITIVITY, editor.selected!!.sensitivity)
+        editor = editor.setSensitivity(orb.id, -1f)
+        assertEquals(KBM_MIN_SENSITIVITY, editor.selected!!.sensitivity)
+        editor = editor.setSensitivity(orb.id, Float.NaN)
+        assertEquals(1f, editor.selected!!.sensitivity)
+    }
 }

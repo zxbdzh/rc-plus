@@ -1301,4 +1301,61 @@ class VirtualKbmEngineTest : KbmInputSink, KbmTimerScheduler {
         advance(500)
         expect()
     }
+
+    @Test fun rightClickModeKeyTurnsBlankPressIntoHeldRightButton() {
+        val rmbMode = KbmControl("rmbMode", KbmControlType.RMB_MODE, 80f, 50f)
+        setup(rmbMode, mode = KbmCameraMode.FPS_LOOK, blankTapMode = KbmBlankTapMode.LEFT)
+        // Without the mode key a blank tap is still a left click.
+        down(1, 500)
+        up(1, 500)
+        advance(60)
+        expect("b0:true", "b0:false")
+
+        // Holding the mode key: the press is a held right button that still looks around, with no left click.
+        down(2, 800)
+        expect()
+        assertTrue(down(3, 500))
+        expect("b1:true")
+        move(3, 505)
+        expect("d5,0")
+        advance(300)
+        expect()
+        assertTrue(up(3, 505))
+        expect("b1:false")
+        up(2, 800)
+        expect()
+
+        // After releasing the mode key the next blank tap is a left click again.
+        down(4, 500)
+        up(4, 500)
+        advance(60)
+        expect("b0:true", "b0:false")
+    }
+
+    @Test fun rightClickModeKeyClaimsBlankTapInMmoMode() {
+        val rmbMode = KbmControl("rmbMode", KbmControlType.RMB_MODE, 80f, 50f)
+        setup(rmbMode, mode = KbmCameraMode.MMO_BLANK_RMB)
+        down(1, 800)
+        assertTrue(down(2, 500))
+        expect("b1:true")
+        move(2, 506)
+        expect("d6,0")
+        assertTrue(up(2, 506))
+        expect("b1:false")
+        up(1, 800)
+        expect()
+    }
+
+    @Test fun lookControlsScaleDeltasByTheirOwnSensitivity() {
+        setup(fire.copy(sensitivity = 2f), orb.copy(sensitivity = .5f), mode = KbmCameraMode.FPS_LOOK)
+        down(1, 400)
+        move(1, 410) // 10 * 2
+        expect("b0:true", "d20,0")
+        down(2, 200)
+        move(2, 210) // 10 * 0.5
+        expect("b1:true", "d5,0")
+        up(2, 210)
+        up(1, 410)
+        expect("b1:false", "b0:false")
+    }
 }

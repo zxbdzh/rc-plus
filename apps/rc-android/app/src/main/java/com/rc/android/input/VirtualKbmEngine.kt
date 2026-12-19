@@ -185,6 +185,7 @@ internal class DefaultKbmGestureEngine(
     private val density get() = viewport.density
     private val hasActiveInput get() = pointers.isNotEmpty() || ledger.toggles.isNotEmpty() || ledger.hasHeld
 
+    private val rmbModeActive get() = pointers.values.any { it.control?.type == KbmControlType.RMB_MODE }
     override fun updateConfig(profile: KbmProfile, viewport: KbmViewport, isTesting: Boolean) {
         val output = if (isTesting) null else sink
         if (profile == this.profile && viewport == this.viewport && output === ledger.sink) return
@@ -340,9 +341,15 @@ internal class DefaultKbmGestureEngine(
                 }
                 press(p, it, control.triggerMode)
             }
+            KbmControlType.RMB_MODE -> onHaptic(KbmHapticCue.KEY_CLICK, control.haptic)
             null -> when (mode) {
                 KbmCameraMode.PASSTHROUGH -> return false
-                KbmCameraMode.FPS_LOOK -> {
+                KbmCameraMode.FPS_LOOK -> if (rmbModeActive) {
+                    // The held mode key turns this press into a held right button that still looks around.
+                    onBlankHaptic(KbmHapticCue.KEY_CLICK)
+                    holdRight(p)
+                    ledger.look(pointerId)
+                } else {
                     onBlankHaptic(KbmHapticCue.LOOK_TOUCH)
                     ledger.look(pointerId)
                     if (profile?.blankTapMode != KbmBlankTapMode.OFF) {
@@ -360,9 +367,15 @@ internal class DefaultKbmGestureEngine(
                     }
                 }
                 KbmCameraMode.MMO_BLANK_RMB -> {
-                    // Observe without consuming the tap; claim only once it becomes a drag.
-                    pointers[pointerId] = p
-                    return false
+                    if (rmbModeActive) {
+                        onBlankHaptic(KbmHapticCue.KEY_CLICK)
+                        holdRight(p)
+                        ledger.look(pointerId)
+                    } else {
+                        // Observe without consuming the tap; claim only once it becomes a drag.
+                        pointers[pointerId] = p
+                        return false
+                    }
                 }
             }
         }
@@ -466,6 +479,7 @@ internal class DefaultKbmGestureEngine(
     }
 
     private fun holdRight(p: Pointer) {
+        if (p.right) return
         p.right = true
         ledger.button(ExternalMouseButtons.HOST_RIGHT, true)
     }
@@ -537,7 +551,7 @@ internal class DefaultKbmGestureEngine(
         p.y = yPx
         val distance = hypot(xPx - p.startX, yPx - p.startY) / density
         when (p.control?.type) {
-            KbmControlType.KEY -> return true
+            KbmControlType.KEY, KbmControlType.RMB_MODE -> return true
             KbmControlType.STICK -> {
                 updateStick(p, xPx, yPx)
                 return true
@@ -580,7 +594,7 @@ internal class DefaultKbmGestureEngine(
             }
         }
         if (ledger.isLooking(pointerId)) {
-            val gain = checkNotNull(profile).sensitivity
+            val gain = checkNotNull(profile).sensitivity * (p.control?.sensitivity ?: 1f)
             ledger.deltas.add(dx * gain, dy * gain)
         }
         return true
@@ -599,12 +613,12 @@ internal class DefaultKbmGestureEngine(
             }
         } else if (p.control == null && !p.dismissWheel && profile?.cameraMode == KbmCameraMode.FPS_LOOK &&
             !p.dragging && !p.blankLongHeld && profile?.blankTapMode == KbmBlankTapMode.LEFT &&
-            hypot(xPx - p.startX, yPx - p.startY) / density < KBM_BLANK_DRAG_DP
+            hypot(xPx - p.startX, yPx - p.startY) / density < KBM_BLANK_DRAG_DP && !p.right
         ) {
             tap(KbmBinding(mouseAction = KbmMouseAction.LMB))
         }
         finish(p)
-        return p.dismissWheel || p.control != null || p.dragging || profile?.cameraMode == KbmCameraMode.FPS_LOOK
+        return p.dismissWheel || p.control != null || p.dragging || p.right || profile?.cameraMode == KbmCameraMode.FPS_LOOK
     }
 
     private fun finish(p: Pointer) {
