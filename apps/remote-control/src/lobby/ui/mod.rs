@@ -322,73 +322,76 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
             min_inner_size: [720.0, 496.0],
             hidden,
         },
-        move |ctx, hwnd| {
-            setup(ctx);
-            let repaint_ctx = ctx.clone();
-            b.on_change(move || repaint_ctx.request_repaint());
-            App {
-                hwnd,
-                b,
-                page: Page::Devices,
-                hotkeys: None,
-                hotkeys_load_failed: false,
-                recording: None,
-                hotkeys_open: false,
-                paste: String::new(),
-                copied: None,
-                qr: None,
-                toasts: Vec::new(),
-                next_id: 1,
-                seen_notice: None,
-                cards: Cards::default(),
-                renaming: None,
-                why: None,
-                confirm: None,
-                text_send: None,
-                incoming_text: None,
-                name: String::new(),
-                saved: None,
-                adding_relay: false,
-                relay_paste: String::new(),
-                update_later: false,
-                trans_tip_dismissed: false,
-                #[cfg(target_os = "macos")]
-                permissions: mac_permissions::PermissionGuide::default(),
-                relay_probe_at: None,
-                page_anim: None,
-                scroll_to_dev: None,
-                highlight_dev: None,
-                scroll_to_settings: None,
-                highlight_settings: None,
-                focus_name: false,
-                skill_state: crate::term::skill_state(),
-                self_update: SelfUpdate::default(),
-                net_check: NetCheck::default(),
-                host_only: false,
-                fleet_mode: false,
-                vdisp_info_open: false,
-                vdisp_err_open: false,
-                vdisp_add_open: false,
-                vdisp_w: "1920".into(),
-                vdisp_h: "1080".into(),
-                vdisp_hz: "60".into(),
-                vdisp_form_init: false,
-                theme_diy_open: false,
-                theme_save_due: None,
-                hosting_active: false,
-                file_picker: None,
-                file_jobs: Default::default(),
-                remote_cfg: None,
-                remote_cfg_generation: 0,
-                admin_events: Arc::new(Mutex::new(Vec::new())),
-                remote_update: Default::default(),
-                deploy_opts: DeployExportOpts::default(),
-            }
-        },
+        move |ctx, hwnd| App::new(ctx, hwnd, b),
     )
     .map_err(|e| anyhow::anyhow!("lobby window: {e}"))
 }
 
+impl App {
+    fn new(ctx: &egui::Context, hwnd: HWND, b: Backend) -> Self {
+        setup(ctx);
+        let repaint_ctx = ctx.clone();
+        b.on_change(move || repaint_ctx.request_repaint());
+        App {
+            hwnd,
+            b,
+            page: Page::Devices,
+            hotkeys: None,
+            hotkeys_load_failed: false,
+            recording: None,
+            hotkeys_open: false,
+            paste: String::new(),
+            copied: None,
+            qr: None,
+            toasts: Vec::new(),
+            next_id: 1,
+            seen_notice: None,
+            cards: Cards::default(),
+            renaming: None,
+            why: None,
+            confirm: None,
+            text_send: None,
+            incoming_text: None,
+            name: String::new(),
+            saved: None,
+            adding_relay: false,
+            relay_paste: String::new(),
+            update_later: false,
+            trans_tip_dismissed: false,
+            #[cfg(target_os = "macos")]
+            permissions: mac_permissions::PermissionGuide::default(),
+            relay_probe_at: None,
+            page_anim: None,
+            scroll_to_dev: None,
+            highlight_dev: None,
+            scroll_to_settings: None,
+            highlight_settings: None,
+            focus_name: false,
+            skill_state: crate::term::skill_state(),
+            self_update: SelfUpdate::default(),
+            net_check: NetCheck::default(),
+            host_only: false,
+            fleet_mode: false,
+            vdisp_info_open: false,
+            vdisp_err_open: false,
+            vdisp_add_open: false,
+            vdisp_w: "1920".into(),
+            vdisp_h: "1080".into(),
+            vdisp_hz: "60".into(),
+            vdisp_form_init: false,
+            theme_diy_open: false,
+            theme_save_due: None,
+            hosting_active: false,
+            file_picker: None,
+            file_jobs: Default::default(),
+            remote_cfg: None,
+            remote_cfg_generation: 0,
+            admin_events: Arc::new(Mutex::new(Vec::new())),
+            remote_update: Default::default(),
+            deploy_opts: DeployExportOpts::default(),
+        }
+    }
+}
 
 impl host::LobbyApp for App {
     /// Under everything: the window's tint over the backdrop, or its solid
@@ -1053,23 +1056,104 @@ mod tests {
     }
 
     #[test]
-    fn remote_update_uses_peer_os_not_reverse_trust() {
+    fn remote_update_and_power_use_peer_os_not_reverse_trust() {
         use rc_proto::proto::*;
         let mut d = test_device(false, Status::Online { path: PathKind::Direct, rtt_ms: 1.0 });
         d.version = "1.3.6-1".into();
         for platform in [PLATFORM_PC, PLATFORM_MACOS, PLATFORM_LINUX, PLATFORM_ANDROID] {
             d.platform = platform;
-            assert!(!d.can_remote_update());
+            assert!(!d.is_windows_plus());
         }
         d.platform = PLATFORM_WINDOWS;
         d.auto = false;
-        assert!(d.can_remote_update());
+        assert!(d.is_windows_plus());
         d.phone = true;
-        assert!(!d.can_remote_update());
+        assert!(!d.is_windows_plus());
         d.phone = false;
         for version in ["", "1.3.6", "1.3.7-rc1"] {
             d.version = version.into();
-            assert!(!d.can_remote_update());
+            assert!(!d.is_windows_plus());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remote_update_and_power_actions_appear_in_both_device_menus() {
+        use super::host::LobbyApp;
+        use egui::{Event, PointerButton};
+        // A trusted device does not need permission to control us for us to control it.
+        let mut dev = test_device(false, Status::Online { path: PathKind::Direct, rtt_ms: 1.0 });
+        dev.auto = false;
+        dev.version = "1.3.6-1".into();
+        dev.platform = rc_proto::proto::PLATFORM_WINDOWS;
+        dev.name = "RC-Test".into();
+        let card = Id::new(("dev-card", dev.id));
+        let b = Backend::for_device(dev);
+        for button in [PointerButton::Secondary, PointerButton::Primary] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(&ctx, HWND::default(), b.clone());
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 496.0));
+            let mut time = 0.0;
+            let mut frame = |events| {
+                time += 0.5;
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+                }, |ui| app.ui(ui))
+            };
+            frame(vec![]);
+            frame(vec![]);
+            let center = ctx.read_response(card).unwrap().rect.center();
+            frame(vec![Event::PointerMoved(center)]);
+            frame(vec![]);
+            let pos = if button == PointerButton::Secondary { center } else {
+                let more = ctx.read_response(card.with("more")).unwrap();
+                assert!(more.rect.width() > 0.0);
+                more.rect.center()
+            };
+            frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
+            }
+            frame(vec![]);
+            let output = frame(vec![]);
+            let labels: Vec<_> = output.shapes.iter().filter_map(|s| {
+                let egui::Shape::Text(t) = &s.shape else { return None };
+                Some((t.galley.text(), t.visual_bounding_rect(), s.clip_rect))
+            }).collect();
+            for label in [tr("文件", "Files"), tr("远程升级", "Remote Update"), tr("关机", "Shut down"),
+                tr("重启", "Restart"), tr("连入后确认", "After connecting"), tr("删除", "Remove")] {
+                assert!(labels.iter().any(|(s, rect, clip)| *s == label && screen.intersect(*clip).contains_rect(*rect)),
+                    "{button:?}: {label} missing or clipped: {labels:?}");
+            }
+            assert!(b.sessions().is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unlock_auth_failure_stays_visible_in_settings_after_toast() {
+        use crate::unlock_auth::Failure;
+        let b = Backend::for_device(test_device(false, Status::Offline));
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(432.0, 250.0));
+        for reason in [Failure::NoDevice, Failure::NotConfigured, Failure::Policy, Failure::Busy, Failure::RetryLimit,
+            Failure::HelloCancelled, Failure::HelloFailed, Failure::AdminCancelled, Failure::AdminFailed,
+            Failure::Logon, Failure::Save, Failure::Helper] {
+            b.finish_unlock_auth(true, Err(reason));
+            assert_eq!(b.take_notices()[0].text, reason.message());
+            let snap = b.snap();
+            assert!(!snap.allow_remote_unlock);
+            let frame = || ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                set_head(ui, tr("后台服务", "Background Service"), None);
+                group(ui, |ui| settings::remote_access_rows(ui, &b, &snap));
+            });
+            frame();
+            let output = frame();
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == reason.message() && screen.intersect(s.clip_rect).contains_rect(t.visual_bounding_rect()))),
+                "{reason:?} missing or clipped");
         }
     }
 

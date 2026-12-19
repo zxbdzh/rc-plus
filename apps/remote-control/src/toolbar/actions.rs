@@ -1078,6 +1078,18 @@ fn act(part: Part) {
     }
 }
 
+fn power_dialog(action: power::PowerAction) -> bool {
+    let owner = HWND(window::this_window() as *mut _);
+    if owner.is_invalid() || window::boss_hidden() || window::is_closed() { return false; }
+    if !unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(owner) }.as_bool() { return false; }
+    window::release_mouse_capture();
+    unsafe {
+        if IsIconic(owner).as_bool() { let _ = ShowWindow(owner, SW_RESTORE); }
+        MessageBoxW(Some(owner), &HSTRING::from(action.prompt()), &HSTRING::from(action.label()),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+    }
+}
+
 /// Bar window proc (also the control/timer hub for `TOOLBAR`).
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
@@ -1120,6 +1132,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = MessageBoxW(Some(owner), &HSTRING::from(message),
                         &HSTRING::from(tr("解锁", "Unlock")), MB_OK | MB_ICONINFORMATION);
                 }
+                power::handle_lobby_prompt(power_dialog);
                 if let Some(reason) = power::take_denial() {
                     let owner = HWND(window::this_window() as *mut _);
                     window::release_mouse_capture();
@@ -1401,10 +1414,7 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         crate::viewer_unlock::start();
                     }
                     if let Some(action) = power_action {
-                        let owner = HWND(window::this_window() as *mut _);
-                        window::release_mouse_capture();
-                        power::confirm(action, || MessageBoxW(Some(owner), &HSTRING::from(action.prompt()),
-                            &HSTRING::from(action.label()), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES);
+                        power::confirm(action, || power_dialog(action));
                     }
                 } else {
                     let _ = InvalidateRect(Some(hwnd), None, false);

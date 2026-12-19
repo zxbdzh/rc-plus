@@ -1043,6 +1043,13 @@ pub(super) fn run_connected(
         let sh = sh.clone();
         rt.spawn(async move { script_loop(&sh, &path).await });
     }
+    #[cfg(windows)]
+    if primary && a.proof_stdin && !a.popout_pipe {
+        if let Err(e) = power::listen_to_lobby() {
+            log!("power prompt unavailable: {e}");
+            status("power_unavailable");
+        }
+    }
     window::run_loop();
     sh.quit.store(true, Ordering::SeqCst);
     if let Some(gp) = sh.gamepad.lock().unwrap().take() {

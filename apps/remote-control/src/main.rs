@@ -585,7 +585,7 @@ fn main() -> Result<()> {
     };
     match cmd {
         #[cfg(all(windows, win_mac_desktop))]
-        Cmd::UnlockAuth { state } => unlock_auth::run(state == "on"),
+        Cmd::UnlockAuth { state } => std::process::exit(unlock_auth::run(state == "on")),
         #[cfg(feature = "desktop")]
         Cmd::Lobby(a) => {
             #[cfg(win_mac_desktop)]
