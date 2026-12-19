@@ -25,6 +25,7 @@ internal object Scan {
     const val CAPS = 0x3A
     const val WIN = 0xE05B
     const val HOME = 0xE047
+    const val INSERT = 0xE052
     const val UP = 0xE048
     const val PGUP = 0xE049
     const val LEFT = 0xE04B
@@ -79,6 +80,7 @@ internal const val MODIFIER_LOCK_WINDOW_MS = 380L
 internal const val KEY_REPEAT_INITIAL_DELAY_MS = 320L
 
 internal fun keyRepeatIntervalMs(step: Int): Long = (110L - step * 11L).coerceAtLeast(55L)
+
 
 /**
  * Unified modifier state machine for Ctrl / Alt / Shift / Win:

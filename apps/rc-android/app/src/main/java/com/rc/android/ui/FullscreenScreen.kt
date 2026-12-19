@@ -2222,7 +2222,6 @@ fun FullscreenScreen(
 
         // P3 Morphing Capsule Keyboard (in-place morph from main capsule + independent bottom PC keyboard + customizer)
         val screenHDp = config.screenHeightDp.toFloat()
-        val compactKeys = screenHDp < 480f
         val isWideMorph = capLandscape || config.screenWidthDp >= 560
         var morphSavedPos by remember(capLandscape, morphPosResetTick) {
             mutableStateOf(MorphKeyStore.loadPos(context, capLandscape))
@@ -2630,7 +2629,6 @@ fun FullscreenScreen(
                 .onSizeChanged { pcKbHeightPx = it.height },
         ) {
             RemoteKeyBar(
-                compact = compactKeys,
                 phoneKeyboardOn = false,
                 pcKeyboardOpen = true,
                 hasHardwareKeyboard = hasHardwareKeyboard,

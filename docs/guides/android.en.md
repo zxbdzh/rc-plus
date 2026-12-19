@@ -99,9 +99,9 @@ Visual rings under your finger show what the PC received:
 
 Tap ⌨ on the capsule or tap with three fingers to open the draggable floating keyboard & shortcut bar (remembers separate portrait/landscape positions without forcing the system IME open):
 
-- **Three input modes**: **Draft box** (compose Chinese/voice text with your phone IME and send, or tap `↵` for Enter), **`Aa` direct input** (pass keystrokes straight to the PC), and **full PC keyboard** (`Esc`, `Tab`, F1–F12, arrows, `Home` / `End` / `Del`, etc.).
+- **Three input modes**: **Draft box** (compose Chinese/voice text with your phone IME and send, or tap `↵` for Enter), **`Aa` direct input** (pass keystrokes straight to the PC), and **full PC keyboard** (big keys on two pages: page 1 is digits, letters, backspace, space and Enter, sent straight to the PC without the draft box; page 2 holds `Esc`, `Tab`, F1–F12, symbols, arrows, `Home` / `End` / `Ins` / `Del` / `PgUp` / `PgDn`). Swipe left/right on the keyboard or tap the dots at the bottom to switch pages.
 - **Customizable shortcuts & width**: in Control Center → **Customize Keyboard Shortcuts**, long-press to reorder keys and adjust landscape bar width.
-- **`Ctrl` / `Alt` / `Shift` / `Win`**: tap once (light blue) to apply to the next key only, e.g. `Ctrl` then `C`. Double-tap (solid blue) to keep it held; tap again to release.
+- **`Ctrl` / `Alt` / `Shift` / `Win`**: always on the first row of the PC keyboard, on both pages. Tap once (light blue) to apply to the next key only, e.g. `Ctrl` then `C`. Double-tap (solid blue) to keep it held; tap again to release.
 
 ## 8. External mouse and Xbox gamepad
 

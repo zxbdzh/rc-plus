@@ -2095,6 +2095,9 @@ html[data-theme="glass-dark"] .scan-hero {
 .kbar-v2.p3m-bottom .pk .r { display: flex; gap: 3px; align-items: center; }
 .kbar-v2.p3m-bottom .pk .kc { height: 28px; min-width: 0; padding: 0 3px; font-size: 10.5px; border-radius: 7px; }
 .landscape .kbar-v2.p3m-bottom .pk .kc { height: 22px; font-size: 9.5px; }
+.kbar-v2.p3m-bottom .pk .pk-dots { display: flex; justify-content: center; gap: 6px; padding: 3px 0 1px; }
+.kbar-v2.p3m-bottom .pk .pk-dots i { width: 8px; height: 4px; border-radius: 2px; background: rgba(255,255,255,.25); cursor: pointer; }
+.kbar-v2.p3m-bottom .pk .pk-dots i.on { width: 18px; background: rgba(255,255,255,.8); }
 .kbar-v2.p3m-bottom .v2-ime { background: rgba(18,19,24,.95); border-top: .75px solid rgba(255,255,255,.14); padding: 7px 6px 10px; }
 .kbar-v2.p3m-bottom .v2-ime .ik.ent { background: #f5f5f7 !important; color: #141519 !important; font-weight: 700; }
 .kbar-v2.p3m-bottom .v2-ime .ik.ent:active { background: #fff !important; }
@@ -4335,6 +4338,21 @@ const PCK = [
   ['Caps', ...'asdfghjkl', ';', "'", 'Enter'],
   ['Shift', ...'zxcvbnm', ',', '.', '/', '↑', 'Home'],
   ['Ctrl', 'Win', 'Alt', 'Space', '←', '↓', '→', 'End'],
+];
+// 电脑键盘两页（与 App 一致）：每页四行、每行十个键宽；第一页打字，第二页功能键与符号
+const PCK_PAGES = [
+  [
+    [...'1234567890'],
+    [...'qwertyuiop'],
+    [...'asdfghjkl', 'Bksp'],
+    [...'zxcvbnm', ['Space', 1.5], ['Enter', 1.5]],
+  ],
+  [
+    ['Esc', ...Array.from({ length: 12 }, (_, i) => ['F' + (i + 1), 0.75])],
+    [['Tab', 1.5], ['Caps', 1.5], '-', '=', '[', ']', '\\', ';', "'"],
+    ['`', ',', '.', '/', 'Ins', 'Del', 'Home', 'End', 'PgUp', 'PgDn'],
+    [['←', 2.5], ['↑', 2.5], ['↓', 2.5], ['→', 2.5]],
+  ],
 ];
 const SHIFTED = { '`': '~', 1: '!', 2: '@', 3: '#', 4: '$', 5: '%', 6: '^', 7: '&', 8: '*', 9: '(', 0: ')', '-': '_', '=': '+', '[': '{', ']': '}', '\\': '|', ';': ':', "'": '"', ',': '<', '.': '>', '/': '?' };
 const MODS = ['Shift', 'Ctrl', 'Alt', 'Win'];
@@ -7504,12 +7522,14 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     if (f.pckb) {
       const mac = isMacHost();
       const macKeyDisp = k => mac ? ({ Win: '⌘', Alt: '⌥', Ctrl: '⌃' }[k] || keyLabel(k)) : keyLabel(k);
-      const pk = `<div class="pk">${PCK.map(r => `<div class="r">${r.map(k => {
+      const page = f.pcPage || 0;
+      const rowHtml = r => `<div class="r">${r.map(x => {
+        const [k, w] = Array.isArray(x) ? x : [x, 1];
         const mod = MODS.includes(k), st = mod ? A.mods[k] : 0;
         const cls = st === 2 ? 'lock' : st === 1 || (k === 'Caps' && A.caps) ? 'on' : '';
-        const flex = k === 'Space' ? 'flex:5' : ['Bksp', 'Tab', 'Caps', 'Enter', 'Shift'].includes(k) ? 'flex:1.6' : '';
-        return `<div class="kc ${cls}" style="${flex}" data-key="${esc(k)}">${esc(macKeyDisp(k))}</div>`;
-      }).join('')}</div>`).join('')}</div>`;
+        return `<div class="kc ${cls}" style="flex:${w}" data-key="${esc(k)}">${esc(macKeyDisp(k))}</div>`;
+      }).join('')}</div>`;
+      const pk = `<div class="pk" id="p3mPcKeys">${rowHtml(['Ctrl', 'Shift', 'Alt', 'Win'])}${PCK_PAGES[page].map(rowHtml).join('')}<div class="pk-dots">${PCK_PAGES.map((_, i) => `<i class="${i === page ? 'on' : ''}" onclick="A.full.pcPage=${i};render()"></i>`).join('')}</div></div>`;
       return `<div class="kbar-v2 p3m-bottom" id="p3mBottom" data-k="p3m-pc" onclick="event.stopPropagation()"><div class="v2-ext">${pk}</div></div>`;
     }
     if (f.ime) {
@@ -7524,6 +7544,24 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     }
     return '';
   };
+
+  // 电脑键盘页：左右滑动切页，抬手没滑动才发键（与 App 一致）
+  let pkSw = null;
+  document.addEventListener('pointerdown', e => {
+    const box = e.target.closest('#p3mPcKeys'); if (!box) return;
+    pkSw = { x: e.clientX, y: e.clientY, key: e.target.closest('.kc') };
+    e.stopPropagation();
+  }, true);
+  document.addEventListener('pointerup', e => {
+    if (!pkSw) return; const sw = pkSw; pkSw = null;
+    const dx = e.clientX - sw.x, dy = e.clientY - sw.y;
+    if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy)) {
+      const f = A.full, cur = f.pcPage || 0;
+      f.pcPage = Math.max(0, Math.min(PCK_PAGES.length - 1, cur + (dx < 0 ? 1 : -1)));
+      return render();
+    }
+    if (sw.key && sw.key.dataset.key) pcKey(sw.key.dataset.key);
+  }, true);
 
   render();
 })();

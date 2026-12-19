@@ -5,7 +5,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +42,23 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.TextUnit
+import kotlin.math.abs
 internal enum class KeyBarModState { Off, Armed, Locked }
 
 internal enum class KbTab { Ime, Pc }
@@ -63,44 +79,103 @@ private fun letters(row: String, base: Int) = row.mapIndexed { i, c ->
     K(c.toString(), base + i, isLetter = true, shiftLabel = c.uppercase())
 }
 
-private val PcRows: List<List<K>> = listOf(
-    listOf(K("Esc", Scan.ESC)) + (1..12).map { K("F$it", Scan.f(it)) } + K("Del", Scan.DELETE, repeat = true),
-    listOf(K("`", 0x29, shiftLabel = "~")) +
-        "1234567890".mapIndexed { i, c ->
-            K(c.toString(), 0x02 + i, shiftLabel = ")!@#$%^&*(".let { s -> s[(i + 1) % 10].toString() })
-        } +
-        listOf(
+/** Sticky modifier row shown on every page. */
+private val PcModifierRow: List<K> = listOf(
+    K("Ctrl", Scan.CTRL, mod = true),
+    K("Shift", Scan.SHIFT, mod = true),
+    K("Alt", Scan.ALT, mod = true),
+    K("Win", Scan.WIN, mod = true),
+)
+
+/**
+ * UU-style two-page keyboard, four rows of ten key widths each. Page 1 is for typing (digits,
+ * letters, backspace, space, enter); page 2 holds everything else.
+ */
+private val PcKeyPages: List<List<List<K>>> = listOf(
+    listOf(
+        "1234567890".mapIndexed { i, c -> K(c.toString(), 0x02 + i, shiftLabel = "!@#$%^&*()"[i].toString()) },
+        letters("qwertyuiop", 0x10),
+        letters("asdfghjkl", 0x1E) + K("Bksp", Scan.BACKSPACE, repeat = true),
+        letters("zxcvbnm", 0x2C) + listOf(K("Space", Scan.SPACE, w = 1.5f), K("Enter", Scan.ENTER, w = 1.5f)),
+    ),
+    listOf(
+        listOf(K("Esc", Scan.ESC)) + (1..12).map { K("F$it", Scan.f(it), w = 0.75f) },
+        listOf(K("Tab", Scan.TAB, w = 1.5f), K("Caps", Scan.CAPS, w = 1.5f, caps = true)) + listOf(
             K("-", 0x0C, shiftLabel = "_"),
             K("=", 0x0D, shiftLabel = "+"),
-            K("Bksp", Scan.BACKSPACE, w = 1.6f, repeat = true),
+            K("[", 0x1A, shiftLabel = "{"),
+            K("]", 0x1B, shiftLabel = "}"),
+            K("\\", 0x2B, shiftLabel = "|"),
+            K(";", 0x27, shiftLabel = ":"),
+            K("'", 0x28, shiftLabel = "\""),
         ),
-    listOf(K("Tab", Scan.TAB, w = 1.4f)) + letters("qwertyuiop", 0x10) +
-        listOf(K("[", 0x1A, shiftLabel = "{"), K("]", 0x1B, shiftLabel = "}"), K("\\", 0x2B, w = 1.2f, shiftLabel = "|")),
-    listOf(K("Caps", Scan.CAPS, w = 1.7f, caps = true)) + letters("asdfghjkl", 0x1E) +
-        listOf(K(";", 0x27, shiftLabel = ":"), K("'", 0x28, shiftLabel = "\""), K("Enter", Scan.ENTER, w = 1.9f)),
-    listOf(K("Shift", Scan.SHIFT, w = 2.4f, mod = true)) + letters("zxcvbnm", 0x2C) +
         listOf(
+            K("`", 0x29, shiftLabel = "~"),
             K(",", 0x33, shiftLabel = "<"),
             K(".", 0x34, shiftLabel = ">"),
             K("/", 0x35, shiftLabel = "?"),
-            K("↑", Scan.UP, w = 1.2f, repeat = true),
+            K("Ins", Scan.INSERT),
+            K("Del", Scan.DELETE, repeat = true),
             K("Home", Scan.HOME),
+            K("End", Scan.END),
+            K("PgUp", Scan.PGUP),
+            K("PgDn", Scan.PGDN),
         ),
-    listOf(
-        K("Ctrl", Scan.CTRL, w = 1.4f, mod = true),
-        K("Win", Scan.WIN, w = 1.2f, mod = true),
-        K("Alt", Scan.ALT, w = 1.2f, mod = true),
-        K("Space", Scan.SPACE, w = 6.2f),
-        K("←", Scan.LEFT, w = 1.2f, repeat = true),
-        K("↓", Scan.DOWN, w = 1.2f, repeat = true),
-        K("→", Scan.RIGHT, w = 1.2f, repeat = true),
-        K("End", Scan.END),
+        listOf(
+            K("←", Scan.LEFT, w = 2.5f, repeat = true),
+            K("↑", Scan.UP, w = 2.5f, repeat = true),
+            K("↓", Scan.DOWN, w = 2.5f, repeat = true),
+            K("→", Scan.RIGHT, w = 2.5f, repeat = true),
+        ),
     ),
 )
 
+/** [PcKeyPages] with Mac key names when the host is a Mac. */
+internal fun pcKeyPages(macHost: Boolean): List<List<List<K>>> =
+    if (!macHost) {
+        PcKeyPages
+    } else {
+        PcKeyPages.map { page -> page.map { row -> row.map { k -> MAC_PC_KEY_LABELS[k.scan]?.let { k.copy(label = it) } ?: k } } }
+    }
+
+/** The sticky modifier row for the host. */
+internal fun pcModifierRow(macHost: Boolean): List<K> = if (macHost) MacModifierRow else PcModifierRow
+
+/**
+ * Page step for a drag of [dx]/[dy] px: +1 after a left swipe, -1 after a right swipe, 0 while the
+ * drag is still a tap or mostly vertical.
+ */
+internal fun swipePageStep(dx: Float, dy: Float, thresholdPx: Float): Int = when {
+    abs(dx) < thresholdPx || abs(dx) < abs(dy) -> 0
+    dx < 0 -> 1
+    else -> -1
+}
+
+/** Key label size that grows with the key height; long labels shrink to still fit on one line. */
+private fun keyFontSp(label: String, height: Dp, scale: Float = 1f): TextUnit {
+    val base = height.value * 0.36f * scale
+    return when {
+        label.length >= 4 -> (base * 0.75f).sp
+        label.length >= 2 -> (base * 0.85f).sp
+        else -> base.sp
+    }
+}
+
+/**
+ * Waits for the key's own pointer to lift; null when the panel took that pointer over as a page
+ * swipe. Other fingers are ignored, so two-thumb typing and held-modifier chords keep working.
+ */
+private suspend fun AwaitPointerEventScope.awaitOwnUp(id: PointerId): PointerInputChange? {
+    while (true) {
+        val event = awaitPointerEvent()
+        val change = event.changes.firstOrNull { it.id == id } ?: continue
+        if (change.isConsumed) return null
+        if (!change.pressed) return change
+    }
+}
+
 /** Remote PC keyboard and direct IME controls. */@Composable
 internal fun RemoteKeyBar(
-    compact: Boolean,
     phoneKeyboardOn: Boolean,
     pcKeyboardOpen: Boolean,
     hasHardwareKeyboard: Boolean,
@@ -121,8 +196,6 @@ internal fun RemoteKeyBar(
     onModifierUp: ((Int, Boolean, Long) -> Unit)? = null,
     macHost: Boolean = false,
 ) {
-    val pcH = if (compact) 25.dp else 34.dp
-    val gap = if (compact) 4.dp else 5.dp
     val shift = (modStates[Scan.SHIFT] ?: KeyBarModState.Off) != KeyBarModState.Off
     var capsOn by remember { mutableStateOf(false) }
     var kbTab by remember(activeTab) { mutableStateOf(activeTab) }
@@ -231,12 +304,48 @@ internal fun RemoteKeyBar(
             )
         }
 
-        // 2. Pure PC Full Keyboard (bottom-docked, red-tinted × close separated from Del at end of Row 0)
+        // 2. UU-style paged PC keyboard (bottom-docked): sticky modifier row + two pages of big keys
         if (kbTab == KbTab.Pc) {
             val shape = RoundedCornerShape(20.dp)
+            val pages = remember(macHost) { pcKeyPages(macHost) }
+            val modifierRow = remember(macHost) { pcModifierRow(macHost) }
+            var page by remember { mutableIntStateOf(0) }
+            // 键盘占屏高约六成（修饰键行 + 4 行按键 + 页点），手机横屏也有够大的键
+            val rowH = ((LocalConfiguration.current.screenHeightDp * 0.6f - 46f) / 5f).coerceIn(30f, 50f).dp
+            val gap = 4.dp
+            val swipeThresholdPx = with(LocalDensity.current) { 40.dp.toPx() }
+
+            @Composable
+            fun KeyRow(row: List<K>, trailing: @Composable RowScope.() -> Unit = {}) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    row.forEach { k ->
+                        PcKey(
+                            k = k,
+                            height = rowH,
+                            shift = shift,
+                            capsOn = capsOn,
+                            modStates = modStates,
+                            onToggleModifier = onToggleModifier,
+                            onModifierDown = onModifierDown,
+                            onModifierUp = onModifierUp,
+                            onToggleCaps = {
+                                capsOn = !capsOn
+                                currentOnKey(Scan.CAPS)
+                            },
+                            onKey = currentOnKey,
+                        )
+                    }
+                    trailing()
+                }
+            }
+
             Column(
                 modifier = Modifier
-                    .widthIn(max = 740.dp)
+                    .widthIn(max = 960.dp)
                     .fillMaxWidth()
                     .clip(shape)
                     .background(Color(0xEB16171C))
@@ -244,66 +353,80 @@ internal fun RemoteKeyBar(
                     .pointerInput(Unit) {
                         awaitEachGesture { awaitFirstDown(requireUnconsumed = false).consume() }
                     }
-                    .padding(
-                        start = if (compact) 8.dp else 6.dp,
-                        end = if (compact) 8.dp else 6.dp,
-                        top = if (compact) 5.dp else 7.dp,
-                        bottom = if (compact) 5.dp else 7.dp,
-                    ),
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(gap),
-                ) {
-                    (if (macHost) MacPcRows else PcRows).forEachIndexed { ri, row ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(if (ri == 0) 2.5.dp else 3.5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            row.forEach { k ->
-                                PcKey(
-                                    k = k,
-                                    height = pcH,
-                                    shift = shift,
-                                    capsOn = capsOn,
-                                    modStates = modStates,
-                                    onToggleModifier = onToggleModifier,
-                                    onModifierDown = onModifierDown,
-                                    onModifierUp = onModifierUp,
-                                    onToggleCaps = {
-                                        capsOn = !capsOn
-                                        currentOnKey(Scan.CAPS)
-                                    },
-                                    onKey = currentOnKey,
-                                )
-                            }
-                            if (ri == 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .padding(start = 4.dp, end = 2.dp)
-                                        .width(1.dp)
-                                        .height(pcH * 0.62f)
-                                        .background(Color(0x33FFFFFF)),
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .width(24.dp)
-                                        .height(pcH)
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .background(Color(0x2EFF453A))
-                                        .border(0.5.dp, Color(0x4DFF453A), RoundedCornerShape(7.dp))
-                                        .clickable { collapseKeyboard() },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = "×",
-                                        color = Color(0xFFFF857D),
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
+                    .pointerInput(pages.size, swipeThresholdPx) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            var paged = false
+                            do {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!paged) {
+                                    val step = swipePageStep(
+                                        change.position.x - down.position.x,
+                                        change.position.y - down.position.y,
+                                        swipeThresholdPx,
                                     )
+                                    if (step != 0) {
+                                        paged = true
+                                        page = (page + step).coerceIn(0, pages.lastIndex)
+                                    }
                                 }
-                            }
+                                if (paged) change.consume() // 让按下的键知道这是切页滑动，不是点按
+                            } while (change.pressed)
+                        }
+                    }
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+            ) {
+                KeyRow(modifierRow) {
+                    Box(
+                        modifier = Modifier
+                            .width(44.dp)
+                            .height(rowH)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Color(0x2EFF453A))
+                            .border(0.5.dp, Color(0x4DFF453A), RoundedCornerShape(7.dp))
+                            .clickable { collapseKeyboard() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "×",
+                            color = Color(0xFFFF857D),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                AnimatedContent(
+                    targetState = page,
+                    transitionSpec = {
+                        val dir = if (targetState > initialState) 1 else -1
+                        (slideInHorizontally(tween(160)) { dir * it } + fadeIn(tween(160))) togetherWith
+                            (slideOutHorizontally(tween(160)) { -dir * it } + fadeOut(tween(160)))
+                    },
+                    label = "pcKeyPage",
+                ) { p ->
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(top = gap),
+                        verticalArrangement = Arrangement.spacedBy(gap),
+                    ) {
+                        pages[p].forEach { row -> KeyRow(row) }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    pages.indices.forEach { i ->
+                        Box(
+                            modifier = Modifier.size(width = 44.dp, height = 16.dp).clickable { page = i },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = if (i == page) 18.dp else 8.dp, height = 4.dp)
+                                    .clip(CircleShape)
+                                    .background(if (i == page) Color(0xCCFFFFFF) else Color(0x40FFFFFF)),
+                            )
                         }
                     }
                 }
@@ -387,12 +510,7 @@ private fun ModifierKeyCap(
         highlight == KeyBarModState.Armed || pressed -> Color(0x66FFFFFF)
         else -> Color(0x1AFFFFFF)
     }
-    val keyFontSp = when {
-        height < 30.dp -> if (label.length >= 3) 8.5.sp else 10.sp
-        label.length >= 3 -> 9.5.sp
-        label.length == 2 -> 10.5.sp
-        else -> 12.sp
-    }
+    val keyFontSp = keyFontSp(label, height, scale = 1.25f)
     Box(
         modifier = modifier
             .height(height)
@@ -401,12 +519,13 @@ private fun ModifierKeyCap(
             .border(0.5.dp, borderColor, shape)
             .pointerInput(Unit) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false).consume()
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
                     pressed = true
                     playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                     val gesture = currentOnDown()
                     val up = try {
-                        waitForUpOrCancellation()
+                        awaitOwnUp(down.id)
                     } finally {
                         pressed = false
                     }
@@ -460,12 +579,7 @@ private fun KeyCap(
         KeyBarModState.Armed -> Color(0x66FFFFFF)
         KeyBarModState.Off -> Color(0x1AFFFFFF)
     }
-    val keyFontSp = when {
-        height < 30.dp -> if (label.length >= 3) 8.5.sp else 10.sp
-        label.length >= 3 -> 9.5.sp
-        label.length == 2 -> 10.5.sp
-        else -> 12.sp
-    }
+    val keyFontSp = keyFontSp(label, height)
     Box(
         modifier = modifier
             .height(height)
@@ -474,25 +588,29 @@ private fun KeyCap(
             .border(0.5.dp, borderColor, shape)
             .pointerInput(repeat) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false).consume()
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
                     pressed = true
                     playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
-                    currentOnPress()
+                    var fired = false
                     var job: Job? = null
                     if (repeat) {
                         job = scope.launch {
                             delay(KEY_REPEAT_INITIAL_DELAY_MS)
                             var step = 0
                             while (true) {
+                                fired = true
                                 currentOnPress()
                                 delay(keyRepeatIntervalMs(step))
                                 step++
                             }
                         }
                     }
-                    waitForUpOrCancellation()
+                    val up = awaitOwnUp(down.id)
                     job?.cancel()
                     pressed = false
+                    // 抬手才触发：从按键上滑走切页时 up 为 null，不会误触；连发键按住时已经发过
+                    if (up != null && !fired) currentOnPress()
                 }
             },
         contentAlignment = Alignment.Center,
