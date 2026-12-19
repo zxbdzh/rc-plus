@@ -6858,7 +6858,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     toast(A.full.capEdgeHide ? L('已开启：胶囊拖到边缘自动缩为光条', 'Enabled: capsule collapses to edge bar') : L('已关闭：胶囊贴边保持完整显示', 'Disabled: capsule stays full-size at edge'));
   };
 
-  // Morph #cap -> Keyboard Bar WITHOUT auto-popping System IME!
+  // Morph #cap -> Keyboard Bar with the System IME up for direct typing (same as the app)
   window.toggleKb = function() {
     ensureP3();
     const f = A.full;
@@ -6870,7 +6870,9 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       f.kbCust = false;
     } else {
       f.kb = true;
-      f.ime = false;     // NEVER auto-pop System IME! User taps input box to pop IME.
+      f.ime = true;      // 打开键盘条即直输上屏；点输入框才改用草稿框
+      f.imeMode = 'direct';
+      f.inputMode = 'direct';
       f.pckb = false;
       f.kbCust = false;
       if (f.gamepad) { f.gamepad = false; f.gpEdit = false; }
@@ -7319,7 +7321,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     const icBolt = '<svg viewBox="0 0 24 24" style="width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>';
     const grabDots = `<div class="p3m-grab-dots" id="p3mGrab" title="${L('按住 6 点把手拖动位置', 'Drag 6-dot handle to move')}"><i></i><i></i><i></i><i></i><i></i><i></i></div>`;
     const inpWrap = `<div class="p3m-inp-wrap ${!isPreview && f.ime && f.imeMode === 'draft' ? 'focused' : ''}" onclick="p3mFocusInput()">
-      <textarea id="draft" class="p3m-inp" rows="1" placeholder="${wideTakeover ? L('输入文字，超长自动换行可上下滑改…', 'Type here, auto-wraps & scrolls…') : (isWide ? L('点此打字…', 'Type here…') : L('点此打字（支持多行长文本）…', 'Tap to type (multi-line)…'))}" onpointerdown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onfocus="p3mFocusInput()" oninput="p3mOnDraftInput(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendDraft(false);}" spellcheck="false" autocomplete="off">${esc(A.draft || '')}</textarea>
+      <textarea id="draft" class="p3m-inp" rows="1" placeholder="${f.ime && f.imeMode === 'direct' ? L('点此改用草稿框…', 'Tap for a draft…') : wideTakeover ? L('输入文字，超长自动换行可上下滑改…', 'Type here, auto-wraps & scrolls…') : (isWide ? L('点此打字…', 'Type here…') : L('点此打字（支持多行长文本）…', 'Tap to type (multi-line)…'))}" onpointerdown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onfocus="p3mFocusInput()" oninput="p3mOnDraftInput(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendDraft(false);}" spellcheck="false" autocomplete="off">${esc(A.draft || '')}</textarea>
       <button id="p3mClear" class="p3m-clear" style="display:${A.draft ? 'grid' : 'none'}" onclick="p3mClearDraft(event)" title="${L('清空草稿', 'Clear draft')}">×</button>
       <button id="p3mSend" class="p3m-send ${A.draft ? '' : 'dis'}" onclick="event.stopPropagation();sendDraft(false)">${L('发送', 'Send')}</button>
     </div>`;

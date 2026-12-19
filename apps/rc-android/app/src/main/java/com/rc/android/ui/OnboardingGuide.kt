@@ -914,11 +914,11 @@ internal fun MorphKeyboardTutorialOverlay(
                 )
             }
             TutorialBullet(
-                title = if (isEn) "Draft · Aa · Full PC Keyboard" else "草稿框 · Aa 直输 · PC 全键盘",
+                title = if (isEn) "Direct typing · Draft · Full PC Keyboard" else "直输上屏 · 草稿框 · PC 全键盘",
                 body = if (isEn) {
-                    "Tap the input box for multiline drafts; Aa streams keystrokes live; keyboard icon opens the full PC layout."
+                    "Typing goes straight to the PC; tap the input box for a multiline draft; the keyboard icon opens the full PC layout."
                 } else {
-                    "点输入框可写多行草稿再发；点 Aa 实时直输上屏；右侧键盘图标呼出完整 PC 键盘。"
+                    "打开键盘条就直接上屏；点输入框改写多行草稿再发；右侧键盘图标呼出完整 PC 键盘。"
                 },
             )
             TutorialBullet(
