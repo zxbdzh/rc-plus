@@ -236,6 +236,8 @@ impl Node {
                     "lock" => Ok(self.settings(|s| s.lock_control = on)),
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
                     #[cfg(all(windows, win_mac_desktop))]
+                    "remote-unlock" => Err(anyhow!("remote-unlock can only be changed locally: remote-control unlock-auth on|off")),
+                    #[cfg(all(windows, win_mac_desktop))]
                     "remote-power" => match &f[2..] {
                         ["0" | "1"] => {
                             let mut st = self.sh.st.lock().unwrap();
@@ -436,6 +438,8 @@ impl Node {
         );
         #[cfg(all(windows, win_mac_desktop))]
         out.push_str(&format!("remote-power\t{}\n", s.allow_remote_power as u8));
+        #[cfg(all(windows, win_mac_desktop))]
+        out.push_str(&format!("remote-unlock\t{}\n", crate::unlock_auth::enabled() as u8));
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
         // round trip that answers, carrying the data meanwhile); on / down:

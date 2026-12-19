@@ -115,6 +115,7 @@ netdev_snapshot = { package = "netdev", version = "0.46.3", default-features = f
 version = "0.62"
 features = [
     "Foundation",
+    "Security_Credentials_UI",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",
@@ -150,6 +151,7 @@ features = [
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Environment",
+    "Win32_System_EventLog",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",

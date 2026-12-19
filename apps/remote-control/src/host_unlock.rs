@@ -242,9 +242,6 @@ mod tests {
                 }
             }
         }
-        assert!(!logon_handoff::authorized(
-            iroh::SecretKey::generate().public()
-        ));
     }
 
     #[test]

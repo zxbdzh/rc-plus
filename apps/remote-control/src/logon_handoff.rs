@@ -16,8 +16,7 @@ use windows::{
 };
 
 pub fn authorized(_device: iroh::EndpointId) -> bool {
-    // No authority until local elevation can be fenced from service-mode input injection.
-    false
+    crate::unlock_auth::enabled()
 }
 
 pub fn active_account() -> Result<String> {

@@ -38,6 +38,8 @@ mod term;
 mod term_proc;
 #[cfg_attr(not(win_mac_desktop), path = "theme_settings.rs")]
 mod theme;
+#[cfg(all(windows, win_mac_desktop))]
+mod unlock_auth;
 
 #[cfg(win_mac_desktop)]
 include!("desktop_modules.rs");
@@ -86,6 +88,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[cfg(all(windows, win_mac_desktop))]
+    /// Allow remote unlock after local Windows Hello, or revoke it without Hello.
+    UnlockAuth {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     #[cfg(feature = "desktop")]
     /// Open the lobby window (what running without a command does).
     Lobby(lobby::LobbyArgs),
@@ -567,6 +575,8 @@ fn main() -> Result<()> {
         return Ok(());
     };
     match cmd {
+        #[cfg(all(windows, win_mac_desktop))]
+        Cmd::UnlockAuth { state } => unlock_auth::run(state == "on"),
         #[cfg(feature = "desktop")]
         Cmd::Lobby(a) => {
             #[cfg(win_mac_desktop)]
