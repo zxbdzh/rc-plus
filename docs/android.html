@@ -2101,6 +2101,8 @@ html[data-theme="glass-dark"] .scan-hero {
 .kbar-v2.p3m-bottom .v2-ime { background: rgba(18,19,24,.95); border-top: .75px solid rgba(255,255,255,.14); padding: 7px 6px 10px; }
 .kbar-v2.p3m-bottom .v2-ime .ik.ent { background: #f5f5f7 !important; color: #141519 !important; font-weight: 700; }
 .kbar-v2.p3m-bottom .v2-ime .ik.ent:active { background: #fff !important; }
+/* 给模拟系统返回条留出空间，避免它截获分页点和空格键的点击。 */
+.kbar-v2.p3m-bottom :is(.v2-ext, .v2-ime) { padding-bottom: 22px; }
 
 
 /* Drag-and-Drop Shortcut Settings Modal */
