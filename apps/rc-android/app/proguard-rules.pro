@@ -1,3 +1,11 @@
+# security-crypto 引入的 Tink 1.8 仅用它们做静态检查；其他缺类仍须阻断发布。
+-dontwarn com.google.errorprone.annotations.CanIgnoreReturnValue
+-dontwarn com.google.errorprone.annotations.CheckReturnValue
+-dontwarn com.google.errorprone.annotations.Immutable
+-dontwarn com.google.errorprone.annotations.RestrictedApi
+-dontwarn javax.annotation.Nullable
+-dontwarn javax.annotation.concurrent.GuardedBy
+
 # Rust resolves the JNI entry points and callback names at runtime.
 -keep class com.rc.android.nativebridge.RcNative { native <methods>; }
 -keep interface com.rc.android.nativebridge.NativeCallback { <methods>; }
