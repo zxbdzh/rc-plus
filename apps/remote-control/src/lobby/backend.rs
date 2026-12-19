@@ -169,6 +169,7 @@ impl Dev {
     // The controller's local auto-accept flag describes the opposite direction.
     pub fn can_remote_update(&self) -> bool {
         self.listed && !self.phone && self.platform == rc_proto::proto::PLATFORM_WINDOWS
+            && crate::update::is_plus_version(&self.version)
     }
 
     /// Online sends now, offline queues only for My Devices. None disables submission.

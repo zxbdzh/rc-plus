@@ -55,11 +55,15 @@ fn registration_keys() -> (String, String) {
     )
 }
 
-fn installed_path() -> Result<PathBuf> {
+fn program_files() -> Result<PathBuf> {
     let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)? };
     let base = PathBuf::from(OsString::from_wide(unsafe { raw.as_wide() }));
     unsafe { CoTaskMemFree(Some(raw.0.cast())) };
-    Ok(base.join(CP_NAME).join("logon").join(DLL))
+    Ok(base)
+}
+
+fn installed_path() -> Result<PathBuf> {
+    Ok(program_files()?.join(CP_NAME).join("logon").join(DLL))
 }
 
 fn locked_descriptor() -> Result<Owned<HLOCAL>> {
@@ -199,6 +203,50 @@ fn create_locked(path: &Path, sa: &SECURITY_ATTRIBUTES) -> Result<Owned<HANDLE>>
     verify_path(path, true)
 }
 
+// 迁移备份也包含本机身份，目录与每个文件都显式限制为 SYSTEM / 管理员。
+// 不继承用户可写的程序目录权限，也不允许重用或覆盖旧备份。
+pub(crate) fn backup_service_files(files: &[(&Path, &str, &str)]) -> Result<PathBuf> {
+    let root = program_files()?;
+    let _root = open_path(&root, true)?;
+    let app = root.join(CP_NAME);
+    let sd = locked_descriptor()?;
+    let sa = attributes(&sd);
+    let _app = create_locked(&app, &sa)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+    let dir = app.join(format!("before-plus-{stamp}"));
+    unsafe { CreateDirectoryW(&HSTRING::from(dir.as_os_str()), Some(&sa))? };
+    let _dir = verify_path(&dir, true)?;
+    for &(src, name, hash) in files {
+        ensure!(matches!(name, "original.exe.bak" | "device.key" | "devices.txt" | "settings.txt"), "invalid backup entry");
+        let path = dir.join(name);
+        let mut file = new_locked_file(&path, &sa)?;
+        std::io::copy(&mut File::open(src)?, &mut file)?;
+        file.sync_all()?;
+        drop(file);
+        let _checked = verify_path(&path, false)?;
+        ensure!(crate::update::file_sha256(&path)? == hash, "service data changed during backup");
+    }
+    Ok(dir)
+}
+
+fn new_locked_file(path: &Path, sa: &SECURITY_ATTRIBUTES) -> Result<File> {
+    let raw = unsafe {
+        CreateFileW(
+            &HSTRING::from(path.as_os_str()),
+            GENERIC_WRITE.0 | READ_CONTROL.0,
+            Default::default(),
+            Some(sa),
+            CREATE_NEW,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )?
+    };
+    let file = unsafe { File::from_raw_handle(raw.0) };
+    file_info(HANDLE(file.as_raw_handle()), false)?;
+    verify_locked(HANDLE(file.as_raw_handle()))?;
+    Ok(file)
+}
+
 fn stage_dll(exe: &Path, dest: &Path) -> Result<()> {
     // 自用版更新只有一个已验签的 EXE，内嵌同一构建的 DLL，不依赖旁边的旧文件。
     #[cfg(plus_bundled_logon)]
@@ -236,20 +284,8 @@ fn stage_dll(exe: &Path, dest: &Path) -> Result<()> {
     if optional(verify_path(&stage, false))?.is_some() {
         fs::remove_file(&stage)?;
     }
-    let raw = unsafe {
-        CreateFileW(
-            &HSTRING::from(stage.as_os_str()),
-            GENERIC_WRITE.0 | READ_CONTROL.0,
-            Default::default(),
-            Some(&sa),
-            CREATE_NEW,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )?
-    };
+    let mut file = new_locked_file(&stage, &sa)?;
     let result = (|| -> Result<()> {
-        let mut file = unsafe { File::from_raw_handle(raw.0) };
-        file_info(HANDLE(file.as_raw_handle()), false)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         verify_locked(HANDLE(file.as_raw_handle()))?;

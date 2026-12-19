@@ -14,6 +14,9 @@ use sha2::{Digest, Sha256};
 
 pub use crate::release::{APP_VERSION, GITHUB_URL, manifest_urls};
 
+#[cfg(windows)]
+pub(crate) mod takeover;
+
 // 自用版不信任上游签名。无自用公钥的开发构建不允许安装网络更新。
 const UPDATE_PUBLIC_KEY_HEX: Option<&str> = option_env!("RC_PLUS_UPDATE_PUBLIC_KEY");
 
@@ -68,6 +71,10 @@ pub struct ApplyUpdateArgs {
     pub state_dir: Option<PathBuf>,
     #[arg(long)]
     pub attempt_id: Option<String>,
+    // 只能由本地 takeover 预检创建，隐藏的 apply-update 命令不能自行指定迁移来源。
+    #[cfg(windows)]
+    #[arg(skip)]
+    takeover: Option<takeover::Source>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -89,6 +96,8 @@ struct UpdateState {
     expected_version: String,
     attempt_id: Option<String>,
     service: bool,
+    #[serde(default)]
+    takeover: bool,
 }
 
 fn canonical_payload(version: &str, sha256: &str) -> Vec<u8> {
@@ -144,10 +153,14 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
     Some(SemVer { major, minor, patch, revision })
 }
 
+pub(crate) fn is_plus_version(version: &str) -> bool {
+    let Some(v) = parse_semver(version) else { return false };
+    let Some(rev @ 1..=999) = v.revision else { return false };
+    version == format!("{}.{}.{}-{rev}", v.major, v.minor, v.patch)
+}
+
 fn plus_download_urls(version: &str) -> Result<Vec<String>> {
-    let v = parse_semver(version).context("invalid RC Plus version")?;
-    let rev = v.revision.filter(|n| (1..=999).contains(n)).context("missing RC Plus revision")?;
-    if version != format!("{}.{}.{}-{rev}", v.major, v.minor, v.patch) {
+    if !is_plus_version(version) {
         bail!("non-canonical RC Plus version");
     }
     // 清单签名只覆盖版本和文件摘要，不能让镜像指定下载地址。
@@ -633,7 +646,7 @@ fn write_update_result(
     write_json_atomic(&dir.join("update-result.json"), &res)
 }
 
-fn file_sha256(path: &Path) -> io::Result<String> {
+pub(crate) fn file_sha256(path: &Path) -> io::Result<String> {
     let mut sum = Sha256::new();
     let mut f = std::fs::File::open(path)?;
     let mut buf = [0u8; 32 * 1024];
@@ -967,6 +980,10 @@ fn confirm_interrupted_start(target: &Path, state: &UpdateState, state_dir: &Pat
     } else {
         return Ok(false);
     };
+    // 中断时“新进程已启动”不等于旧设备已连通，不可清掉原版备份。
+    if state.takeover && status == "ok" {
+        return Ok(false);
+    }
     if state.attempt_id.is_some()
         && let Some(receipt) = read_update_result(state_dir)
         && receipt.attempt_id == state.attempt_id
@@ -1089,6 +1106,10 @@ fn apply_update_inner(
             return Err(e);
         }
     };
+    #[cfg(windows)]
+    if args.service && args.takeover.is_none() && !crate::install::same_file(&crate::install::live_exe()?, &target) {
+        bail!("use takeover to replace a different Windows service installation");
+    }
     if let Err(e) = wait_pid_exit(args.pid, 15_000) {
         let _ = write_update_result(
             &state_dir,
@@ -1115,6 +1136,10 @@ fn apply_update_inner(
         }
     };
     let backup = with_suffix(&target, ".update-backup");
+    #[cfg(windows)]
+    if args.takeover.is_some() && (journal_path(&state_dir).try_exists()? || backup.try_exists()?) {
+        bail!("unfinished update; recover the existing service before takeover");
+    }
 
     if let Some(state) = load_pending(&state_dir)? {
         if state.service != args.service {
@@ -1123,6 +1148,10 @@ fn apply_update_inner(
         if !confirm_interrupted_start(&target, &state, &state_dir)? {
             restore_attempt(&target, &state, false).context("recover interrupted update; backup preserved")?;
             finish_attempt(&target, &state_dir, &state, "rolled_back", "recovered interrupted update")?;
+        }
+        // 即使旧服务已自行恢复，也不能紧接着按普通更新继续安装。
+        if state.takeover {
+            bail!("original service recovered; repeat RC Plus takeover from a separate copy");
         }
     }
 
@@ -1151,14 +1180,25 @@ fn apply_update_inner(
             .filter(|v| !v.is_empty())
             .context("expected version missing")?
             .to_string();
+        #[cfg(not(windows))]
+        let (old_version, takeover) = (APP_VERSION, false);
+        #[cfg(windows)]
+        let (old_version, takeover) = args.takeover.as_ref().map_or((APP_VERSION, false), |source| {
+            (source.version.as_str(), true)
+        });
         let state = UpdateState {
             old_sha256: file_sha256(&target).with_context(|| format!("hash {}", target.display()))?,
             new_sha256,
-            old_version: APP_VERSION.to_string(),
+            old_version: old_version.to_owned(),
+            takeover,
             expected_version,
             attempt_id: args.attempt_id.clone(),
             service: args.service,
         };
+        #[cfg(windows)]
+        if let Some(source) = &args.takeover {
+            source.backup(&target, &state.old_sha256)?;
+        }
         write_json_atomic(&journal_path(&state_dir), &state).context("persist update journal")?;
         Ok(state)
     })();
@@ -1186,6 +1226,10 @@ fn apply_update_inner(
         } else {
             None
         };
+        #[cfg(windows)]
+        if let Some(source) = &args.takeover {
+            source.verify_files(&target, &state.old_sha256)?;
+        }
         replace_installed(&target, &staged, &backup)?;
         if file_sha256(&target)? != state.new_sha256 {
             bail!("installed executable differs from staged update");
@@ -1196,6 +1240,10 @@ fn apply_update_inner(
                 bail!("service PID did not change after restart (still {pid})");
             }
             verify_service_healthy(&target, pid, Some(&state.expected_version))?;
+            #[cfg(windows)]
+            if let Some(source) = &args.takeover {
+                source.verify_reconnect()?;
+            }
         } else if args.open_lobby {
             spawn_lobby_checked(&target)?;
         } else if interactive_cli {
@@ -1368,6 +1416,8 @@ pub fn run_cli(args: UpdateArgs) -> Result<()> {
                     expected_version: Some(next.clone()),
                     state_dir: Some(state_dir.clone()),
                     attempt_id: None,
+                    #[cfg(windows)]
+                    takeover: None,
                 },
                 target,
                 state_dir,

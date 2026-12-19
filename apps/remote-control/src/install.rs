@@ -227,11 +227,14 @@ pub fn service_exe() -> Option<PathBuf> {
 
 /// The data directory inferred from the installed service's `--key` argument (`None`: no service or no `--key`).
 pub fn service_data_dir() -> Option<PathBuf> {
+    service_key_path()?.parent().map(Path::to_path_buf)
+}
+
+pub(crate) fn service_key_path() -> Option<PathBuf> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
     let svc = mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG).ok()?;
     let cmd = svc.query_config().ok()?.executable_path;
-    let key = service_key_of(cmd.as_os_str()).ok()??;
-    key.parent().map(Path::to_path_buf)
+    service_key_of(cmd.as_os_str()).ok()?
 }
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
@@ -782,12 +785,21 @@ fn helper_exes() -> Vec<PathBuf> {
     v
 }
 
+// “切换至此版本”和批量部署都不能跳过首次接管，尤其不能先改配对文件再报错。
+pub(crate) fn check_install_target(exe: &Path) -> Result<()> {
+    if let Some(old) = service_exe().filter(|old| old.is_file() && !same_file(old, exe)) {
+        crate::update::takeover::require_plus_service(&old)?;
+    }
+    Ok(())
+}
+
 pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>) -> Result<()> {
     require_admin()?;
     if retired_image(&live_exe()?) {
         bail!("cannot install a retired update backup; reopen the installed application");
     }
     let exe = live_exe()?;
+    check_install_target(&exe)?;
     crate::logon_install::register(&exe).context("install the Windows unlock credential provider")?;
     let user_key = user_key.map(Path::to_path_buf).unwrap_or_else(net::default_key_path);
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;

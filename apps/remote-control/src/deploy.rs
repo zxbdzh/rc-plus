@@ -522,6 +522,10 @@ pub fn run_cli(args: DeployArgs) -> Result<()> {
     let mut cfg = parse_deploy_toml(&text)?;
     cfg.install_service &= !args.no_service;
     let key_path = args.key.unwrap_or_else(net::default_key_path);
+    #[cfg(windows)]
+    if cfg.install_service {
+        crate::install::check_install_target(&crate::install::live_exe()?)?;
+    }
     let summary = apply_config(&cfg, &key_path)?;
 
     println!("Device ID: {}", summary.device_id);
@@ -609,6 +613,10 @@ pub fn maybe_apply_adjacent_deploy_toml(key: &Path) -> Option<AdjacentDeployOutc
     let run = || -> Result<AdjacentDeployOutcome> {
         let input = std::fs::read_to_string(&path)?;
         let cfg = parse_deploy_toml(&input)?;
+        #[cfg(windows)]
+        if cfg.install_service {
+            crate::install::check_install_target(&crate::install::live_exe()?)?;
+        }
         let summary = apply_config(&cfg, key)?;
         let receipt = DeployReceipt { path, input };
         if cfg.install_service {

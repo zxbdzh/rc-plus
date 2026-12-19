@@ -110,8 +110,8 @@ fn exercise(root: &Path, hidden: bool) -> Result<()> {
         assert_ne!(new.id(), pid);
         assert_eq!(visible(new.id()), Some(!hidden));
         eprintln!("new PID={}, visible={}, graceful exit confirmed", new.id(), !hidden);
-        let exit = window(new.id(), goaway::WINDOW_CLASS, PCWSTR::null()).context("new exit window")?;
-        unsafe { PostMessageW(Some(exit), WM_CLOSE, Default::default(), LPARAM(0))?; }
+        // 首次接管在交换文件前就要正常退出旧大厅，不依赖原版标题或可见性。
+        close_for_update(capture(&target)?.context("capture lobby before takeover")?)?;
         assert!(new.wait()?.success());
     }
     Ok(())

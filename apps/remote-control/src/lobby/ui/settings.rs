@@ -840,13 +840,13 @@ impl App {
                 let updating = self.remote_update.upgrade().is_some();
                 if !windows.is_empty() || updating {
                     let targets: Vec<_> = windows.iter()
-                        .filter(|d| d.version.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, &d.version))
+                        .filter(|d| crate::update::is_newer(crate::update::APP_VERSION, &d.version))
                         .map(|d| d.id)
                         .collect();
                     let batch_desc = if is_en() {
-                        format!("{} Windows PCs online, {} older/unknown version", windows.len(), targets.len())
+                        format!("{} RC Plus PCs online, {} outdated", windows.len(), targets.len())
                     } else {
-                        format!("当前 {} 台 Windows 电脑在线，其中 {} 台版本较旧或未知", windows.len(), targets.len())
+                        format!("当前 {} 台 RC Plus 电脑在线，其中 {} 台版本较旧", windows.len(), targets.len())
                     };
                     Item::new(Lead::Icon(ic::REFRESH), tr("批量远程升级", "Batch Remote Update"))
                         .desc(&batch_desc)

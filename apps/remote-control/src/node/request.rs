@@ -644,6 +644,13 @@ impl Node {
             {
                 return Err(anyhow!("{}", crate::i18n::tr("仅支持远程升级 Windows 设备", "Only Windows targets support remote update")));
             }
+            // 远程升级由对端下载；原版会去官方源，不能拿它代替首次接管。
+            #[cfg(win_mac_desktop)]
+            if matches!(kind, proto::ADMIN_CHECK_UPDATE | proto::ADMIN_TRIGGER_UPDATE)
+                && !peer.is_some_and(|p| crate::update::is_plus_version(&p.version))
+            {
+                return Err(anyhow!("{}", crate::i18n::tr("请先在目标电脑上切换至 RC Plus", "Switch the target to RC Plus locally first")));
+            }
             peer.and_then(|p| p.conn.as_ref().filter(|c| c.close_reason().is_none()).cloned())
         }
         .ok_or_else(|| anyhow!("{}", crate::i18n::tr("目标设备当前不在线", "Target device is offline")))?;

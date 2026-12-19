@@ -403,6 +403,12 @@ pub fn run(on: bool) -> Result<()> {
         }
         if on {
             hello().context("local Windows Hello confirmation required")?;
+            // 原地接管官方服务不改变登录组件；首次主动授权时才补装。
+            #[cfg(all(win_mac_desktop, plus_bundled_logon))]
+            if !crate::logon_install::installed() {
+                ensure!(crate::update::service_uses_current_exe(), "run unlock-auth from the installed RC Plus executable");
+                crate::logon_install::register(&crate::install::live_exe()?)?;
+            }
         }
         write(on)
     })();
