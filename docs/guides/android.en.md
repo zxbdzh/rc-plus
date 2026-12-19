@@ -9,7 +9,7 @@ Control a Windows, macOS, or Linux computer from an Android phone or tablet (aut
 - Appearance & Language: gear icon → **Appearance & Language** supports **System / Light / Dark** themes and **System / 中文 / English** UI.
 
 > [!IMPORTANT]
-> **Version Compatibility**: Major releases are **not guaranteed to stay compatible with older versions**. When updating across major versions, please **update all Windows / macOS / Linux desktops, Android / iOS devices, and self-hosted `rc-relay` servers together** to avoid connection failures or mid-session disconnects.
+> **Compatibility**: RC Plus distributes the Android controller and Windows desktop app. For other platforms and relay packages, see upstream. Check both endpoints and any self-hosted relay before a major upgrade; different versions may not be compatible.
 
 ---
 
@@ -109,3 +109,13 @@ Tap ⌨ on the capsule or tap with three fingers to open the draggable floating 
 
 - **Bluetooth / USB mouse**: plug in or pair to control the remote PC directly (native pointer capture may vary on some OEM ROMs).
 - **Bluetooth / wired & virtual gamepad**: supports up to 4 Xbox 360 gamepad slots with rumble feedback (installs ViGEmBus on the Windows host on demand). Without a physical controller, tap the gamepad button on the capsule to toggle the customizable on-screen virtual gamepad, with layout/size/haptics controls and local try-out mode in Control Center.
+
+## 9. Virtual KBM and profile migration
+
+Open **Virtual KBM** in the full-screen Control Center. In the upstream app, select a profile and tap **Copy Share Code**. In RC Plus, tap **Import Share Code**. Repeat for each profile. Share codes carry keymaps, not device pairings or relay settings.
+
+- **Look around while holding the right button**: add **Right-Click Mode** to the layout. Choose **FPS Look** or **MMO RMB Drag** for the blank area. Hold the mode key and drag a second finger across the blank area. **Passthrough** leaves blank-area touches alone.
+- **Tune aiming speed separately**: select **RMB Look Orb** or **Fire + Aim** in the editor. Set its sensitivity to 0.3–3 times the profile sensitivity without affecting other controls.
+- **Bind extra buttons**: pick a numpad key or mouse side button, save the layout and check the binding in the target app.
+
+Virtual KBM simulates input. Avoid it in games that prohibit simulated input, key combinations or rapid fire, as these can trigger anti-cheat penalties.
