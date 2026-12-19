@@ -1,6 +1,6 @@
 <div align="center">
   <img src="apps/remote-control/assets/icon.svg" width="84" alt="Remote Control" />
-  <h1>Remote Control</h1>
+  <h1>RC Plus</h1>
   <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
   <p>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B%20(Beta)%20%7C%20Linux%20(Beta)%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
@@ -9,8 +9,8 @@
   <p><strong>Open-source, account-free cross-platform remote desktop, terminal &amp; AI Agent control tool</strong></p>
   <p>Rust &amp; iroh · Windows / macOS / Linux Cross-Control · 4K / 144 fps / 4:4:4 · Two-Way File Transfer<br />Virtual &amp; Privacy Display · Xbox Gamepad &amp; Virtual KBM · Self-hosted relay</p>
   <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download (GitHub)</strong></a> ·
-    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
+    <a href="https://github.com/zxbdzh/rc-plus/releases"><strong>RC Plus Releases</strong></a> ·
+    <a href="docs/guides/rc-plus.en.md"><strong>Switching and Recovery</strong></a>
   </p>
   <p>
     <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>Live Demo →</strong></a>
@@ -23,6 +23,7 @@
 </div>
 
 > [!IMPORTANT]
+> **RC Plus is an unofficial [Remote Control](https://github.com/Peteroooooooo/remote-control) fork for Windows x64 and Android arm64 only.** The other platforms, live demo and relay instructions below refer to upstream. With an existing Windows service, [follow the switching guide](docs/guides/rc-plus.en.md) instead of overwriting the original.
 > **Updating & Compatibility**: Major releases are **not guaranteed to stay backward-compatible**. When upgrading across major versions, please **update all Windows / macOS / Linux desktops, Android / iOS devices, and self-hosted `rc-relay` servers together** — mixing old and new versions may cause connection failures or mid-session disconnects.
 
 ---
@@ -35,7 +36,7 @@
 - **Mobile & Tablet PC Hub**: Both Android and iOS (Beta) control Windows, macOS, and Linux with a live desktop & window hub, Trackpad / Direct-Touch modes, floating keyboard (typing goes straight to the PC, two-page PC keyboard with big keys), and external mouse/keyboard. Android adds two-way clipboard sync, virtual display refresh-rate selection, native multitouch, virtual gamepads, and Virtual KBM with FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, right-click mode key, per-key sensitivity, numpad and mouse side buttons, and share codes ([Android Guide](docs/guides/android.en.md)); iOS adds Picture-in-Picture and Apple Pencil ([iOS Guide](docs/guides/ios.en.md)).
 - **Xbox Gamepad**: Windows hosts support physical controller passthrough and Android on-screen virtual gamepads (up to 4 slots with rumble).
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex do two things across your machines—**directly click and drive desktop apps like a human** (screenshots, UI element recognition, clicking & typing without needing a CLI) and **run remote shell commands & file transfers**.
-- **Lightweight & Account-Free**: One ~24 MB portable Windows exe, a native macOS app ([macOS Guide (Chinese)](docs/guides/macos.md)), and Linux `desktop` / `desktop-legacy` (`.deb`) & `headless` (`.tar.gz`) packages—no sign-in required, with custom themes and QR pairing.
+- **Lightweight & Account-Free**: One portable Windows exe, a native macOS app ([macOS Guide (Chinese)](docs/guides/macos.md)), and Linux `desktop` / `desktop-legacy` (`.deb`) & `headless` (`.tar.gz`) packages—no sign-in required, with custom themes and QR pairing.
 - **Steady on Weak Networks**: End-to-end encrypted over QUIC with dynamic loss recovery; when direct connections fail, self-host `rc-relay` with automatic multi-relay failover and built-in Network Diagnostics.
 
 ---
@@ -98,7 +99,7 @@ Desktop nodes prefer UDP port `47820` so paired devices can reconnect at a stabl
 
 ### 1. Remote Desktop (Windows / macOS / Linux)
 
-- **Windows**: Download `remote-control.exe` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases) and run it directly. Double-clicking runs as a standard user; to control elevated/admin windows (Task Manager, installers, etc.), see UAC prompts, send `Ctrl+Alt+Del`, or unlock the lock screen, install the background service ([Section 3](#3-background-service--auto-start)).
+- **Windows**: For a fresh install, download `remote-control.exe` from [RC Plus Releases](https://github.com/zxbdzh/rc-plus/releases). If the original service is installed, [run preflight and back up first](docs/guides/rc-plus.en.md). Do not overwrite the original. Double-clicking runs as a standard user; to control elevated/admin windows (Task Manager, installers, etc.), see UAC prompts, send `Ctrl+Alt+Del`, or unlock the lock screen, install the background service ([Section 3](#3-background-service--auto-start)).
 - **macOS (Beta, macOS 13+)**: Download the `arm64` or `x86_64` `.zip` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) and move `Remote Control.app` to `/Applications`; for Gatekeeper bypass, permissions, and keymaps, see the [macOS Guide (Chinese)](docs/guides/macos.md).
 - **Linux (Beta, amd64 / arm64)**: Download packages from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) in three variants: `desktop` (`.deb`, Ubuntu 24.04, X11 + Wayland Portal), `desktop-legacy` (`.deb`, glibc 2.28+, Debian 11/12 & Ubuntu 20.04+, X11), or `headless` (`.tar.gz`, glibc 2.28+, AlmaLinux 8 / Debian 11–12 / Ubuntu 20.04+, terminal / `exec` / `cp` only)—see [Linux Packaging Guide](apps/remote-control/src/linux/PACKAGING.md).
 
@@ -108,7 +109,7 @@ Computers on the same LAN appear automatically—click **Control** to connect. A
 
 Both mobile apps control **Windows, macOS, and Linux** hosts (automatically switching to Mac keymaps and shortcuts on Mac hosts) and exchange files, photos, and text both ways:
 
-- **Android**: Install `remote-control.apk` (~7.4 MB, Android 10+, arm64) for LAN discovery, offline QR scan, PC Hub, two-way clipboard sync, Trackpad / Direct-Touch modes, virtual display refresh-rate selector, external game mouse, virtual gamepads, and Virtual KBM (built-in FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, right-click mode key, per-key sensitivity, numpad and mouse side buttons, share-code import/export)—see the [Android Guide](docs/guides/android.en.md).
+- **Android**: Install `remote-control.apk` from [RC Plus Releases](https://github.com/zxbdzh/rc-plus/releases) (Android 10+, arm64, separate app; pair again) for LAN discovery, offline QR scan, PC Hub, two-way clipboard sync, Trackpad / Direct-Touch modes, virtual display refresh-rate selector, external game mouse, virtual gamepads, and Virtual KBM (built-in FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, right-click mode key, per-key sensitivity, numpad and mouse side buttons, share-code import/export)—see the [Android Guide](docs/guides/android.en.md).
 - **iOS / iPadOS (Beta, iOS 16+)**: Sideload the unsigned IPA from GitHub Actions for PC Hub, live Picture-in-Picture (PiP), Apple Pencil, and iPad external keyboard & mouse—see the [iOS Guide](docs/guides/ios.en.md).
 
 <p align="center">
@@ -125,7 +126,7 @@ Both mobile apps control **Windows, macOS, and Linux** hosts (automatically swit
 
 ### 3. Background Service & Auto-Start
 
-- **Windows**: Enable in **Settings → Background Service → Install** (admin) for boot auto-start, background presence, and elevated/admin windows, UAC, sign-in, and lock-screen control (lock-screen applies to **My Devices** only). Config lives in `%APPDATA%\remote-control`. Before installing or reinstalling the service, place the matching release’s `rc_logon.dll` beside `remote-control.exe`. Remote password unlock is off by default. Enable **Allow Remote Unlock** in Settings on the controlled PC, or run `remote-control unlock-auth on` locally: administrator confirmation is followed by Windows Hello (fingerprint/face/PIN) in the elevated process. `remote-control unlock-auth off` does not require Hello. Consent is stored separately at `HKLM\SOFTWARE\RemoteControlUnlock`, writable only by SYSTEM/Administrators, never in user settings; read failures mean off.
+- **Windows**: Enable in **Settings → Background Service → Install** (admin) for boot auto-start, background presence, and elevated/admin windows, UAC, sign-in, and lock-screen control (lock-screen applies to **My Devices** only). Config lives in `%APPDATA%\remote-control`. RC Plus release builds embed the matching `rc_logon.dll`; no separate download is needed. Remote password unlock is off by default. Enable **Allow Remote Unlock** in Settings on the controlled PC, or run `remote-control unlock-auth on` locally: administrator confirmation is followed by Windows Hello (fingerprint/face/PIN) in the elevated process. `remote-control unlock-auth off` does not require Hello. Consent is stored separately at `HKLM\SOFTWARE\RemoteControlUnlock`, writable only by SYSTEM/Administrators, never in user settings; read failures mean off.
 - **macOS (Beta)**: No system daemon—enable **Start at Login** in Settings to install a per-user LaunchAgent that runs hidden in the menu bar. Data lives in `~/Library/Application Support/remote-control`; pre-login (FileVault), sign-out login window, and lock-screen capture are not supported.
 - **Linux (Beta)**: Supports windowless hosting via `remote-control host` or `systemd --user`; headless servers can install the `headless` package for remote shell and file transfers.
 
@@ -250,7 +251,7 @@ pause
 
 ## Updating & License
 
-- **Windows & Android**: Check **Settings → Check for Updates** or run `remote-control update` to upgrade manually (GitHub + CNB mirrors).
+- **Windows & Android**: Check for updates in RC Plus Settings or use `remote-control.exe update --check` on Windows. Manifests and downloads use `ghfast.top`, `gh-proxy.com` and direct GitHub URLs for the fork only, never upstream.
 - **macOS, Linux & iOS (Beta)**: macOS and Linux do not yet have auto-update or CNB mirror sync—download updates manually from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) (upgrade Linux `.deb` via your package manager); iOS requires re-sideloading the updated IPA.
 - Licensed under AGPL-3.0, see [LICENSE](LICENSE). Community: [GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [QQ Group](https://qm.qq.com/q/lFZXQWzKuW) · [Telegram](https://t.me/+ajbWIp_ct8kwNzc0).
 

@@ -4,7 +4,7 @@
 
 Control a Windows, macOS, or Linux computer from an Android phone or tablet (automatically switches to Mac keymaps and shortcuts when connected to a Mac). The phone is controller-only and cannot be controlled.
 
-- Install: download the latest `remote-control.apk` (~7.4 MB) from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases). Requires Android 10+ on 64-bit ARM (arm64).
+- Install `remote-control.apk` from [RC Plus Releases](https://github.com/zxbdzh/rc-plus/releases) on Android 10+ arm64. RC Plus uses a separate package. Keep the old app, export your keymaps, then pair again and import them. See [Switching and Updates](rc-plus.en.md).
 - Update: gear icon (top right) → **Check for Updates**. The app only checks when you tap it and never shows prompts on its own. Some systems (e.g. ColorOS) show risk warnings and ask for the lock-screen password during install; that is system behavior.
 - Appearance & Language: gear icon → **Appearance & Language** supports **System / Light / Dark** themes and **System / 中文 / English** UI.
 

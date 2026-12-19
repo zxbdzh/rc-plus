@@ -1,6 +1,6 @@
 <div align="center">
   <img src="apps/remote-control/assets/icon.svg" width="84" alt="Remote Control" />
-  <h1>Remote Control</h1>
+  <h1>RC Plus</h1>
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B%20(Beta)%20%7C%20Linux%20(Beta)%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
@@ -9,8 +9,8 @@
   <p><strong>开源、免账号的跨平台远程桌面、终端与 AI Agent 控制工具</strong></p>
   <p>基于 Rust & iroh · Windows / macOS / Linux 三端互控 · 4K / 144 fps / 4:4:4 · 双向文件传输<br />虚拟屏 / 隐私屏 / Xbox 手柄 / 虚拟键鼠 · 支持自建中转</p>
   <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>下载最新版 (GitHub)</strong></a> ·
-    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像 (CNB)</strong></a>
+    <a href="https://github.com/zxbdzh/rc-plus/releases"><strong>RC Plus 发布页</strong></a> ·
+    <a href="docs/guides/rc-plus.md"><strong>首次切换与回退</strong></a>
   </p>
   <p>
     <a href="https://peteroooooooo.github.io/remote-control/?lang=zh"><strong>在线预览 →</strong></a>
@@ -23,6 +23,7 @@
 </div>
 
 > [!IMPORTANT]
+> **RC Plus 是 [Remote Control](https://github.com/Peteroooooooo/remote-control) 的非官方分支，仅发布 Windows x64 和 Android arm64。** 下文其他平台、在线预览和自建中转沿用上游说明。已有 Windows 后台服务请按[切换指南](docs/guides/rc-plus.md)操作，不要直接覆盖原程序。
 > **更新须知**：大版本迭代**不保证向后兼容**。升级时请将**所有 Windows / macOS / Linux 电脑端、Android / iOS 端及自建中转（`rc-relay`）同时更新到最新版本**，新旧混用可能导致连不上或中途断连。
 
 ---
@@ -35,7 +36,7 @@
 - **手机 / 平板导播台**：Android 与 iOS（测试版）都能控 Windows、macOS 与 Linux，连上就能实时预览桌面与所有窗口；支持触控板 / 直触双模式、悬浮键盘（打开即直输上屏、电脑键盘分两页大键位）和外接键鼠；Android 另有双向剪贴板同步、虚拟屏刷新率选择、原生多点触控、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、右键模式键、按键独立灵敏度、小键盘与鼠标侧键、分享码导入导出，见 [Android 指南](docs/guides/android.md)），iOS 另有画中画与 Apple Pencil（[iOS 指南](docs/guides/ios.md)）。
 - **Xbox 手柄**：Windows 被控支持实体手柄直通与 Android 屏幕虚拟手柄（最多 4 个、带震动）。
 - **原生 AI Agent 与命令行**：一键装好 Skill，Claude Code / Codex 就能跨电脑干两件事——**像人一样直接看屏幕点桌面软件**（截屏、识别按钮、点击输入，无需命令行），以及**远程跑命令、传文件**。
-- **轻量免账号**：Windows 单个约 24 MB exe 双击即用，macOS 为原生 App（[macOS 指南](docs/guides/macos.md)），Linux 提供 `desktop` / `desktop-legacy`（`.deb`）与 `headless`（`.tar.gz`）三种变体，免注册登录，支持自定义主题与扫码连接。
+- **轻量免账号**：Windows 单个 exe 双击即用，macOS 为原生 App（[macOS 指南](docs/guides/macos.md)），Linux 提供 `desktop` / `desktop-legacy`（`.deb`）与 `headless`（`.tar.gz`）三种变体，免注册登录，支持自定义主题与扫码连接。
 - **弱网稳定、可自建中转**：全程端到端加密，基于 QUIC 抗丢包，热点和跨境也稳；直连不通时可自建中转，支持多中转自动择优和一键网络诊断。
 
 ---
@@ -98,7 +99,7 @@
 
 ### 1. 远程桌面（Windows / macOS / Linux）
 
-- **Windows**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `remote-control.exe` 直接运行。双击以普通用户权限运行；如需点击控制管理员窗口（任务管理器、安装程序等）、查看 UAC 弹窗、发送 `Ctrl+Alt+Del` 或锁屏解锁，请安装后台服务（见[第 3 节](#3-后台服务与常驻)）。
+- **Windows**：新装从 [RC Plus 发布页](https://github.com/zxbdzh/rc-plus/releases) 下载 `remote-control.exe`。已有原版服务请先[预检并备份](docs/guides/rc-plus.md)，不要覆盖原程序。双击以普通用户权限运行；如需点击控制管理员窗口（任务管理器、安装程序等）、查看 UAC 弹窗、发送 `Ctrl+Alt+Del` 或锁屏解锁，请安装后台服务（见[第 3 节](#3-后台服务与常驻)）。
 - **macOS（测试版，macOS 13+）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) 下载 `arm64` 或 `x86_64` 压缩包，拖入「应用程序」运行；未公证放行、系统权限与键位说明见 [macOS 使用指南](docs/guides/macos.md)。
 - **Linux（测试版，amd64 / arm64）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) 下载 `desktop`（`.deb`，Ubuntu 24.04，X11 + Wayland Portal）、`desktop-legacy`（`.deb`，glibc 2.28+，Debian 11/12 & Ubuntu 20.04+，X11）或 `headless`（`.tar.gz`，glibc 2.28+，AlmaLinux 8 / Debian 11-12 / Ubuntu 20.04+，纯终端 / `exec` / `cp` 无头服务），详见 [Linux 打包与选型说明](apps/remote-control/src/linux/PACKAGING.md)。
 
@@ -108,7 +109,7 @@
 
 双端均支持控制 **Windows、macOS 与 Linux**（连接 Mac 自动切换 Mac 键位与快捷键），并支持与电脑双向互传文件、相册图片与文本：
 
-- **Android**：下载 `remote-control.apk`（约 7.4 MB，Android 10+，arm64），支持局域网发现、离线扫码、电脑导播台、双向剪贴板同步、虚拟屏刷新率选择、触控板 / 直触双模式、外接游戏鼠标、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、右键模式键、按键独立灵敏度、小键盘与鼠标侧键、分享码导入导出），详见 [Android 使用指南](docs/guides/android.md)。
+- **Android**：从 [RC Plus 发布页](https://github.com/zxbdzh/rc-plus/releases) 下载 `remote-control.apk`（Android 10+，arm64，独立安装，需重新配对），支持局域网发现、离线扫码、电脑导播台、双向剪贴板同步、虚拟屏刷新率选择、触控板 / 直触双模式、外接游戏鼠标、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、右键模式键、按键独立灵敏度、小键盘与鼠标侧键、分享码导入导出），详见 [Android 使用指南](docs/guides/android.md)。
 - **iOS / iPadOS（测试版，iOS 16+）**：从 GitHub Actions 获取未签名 IPA 自签安装，支持导播台、画中画（PiP）、Apple Pencil 与 iPad 外接键鼠，详见 [iOS 使用指南](docs/guides/ios.md)。
 
 <p align="center">
@@ -125,7 +126,7 @@
 
 ### 3. 后台服务与常驻
 
-- **Windows**：在 **「设置 → 后台服务 → 安装」** 启用（需管理员），支持开机自启、关窗后台常驻，以及管理员窗口 / 锁屏 / 登录界面 / UAC 控制（锁屏控制仅对「我的设备」生效），配置保存在 `%APPDATA%\remote-control`。安装或重装服务前，将同一版本的 `rc_logon.dll` 放在 `remote-control.exe` 旁。远程密码解锁默认关闭；在受控电脑的设置中开启「允许远程解锁」，或本机运行 `remote-control unlock-auth on`，需先完成管理员确认，再由提权进程进行 Windows Hello 验证（指纹/人脸/PIN）。`remote-control unlock-auth off` 关闭时无需 Hello。授权单独保存在仅 SYSTEM/Administrators 可写的 `HKLM\SOFTWARE\RemoteControlUnlock`，不写入用户配置；读取失败按关闭处理。
+- **Windows**：在 **「设置 → 后台服务 → 安装」** 启用（需管理员），支持开机自启、关窗后台常驻，以及管理员窗口 / 锁屏 / 登录界面 / UAC 控制（锁屏控制仅对「我的设备」生效），配置保存在 `%APPDATA%\remote-control`。RC Plus 正式版已内嵌同版 `rc_logon.dll`，无需单独下载。远程密码解锁默认关闭；在受控电脑的设置中开启「允许远程解锁」，或本机运行 `remote-control unlock-auth on`，需先完成管理员确认，再由提权进程进行 Windows Hello 验证（指纹/人脸/PIN）。`remote-control unlock-auth off` 关闭时无需 Hello。授权单独保存在仅 SYSTEM/Administrators 可写的 `HKLM\SOFTWARE\RemoteControlUnlock`，不写入用户配置；读取失败按关闭处理。
 - **macOS（测试版）**：无系统服务，在设置开启 **「登录后自动上线」** 会写入用户级 LaunchAgent 并在菜单栏隐藏常驻，数据目录位于 `~/Library/Application Support/remote-control`；不支持开机首次登录前、注销登录界面以及锁屏画面采集。
 - **Linux（测试版）**：支持 `remote-control host` 无窗口常驻，也可通过 `systemd --user` 托管后台运行；无头服务器可直接安装 `headless` 包提供远程终端与文件传输。
 
@@ -250,7 +251,7 @@ pause
 
 ## 更新与许可
 
-- **Windows 与 Android**：在 **「设置 → 检查更新」** 或运行 `remote-control update` 手动升级（GitHub + CNB 双源）。
+- **Windows 与 Android**：在 RC Plus 设置中检查更新，Windows 也可运行 `remote-control.exe update --check`。清单和安装包仅来自自用仓库，使用 `ghfast.top`、`gh-proxy.com` 和 GitHub 直连，不回退到原版。
 - **macOS、Linux 与 iOS（测试版）**：macOS 与 Linux 暂未支持自动更新与 CNB 同步，需从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) 手动下载升级（Linux `.deb` 可通过包管理器覆盖安装）；iOS 需重新自签安装。
 - AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [QQ 群](https://qm.qq.com/q/lFZXQWzKuW) · [Telegram 群](https://t.me/+ajbWIp_ct8kwNzc0) · [LINUX DO 讨论帖](https://linux.do/t/topic/3382510)。
 
