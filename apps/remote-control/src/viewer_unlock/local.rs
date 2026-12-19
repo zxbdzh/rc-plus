@@ -55,4 +55,3 @@ pub(super) fn authorize(owner: isize, offer: &ValidatedOffer) -> Result<Authoriz
     let secret = if save { entered } else { offer.stored_password(&SystemCredentials)? };
     Ok(secret.map(|secret| (secret, save)))
 }
-
