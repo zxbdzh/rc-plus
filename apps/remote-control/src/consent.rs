@@ -407,7 +407,7 @@ fn run(mut popup: Popup, hwnd_out: &AtomicIsize, cancelled: &AtomicBool) -> wind
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST,
             CLASS,
-            &HSTRING::from(tr("远程控制", "Remote Control")),
+            &HSTRING::from("RC Plus"),
             WS_POPUP,
             0,
             0,

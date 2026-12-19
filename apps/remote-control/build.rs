@@ -52,5 +52,7 @@ fn main() {
     res.set_icon_with_id("assets/icon.ico", "1");
     res.set("ProductVersion", &version);
     res.set("FileVersion", &version);
+    res.set("ProductName", "RC Plus");
+    res.set("FileDescription", "RC Plus");
     res.compile().expect("compiling the icon resource");
 }

@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 
 pub use crate::release::{APP_VERSION, GITHUB_URL, manifest_urls};
 
-const UPDATE_PUBLIC_KEY_HEX: &str = "9690e91c5328bd0ab4199ade23d4db93a66d37c9fc83a8baeb5efee017841686";
+// 自用版不信任上游签名。无自用公钥的开发构建不允许安装网络更新。
+const UPDATE_PUBLIC_KEY_HEX: Option<&str> = option_env!("RC_PLUS_UPDATE_PUBLIC_KEY");
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 // Keep total mirror download budget strictly under the controller's 190 s reply wait.
@@ -118,41 +119,41 @@ fn encode_hex(bytes: &[u8]) -> String {
     s
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct SemVer {
     major: u64,
     minor: u64,
     patch: u64,
-    prerelease: bool,
-}
-
-impl Ord for SemVer {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.major, self.minor, self.patch, !self.prerelease)
-            .cmp(&(other.major, other.minor, other.patch, !other.prerelease))
-    }
-}
-
-impl PartialOrd for SemVer {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
+    // 预发布 < 官方正式版 < 同一基线上的 RC Plus 数字修订号。
+    revision: Option<u32>,
 }
 
 fn parse_semver(raw: &str) -> Option<SemVer> {
     let s = raw.trim().trim_start_matches('v').split('+').next()?;
-    let (core, prerelease) = match s.split_once('-') {
-        Some((c, _)) => (c, true),
-        None => (s, false),
+    let (core, revision) = match s.split_once('-') {
+        Some((_, "")) => return None,
+        Some((c, n)) if n.bytes().all(|b| b.is_ascii_digit()) => (c, Some(n.parse().ok()?)),
+        Some((c, _)) => (c, None),
+        None => (s, Some(0)),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
+    if parts.next().is_some() { return None; }
+    Some(SemVer { major, minor, patch, revision })
+}
+
+fn plus_download_urls(version: &str) -> Result<Vec<String>> {
+    let v = parse_semver(version).context("invalid RC Plus version")?;
+    let rev = v.revision.filter(|n| (1..=999).contains(n)).context("missing RC Plus revision")?;
+    if version != format!("{}.{}.{}-{rev}", v.major, v.minor, v.patch) {
+        bail!("non-canonical RC Plus version");
     }
-    Some(SemVer { major, minor, patch, prerelease })
+    // 清单签名只覆盖版本和文件摘要，不能让镜像指定下载地址。
+    Ok(crate::release::github_mirrors(&format!(
+        "{GITHUB_URL}/releases/download/plus-v{version}/remote-control.exe"
+    )))
 }
 
 pub fn is_newer(remote: &str, current: &str) -> bool {
@@ -160,7 +161,11 @@ pub fn is_newer(remote: &str, current: &str) -> bool {
 }
 
 pub fn verify_manifest(manifest: &Manifest) -> Result<()> {
-    verify_manifest_with_key(manifest, UPDATE_PUBLIC_KEY_HEX)
+    if manifest.urls != plus_download_urls(&manifest.version)? {
+        bail!("unexpected RC Plus download sources");
+    }
+    let key = UPDATE_PUBLIC_KEY_HEX.context("RC Plus: update signing key not configured")?;
+    verify_manifest_with_key(manifest, key)
 }
 
 fn verify_manifest_with_key(manifest: &Manifest, pubkey_hex: &str) -> Result<()> {
@@ -384,13 +389,14 @@ pub async fn download_and_stage(
     let part = with_suffix(&target, ".new.part");
     let deadline = Instant::now() + TOTAL_DOWNLOAD_BUDGET;
     let mut errors = Vec::new();
-    for url in manifest.urls.iter().filter(|u| u.starts_with("https://")) {
+    for (index, url) in manifest.urls.iter().enumerate() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining < Duration::from_secs(5) {
             errors.push("download time budget exceeded".into());
             break;
         }
-        let client = http_client(remaining)?;
+        // 单个慢镜像不能耗尽整次下载预算，给后续镜像和直连留下机会。
+        let client = http_client(remaining / (manifest.urls.len() - index) as u32)?;
         match download_one(&client, url, &part, &manifest.sha256, &mut on_progress).await {
             Ok(()) => {
                 verify_pe_header(&part)?;
@@ -1395,10 +1401,26 @@ mod tests {
         assert!(!is_newer("0.3.0", "0.3.0"));
         assert!(!is_newer("0.2.9", "0.3.0"));
         assert!(!is_newer("0.3.1-rc1", "0.3.1"));
+        assert!(is_newer("1.3.6-1", "1.3.6"));
+        assert!(is_newer("v1.3.6-10", "1.3.6-9"));
+        assert!(is_newer("1.3.7-1", "1.3.6-999"));
+        assert!(!is_newer("1.3.6-2", "1.3.6-10"));
+        assert!(!is_newer("1.3.6-2", "1.3.6-2"));
+        assert!(check_controller_version("1.3.6-1", "1.3.6-2").is_err());
     }
 
     #[test]
+    fn plus_downloads_are_bound_to_the_release() {
+        let urls = plus_download_urls("1.3.6-10").unwrap();
+        let url = "https://github.com/zxbdzh/rc-plus/releases/download/plus-v1.3.6-10/remote-control.exe";
+        assert_eq!(urls, crate::release::github_mirrors(url));
+        for bad in ["1.3.6", "1.3.6-rc1", "1.3.6-00", "1.3.6-1/..", "1.3.6-1+other", "1.3.6-1000"] {
+            assert!(plus_download_urls(bad).is_err());
+        }
+    }
+    #[test]
     fn verifies_node_ed25519_signature() {
+        const TEST_KEY: &str = "9690e91c5328bd0ab4199ade23d4db93a66d37c9fc83a8baeb5efee017841686";
         let m = Manifest {
             version: "0.3.1".into(),
             sha256: "0".repeat(64),
@@ -1406,15 +1428,16 @@ mod tests {
             urls: vec!["https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.1/remote-control.exe".into()],
             sig: "fc107aa84f23e17d30fa3bdf4088801a508d40269e7465e2eb3ce6aa70f24c5319a42156cd07255f733fe97c20832466d13a9c8feb9381510362f2076f27ae0c".into(),
         };
-        verify_manifest_with_key(&m, UPDATE_PUBLIC_KEY_HEX).expect("valid signature");
+        verify_manifest_with_key(&m, TEST_KEY).expect("valid signature");
+        assert!(verify_manifest(&m).is_err(), "must reject the upstream channel");
 
         let mut bad = m.clone();
         bad.version = "0.3.2".into();
-        assert!(verify_manifest_with_key(&bad, UPDATE_PUBLIC_KEY_HEX).is_err());
+        assert!(verify_manifest_with_key(&bad, TEST_KEY).is_err());
 
         let mut http_only = m.clone();
         http_only.urls = vec!["http://example.com/rc.exe".into()];
-        assert!(verify_manifest_with_key(&http_only, UPDATE_PUBLIC_KEY_HEX).is_err());
+        assert!(verify_manifest_with_key(&http_only, TEST_KEY).is_err());
     }
 
     #[test]

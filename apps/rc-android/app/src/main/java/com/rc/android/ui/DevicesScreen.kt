@@ -263,7 +263,7 @@ fun DevicesScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "Remote Control",
+                            text = "RC Plus",
                             color = c.label,
                             fontSize = 21.sp,
                             fontWeight = FontWeight.Bold,

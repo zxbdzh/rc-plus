@@ -266,7 +266,7 @@ fn hello() -> Result<()> {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
-            w!("Remote Control — Windows Hello"),
+            w!("RC Plus — Windows Hello"),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

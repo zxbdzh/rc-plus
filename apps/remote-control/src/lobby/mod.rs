@@ -135,7 +135,7 @@ fn first_lobby(key: &std::path::Path) -> bool {
                 return false;
             }
             if Instant::now() >= deadline {
-                if let Ok(win) = FindWindowW(None, w!("Remote Control")) {
+                if let Ok(win) = FindWindowW(None, w!("RC Plus")) {
                     if IsIconic(win).as_bool() {
                         let _ = ShowWindow(win, SW_RESTORE);
                     }

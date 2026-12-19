@@ -557,7 +557,7 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
         p.text(
             pos2(bar.left() + 109.0, bar.center().y),
             Align2::LEFT_CENTER,
-            "Remote Control",
+            "RC Plus",
             FontId::new(12.0, FontFamily::Name(CHROME_LATIN.into())),
             pal().text2,
         );
@@ -569,7 +569,7 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
     p.text(
         pos2(bar.left() + 39.0, bar.center().y),
         Align2::LEFT_CENTER,
-        "Remote Control",
+        "RC Plus",
         FontId::new(12.0, FontFamily::Name(CHROME_LATIN.into())),
         pal().text2,
     );

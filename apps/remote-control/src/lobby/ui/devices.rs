@@ -1430,7 +1430,7 @@ impl App {
             }
             self.toast(Tone::Ok, tr("已复制同一枚文字连接码（未重复生成）", "Copied the exact same text code"));
         } else if act_copy_img {
-            let caption = tr("Remote Control · 扫码连接", "Remote Control · Scan to Connect");
+            let caption = tr("RC Plus · 扫码连接", "RC Plus · Scan to Connect");
             let img = matrix.to_share_image(caption);
             match crate::clipboard::copy_image(self.hwnd, &img) {
                 Ok(()) => {

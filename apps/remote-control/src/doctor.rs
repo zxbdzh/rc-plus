@@ -160,7 +160,7 @@ impl DoctorReport {
             Level::Info => "[INFO]",
         };
         out.push_str(&format!(
-            "Remote Control {} — {} ({} ms)\n",
+            "RC Plus {} — {} ({} ms)\n",
             crate::release::APP_VERSION,
             tr("网络诊断报告", "Network Diagnostics"),
             self.elapsed_ms
@@ -3228,7 +3228,7 @@ fn build_report(
 
     let mut raw_lines = Vec::new();
     raw_lines.push(format!(
-        "app=Remote Control v{} ({OS_NAME}; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)",
+        "app=RC Plus v{} ({OS_NAME}; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)",
         crate::release::APP_VERSION
     ));
     raw_lines.push(format!(

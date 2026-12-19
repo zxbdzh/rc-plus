@@ -1,7 +1,7 @@
 pub const APP_VERSION: &str = env!("RC_APP_VERSION");
 
 #[cfg(any(test, win_mac_desktop))]
-pub const GITHUB_URL: &str = "https://github.com/Peteroooooooo/remote-control";
+pub const GITHUB_URL: &str = "https://github.com/zxbdzh/rc-plus";
 
 #[cfg(windows)]
 pub const MANIFEST: &str = "latest.json";
@@ -17,13 +17,23 @@ pub fn manifest_urls() -> Vec<String> {
 
 #[cfg(any(test, win_mac_desktop))]
 pub fn manifest_urls_for(manifest: &str) -> Vec<String> {
-    const CNB_REPO: &str = "peteroooooooo/remote-control";
-    let mut urls = Vec::with_capacity(2);
-    if !CNB_REPO.is_empty() {
-        urls.push(format!("https://cnb.cool/{CNB_REPO}/-/releases/download/latest/{manifest}"));
-    }
-    urls.push(format!("{GITHUB_URL}/releases/latest/download/{manifest}"));
-    urls
+    github_mirrors(&format!("{GITHUB_URL}/releases/latest/download/{manifest}"))
+}
+
+#[cfg(any(test, win_mac_desktop))]
+pub fn github_mirrors(url: &str) -> Vec<String> {
+    ["https://ghfast.top/", "https://gh-proxy.com/", ""]
+        .map(|prefix| format!("{prefix}{url}"))
+        .into()
+}
+
+#[cfg(test)]
+#[test]
+fn plus_manifest_sources_are_fork_only() {
+    let direct = "https://github.com/zxbdzh/rc-plus/releases/latest/download/latest.json";
+    assert_eq!(manifest_urls_for("latest.json"), [
+        format!("https://ghfast.top/{direct}"), format!("https://gh-proxy.com/{direct}"), direct.to_string(),
+    ]);
 }
 
 #[cfg(all(test, target_os = "linux"))]
