@@ -14,3 +14,10 @@ internal fun resolveThreeFingerKeyboardAction(
         ThreeFingerKeyboardAction.NoOp
     else -> ThreeFingerKeyboardAction.OpenBarAndDirectIme
 }
+
+/**
+ * Mode the bar opens in when the user taps ⌨: straight into Direct IME so typing lands on the PC.
+ * Only the first-run tutorial still needs the system IME down, so it opens idle (shortcut strip).
+ */
+internal fun openModeForToggle(tutorialPending: Boolean): MorphImeMode =
+    if (tutorialPending) MorphImeMode.None else MorphImeMode.Direct

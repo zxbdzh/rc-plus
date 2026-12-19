@@ -84,7 +84,9 @@ enum class KbmControlType(val wire: String) {
     FIRE_AIM("fire_aim"),
     LOOK_ORB("look_orb"),
     STICK("stick"),
-    WHEEL("wheel");
+    WHEEL("wheel"),
+    // Held key: while pressed, a blank-area press is a held right button instead of look/left click.
+    RMB_MODE("rmb_mode");
 
     companion object {
         fun fromWire(value: String?): KbmControlType? = entries.firstOrNull { it.wire == value }
@@ -121,7 +123,9 @@ enum class KbmMouseAction(
     RMB("RMB", ExternalMouseButtons.HOST_RIGHT, null, "RMB"),
     MMB("MMB", ExternalMouseButtons.HOST_MIDDLE, null, "MMB"),
     WHEEL_UP("WheelUp", null, KBM_WHEEL_STEP, "Whl+"),
-    WHEEL_DOWN("WheelDown", null, -KBM_WHEEL_STEP, "Whl-");
+    WHEEL_DOWN("WheelDown", null, -KBM_WHEEL_STEP, "Whl-"),
+    SIDE1("Mouse4", ExternalMouseButtons.HOST_X1, null, "X1"),
+    SIDE2("Mouse5", ExternalMouseButtons.HOST_X2, null, "X2");
 
     companion object {
         fun fromWire(value: String?): KbmMouseAction? = entries.firstOrNull { it.wire == value }
@@ -171,12 +175,16 @@ data class KbmControl(
     val sectors: List<KbmWheelSector> = emptyList(),
     val turboRateHz: Int = KBM_DEFAULT_TURBO_RATE_HZ,
     val haptic: KbmControlHaptic = KbmControlHaptic.MEDIUM,
+    // Per-control look speed multiplier; only LOOK_ORB and FIRE_AIM look around.
+    val sensitivity: Float = 1f,
 ) {
     fun clamped(): KbmControl = copy(
         x = (if (x.isFinite()) x else 50f).coerceIn(KBM_MIN_X, KBM_MAX_X),
         y = (if (y.isFinite()) y else 50f).coerceIn(KBM_MIN_Y, KBM_MAX_Y),
         scale = (if (scale.isFinite()) scale else 1f).coerceIn(KBM_MIN_SCALE, KBM_MAX_SCALE),
         turboRateHz = turboRateHz.coerceIn(KBM_MIN_TURBO_RATE_HZ, KBM_MAX_TURBO_RATE_HZ),
+        sensitivity = (if (sensitivity.isFinite()) sensitivity else 1f)
+            .coerceIn(KBM_MIN_SENSITIVITY, KBM_MAX_SENSITIVITY),
     )
 
     fun normalizedSectors(): List<KbmWheelSector> {
@@ -188,7 +196,7 @@ data class KbmControl(
 fun KbmControl.baseDiameterDp(): Float = when (type) {
     KbmControlType.STICK -> 118f
     KbmControlType.FIRE_AIM, KbmControlType.LOOK_ORB -> 64f
-    KbmControlType.KEY, KbmControlType.WHEEL -> 48f
+    KbmControlType.KEY, KbmControlType.WHEEL, KbmControlType.RMB_MODE -> 48f
 }
 
 fun clampControlPercent(
@@ -376,6 +384,24 @@ object KbmKeyCatalog {
         KbmKeySpec("Down", 0xE050, "↓"),
         KbmKeySpec("Left", 0xE04B, "←"),
         KbmKeySpec("Right", 0xE04D, "→"),
+        // Numpad. NumLock toggles the host's lock state; with it off these send navigation keys.
+        KbmKeySpec("NumLock", 0xE045, "NumLk"),
+        KbmKeySpec("NumSlash", 0xE035, "Num/"),
+        KbmKeySpec("NumStar", 0xE037, "Num*"),
+        KbmKeySpec("NumMinus", 0x4A, "Num-"),
+        KbmKeySpec("NumPlus", 0x4E, "Num+"),
+        KbmKeySpec("NumEnter", 0xE01C, "NumEnt"),
+        KbmKeySpec("NumDot", 0x53, "Num."),
+        KbmKeySpec("Num0", 0x52, "Num0"),
+        KbmKeySpec("Num1", 0x4F, "Num1"),
+        KbmKeySpec("Num2", 0x50, "Num2"),
+        KbmKeySpec("Num3", 0x51, "Num3"),
+        KbmKeySpec("Num4", 0x4B, "Num4"),
+        KbmKeySpec("Num5", 0x4C, "Num5"),
+        KbmKeySpec("Num6", 0x4D, "Num6"),
+        KbmKeySpec("Num7", 0x47, "Num7"),
+        KbmKeySpec("Num8", 0x48, "Num8"),
+        KbmKeySpec("Num9", 0x49, "Num9"),
     )
 
     private val byId: Map<String, KbmKeySpec> = allKeys.associateBy { it.id }
@@ -404,6 +430,8 @@ object KbmKeyCatalog {
         listOf("Caps", "A", "S", "D", "F", "G", "H", "J", "K", "L", "Semicolon", "Quote", "Enter"),
         listOf("Shift", "Z", "X", "C", "V", "B", "N", "M", "Comma", "Period", "Slash", "Up"),
         listOf("Ctrl", "Win", "Alt", "Space", "Ins", "Del", "Home", "End", "PgUp", "PgDn", "Left", "Down", "Right"),
+        listOf("NumLock", "NumSlash", "NumStar", "NumMinus", "NumPlus", "NumEnter", "NumDot",
+            "Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8", "Num9"),
     )
 
     fun idToScan(id: String): Int? = byId[id]?.scan
@@ -548,6 +576,8 @@ data class KbmStrings(
     val typeStick: String,
     val typeWheel: String,
     val propBind: String,
+    val typeRmbMode: String = "右键模式",
+    val rmbModeBadge: String = "右键",
     val propSectors: String,
     val propMode: String,
     val propSize: String,

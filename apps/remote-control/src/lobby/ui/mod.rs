@@ -316,7 +316,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
     host::run(
         host::Config {
             // The preview's own title: nothing that looks for the real lobby's window finds it.
-            title: if super::backend::PREVIEW { "Remote Control 预览" } else { "Remote Control" },
+            title: if super::backend::PREVIEW { "RC Plus 预览" } else { "RC Plus" },
             // The demo's window, title bar included (it is drawn here).
             inner_size: [940.0, 624.0],
             min_inner_size: [720.0, 496.0],
@@ -1056,6 +1056,7 @@ mod tests {
     fn remote_update_uses_peer_os_not_reverse_trust() {
         use rc_proto::proto::*;
         let mut d = test_device(false, Status::Online { path: PathKind::Direct, rtt_ms: 1.0 });
+        d.version = "1.3.6-1".into();
         for platform in [PLATFORM_PC, PLATFORM_MACOS, PLATFORM_LINUX, PLATFORM_ANDROID] {
             d.platform = platform;
             assert!(!d.can_remote_update());
@@ -1065,6 +1066,11 @@ mod tests {
         assert!(d.can_remote_update());
         d.phone = true;
         assert!(!d.can_remote_update());
+        d.phone = false;
+        for version in ["", "1.3.6", "1.3.7-rc1"] {
+            d.version = version.into();
+            assert!(!d.can_remote_update());
+        }
     }
 
     #[test]

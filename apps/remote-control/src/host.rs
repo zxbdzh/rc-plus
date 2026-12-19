@@ -521,6 +521,7 @@ pub async fn session(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
+    power_grant: Arc<dyn Fn() -> PowerGrant + Send + Sync>,
     floor: crate::cc::Floor,
 ) -> Result<()> {
     let id = conn.stable_id();
@@ -539,6 +540,7 @@ pub async fn session(
         vdisplay.clone(),
         privacy.clone(),
         allow_privacy,
+        power_grant,
         floor,
         &mut disconnect_grace,
         &mut cancelled_prepare,
@@ -877,6 +879,7 @@ async fn stream(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
+    power_grant: Arc<dyn Fn() -> PowerGrant + Send + Sync>,
     floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
     cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
@@ -891,9 +894,17 @@ async fn stream(
     let private_grant = hello.private_grant.as_deref();
     let read_only = vdisp_hello.read_only;
     let allow_privacy = shared_services && allow_privacy && !read_only;
+    #[cfg(windows)]
+    let unlock_supported = crate::host_unlock::supported(service && shared_services, read_only, conn);
     let sh = Arc::new(PipeShared {
         #[cfg(windows)]
         read_only,
+        #[cfg(windows)]
+        power_supported: shared_services.then(|| {
+            let grant = power_grant.clone();
+            Box::new(move || authorize_power(0, true, read_only, service_can_shutdown(service), grant()).is_ok())
+                as Box<dyn Fn() -> bool + Send + Sync>
+        }),
         #[cfg(windows)]
         privacy: Some(privacy.clone()),
         #[cfg(windows)]
@@ -986,6 +997,7 @@ async fn stream(
         ..Default::default()
     });
     let (wtx, mut wrx) = mpsc::unbounded_channel::<Msg>();
+    let (power_tx, mut power_rx) = mpsc::channel::<(u32, tokio::sync::oneshot::Sender<()>)>(1);
     let _lease = if !shared_services {
         // CCD can block inside the display driver. Keep it off Tokio's network workers.
         let (child, p, peer, target, grant, sh, wtx) = (conn.clone(), privacy.clone(), peer_id.clone(),
@@ -1267,7 +1279,12 @@ async fn stream(
             #[cfg(target_os = "macos")]
             let mut mac_announced = false;
             loop {
+                let mut power_written = None;
                 let mut m = tokio::select! {
+                    Some((request_id, written)) = power_rx.recv() => {
+                        power_written = Some(written);
+                        Msg::PowerReply { request_id, accepted: true, reason: String::new() }
+                    }
                     m = wrx.recv() => match m {
                         // Mac rosters must carry both an output generation and an accepted revision.
                         #[cfg(target_os = "macos")]
@@ -1297,6 +1314,8 @@ async fn stream(
                 { continue; }
                 if let Msg::Info { streaming, .. } = &mut m {
                     streaming.multi_touch_supported = cfg!(windows) && !read_only;
+                    #[cfg(windows)]
+                    { streaming.unlock_supported = unlock_supported; }
                 }
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
@@ -1332,6 +1351,7 @@ async fn stream(
                 if send.write_all(&m.encode()).await.is_err() {
                     break;
                 }
+                if let Some(written) = power_written { let _ = written.send(()); }
                 if no_display_hint { no_display_hints.lock().unwrap().finish(true); }
             }
         });
@@ -1544,12 +1564,17 @@ async fn stream(
         eligible_parent,
         conn,
         allow_privacy,
+        &*power_grant,
+        &power_tx,
+        service,
         read_only,
         lock_keys,
         want_windows,
         supports_vdisplay_memory,
         &mut restore_task,
         &gamepad_install_seen,
+        #[cfg(windows)]
+        unlock_supported,
     )
     .await;
     drop(parent); // revoke and close children before cleanup or any topology restore
@@ -1935,6 +1960,7 @@ fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
         | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. } => !read_only && allow_privacy,
         Msg::Ping { .. } | Msg::RequestKeyframe | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
+        Msg::PowerRequest { .. } => false,
         _ => !read_only,
     }
 }
@@ -1943,6 +1969,48 @@ const TOUCH_PEER_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn touch_wait(now: Instant, poll_at: Instant, flush_at: Option<Instant>, peer_deadline: Instant) -> Duration {
     flush_at.unwrap_or(poll_at).min(poll_at).min(peer_deadline).saturating_duration_since(now)
+}
+
+pub(crate) struct PowerGrant {
+    pub enabled: bool,
+    pub my_device: bool,
+    pub same_peer: bool,
+}
+
+type PowerPermission = std::result::Result<(), &'static str>;
+
+fn authorize_power(
+    action: u8, viewer_power: bool, read_only: bool, service: bool, grant: PowerGrant,
+) -> PowerPermission {
+    use crate::i18n::tr;
+    if action > 1 { return Err(tr("未知的电源操作", "Unknown power action")); }
+    if read_only { return Err(tr("只读会话无法更改电源状态", "Read-only sessions cannot change power state")); }
+    if !cfg!(windows) { return Err(tr("此平台不支持远程电源操作", "Remote power is unsupported on this platform")); }
+    if !service { return Err(tr("远程电源操作需要 Windows 服务", "Remote power requires the Windows service")); }
+    if !viewer_power { return Err(tr("主控端未声明电源能力", "Viewer did not declare power support")); }
+    if !grant.same_peer { return Err(tr("会话已更换或断开", "The session changed or disconnected")); }
+    if !grant.my_device { return Err(tr("仅「我的设备」可执行电源操作", "Only My Devices can change power state")); }
+    if !grant.enabled { return Err(tr("远程关机和重启已关闭", "Remote shutdown and restart are disabled")); }
+    Ok(())
+}
+
+fn service_can_shutdown(service: bool) -> bool {
+    #[cfg(windows)]
+    return crate::power::remote_shutdown_supported(service);
+    #[cfg(not(windows))]
+    { let _ = service; false }
+}
+
+async fn after_power_reply<T>(
+    request_id: u32,
+    power_tx: &mpsc::Sender<(u32, tokio::sync::oneshot::Sender<()>)>,
+    execute: impl FnOnce() -> T,
+) -> anyhow::Result<T> {
+    let (written, wait_written) = tokio::sync::oneshot::channel();
+    power_tx.send((request_id, written)).await?;
+    tokio::time::timeout(Duration::from_secs(3), wait_written).await??;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    Ok(execute())
 }
 
 /// Applies the viewer's input until the control stream ends.
@@ -1966,12 +2034,16 @@ async fn control_loop(
     eligible_parent: Option<&Connection>,
     conn: &Connection,
     allow_privacy: bool,
+    power_grant: &(dyn Fn() -> PowerGrant + Send + Sync),
+    power_tx: &mpsc::Sender<(u32, tokio::sync::oneshot::Sender<()>)>,
+    service: bool,
     read_only: bool,
     lock_keys: bool,
     want_windows: bool,
     supports_vdisplay_memory: bool,
     restore_task: &mut Option<tokio::task::JoinHandle<()>>,
     gamepad_install_seen: &Arc<AtomicBool>,
+    #[cfg(windows)] unlock_supported: bool,
 ) -> Result<()> {
     let session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
@@ -2168,15 +2240,83 @@ async fn control_loop(
     let mut input_guard = crate::input_guard::InputGuard::new();
     let mut batch_verdict = crate::input_guard::InputVerdict::Accept;
     let mut last_client_key_req: Option<Instant> = None;
+    let mut viewer_power = false;
     const MIN_CLIENT_KEYFRAME_GAP: Duration = Duration::from_millis(450);
+    #[cfg(windows)]
+    let mut unlock = crate::host_unlock::Session::default();
+    #[cfg(windows)]
+    let mut unlock_tick = tokio::time::interval(Duration::from_millis(500));
+    #[cfg(windows)]
+    unlock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = loop {
-        let msg = match read_msg(recv).await {
+        #[cfg(windows)]
+        let read = if unlock_supported && unlock.viewer_unlock() {
+            // A timer must not cancel a partially read length-prefixed frame.
+            let read = read_msg(recv);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = unlock_tick.tick() => unlock.refresh(conn, wtx).await,
+                    msg = &mut read => break msg,
+                }
+            }
+        } else { read_msg(recv).await };
+        #[cfg(not(windows))]
+        let read = read_msg(recv).await;
+        let msg = match read {
             Ok(m) => m,
             Err(e) => break Err(e),
         };
         let (msg, _ime_seq) = normalize_ime_up(msg);
         // Only a received peer message renews touch liveness, not a local UPDATE.
         *touch_peer_deadline.lock().unwrap() = Instant::now() + TOUCH_PEER_TIMEOUT;
+        // Power has its own deny-by-default authorization and always returns a reply.
+        if let Msg::PowerRequest { action, request_id } = msg {
+            let check = || {
+                let mut grant = power_grant();
+                grant.same_peer &= shared_services && conn.close_reason().is_none()
+                    && !sh.stop.load(Ordering::Acquire) && !crate::goaway::requested();
+                authorize_power(action, viewer_power, read_only, service_can_shutdown(service), grant)
+            };
+            let result = match check() {
+                Err(reason) => Err(reason),
+                Ok(()) => {
+                    log!("remote power: accepted action {action} (request {request_id})");
+                    after_power_reply(request_id, power_tx, || {
+                        #[cfg(windows)]
+                        {
+                            let mut denied = None;
+                            let result = crate::power::remote_shutdown(service, action == 1, || {
+                                if let Err(reason) = check() {
+                                    denied = Some(reason);
+                                    anyhow::bail!("power authorization changed");
+                                }
+                                Ok(())
+                            });
+                            if let Some(reason) = denied { return Err(reason); }
+                            if let Err(e) = result {
+                                log!("remote power: action {action} failed: {e:#}");
+                                return Err(crate::i18n::tr("Windows 拒绝了电源操作", "Windows refused the power action"));
+                            }
+                            crate::goaway::request(net::CLOSE_SHUTDOWN);
+                            close_sessions(net::CLOSE_SHUTDOWN);
+                            log!("remote power: executed action {action} (request {request_id})");
+                            Ok(())
+                        }
+                        #[cfg(not(windows))]
+                        { check() }
+                    }).await.unwrap_or_else(|_| Err(crate::i18n::tr(
+                        "无法发送电源回执", "Could not send the power acknowledgment",
+                    )))
+                }
+            };
+            if let Err(reason) = result {
+                log!("remote power: denied action {action} (request {request_id}): {reason}");
+                let _ = wtx.send(Msg::PowerReply { request_id, accepted: false, reason: reason.into() });
+            }
+            continue;
+        }
         if !host_message_allowed(&msg, read_only, allow_privacy) {
             let error = crate::i18n::tr(
                 "仅「我的设备」的非只读连接可以更改系统设置",
@@ -2231,6 +2371,17 @@ async fn control_loop(
             break Err(crate::monitors::DisplayUnavailable.into());
         }
         match msg {
+            Msg::ViewerCaps { unlock: viewer_unlock, power } => {
+                viewer_power |= power;
+                #[cfg(windows)]
+                unlock.add_caps(viewer_unlock, power);
+                #[cfg(not(windows))]
+                let _ = viewer_unlock;
+            }
+            #[cfg(windows)]
+            Msg::UnlockSubmit { nonce, enc, ciphertext } if unlock_supported => {
+                unlock.submit(conn, wtx, nonce, enc, ciphertext);
+            }
             Msg::InputTick { ms } => {
                 let recv_ms = guard_epoch.elapsed().as_millis() as u64;
                 batch_verdict = input_guard.check(ms, recv_ms);
@@ -2886,6 +3037,68 @@ mod tests {
         assert!(!host_message_allowed(&up, true, true));
         assert!(host_message_allowed(&up, false, false));
         assert!(super::normalize_ime_up(up).1.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn authorize_power_requires_every_grant() {
+        use super::{PowerGrant, authorize_power};
+
+        for action in [0, 1, 2] {
+            for flags in 0u8..64 {
+                let on = |bit: u8| flags & (1 << bit) != 0;
+                let grant = PowerGrant { enabled: on(0), my_device: on(1), same_peer: on(2) };
+                let authorize = authorize_power(action, on(3), !on(4), on(5), grant);
+                assert_eq!(authorize.is_ok(), action < 2 && flags == 63, "action {action}, flags {flags:06b}");
+                assert!(!host_message_allowed(&Msg::PowerRequest { action, request_id: 0 }, !on(4), on(1)));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn after_power_reply_waits_for_write_and_rechecks_live_grant() {
+        use super::{PowerGrant, after_power_reply, authorize_power};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::mpsc;
+
+        let enabled = AtomicBool::new(true);
+        let rechecked = AtomicBool::new(false);
+        let check = || {
+            rechecked.store(true, Ordering::Relaxed);
+            authorize_power(1, true, false, true, PowerGrant {
+                enabled: enabled.load(Ordering::Relaxed), my_device: true, same_peer: true,
+            })
+        };
+        assert!(check().is_ok());
+        rechecked.store(false, Ordering::Relaxed);
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let operation = after_power_reply(42, &tx, check);
+        tokio::pin!(operation);
+        let (id, written) = tokio::select! {
+            res = &mut operation => panic!("executed before reply: {res:?}"),
+            reply = rx.recv() => reply.unwrap(),
+        };
+        assert_eq!(id, 42);
+        assert!(!rechecked.load(Ordering::Relaxed));
+        enabled.store(false, Ordering::Relaxed);
+        written.send(()).unwrap();
+        assert!(operation.await.unwrap().is_err());
+        assert!(rechecked.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn after_power_reply_skips_execution_if_control_write_fails() {
+        use super::after_power_reply;
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let (result, ()) = tokio::join!(after_power_reply(42, &tx, || panic!("power executed")), async {
+            let (_, written) = rx.recv().await.unwrap();
+            drop(written);
+        });
+        assert!(result.is_err());
     }
 
     #[test]

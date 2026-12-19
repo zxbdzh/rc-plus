@@ -352,6 +352,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private fun beginSessionGeneration(): Long = synchronized(visualLock) {
         val token = sessionGen.incrementAndGet()
+        unlockPower.reset()
         glyphs.clear()
         icons.clear()
         docks.clear()
@@ -379,6 +380,15 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val pendingLiveVolume = AtomicInteger(-1)
     private val pendingLiveHostVolume = AtomicInteger(-1)
     private val sessionGen = AtomicLong(0L)
+    internal val unlockPower = UnlockPowerController(
+        isCurrent = { token -> !cleared && sessionGen.get() == token },
+        isForeground = { appInForeground && _ui.value.sessionPhase == SessionPhase.Connected },
+        isEn = { fileStrings.isEn },
+        toast = ::showToast,
+    )
+
+    internal fun askPower(action: Int) = unlockPower.askPower(sessionGen.get(), action)
+
     private val imeTargetEvents = MutableSharedFlow<ImeTargetEvent>()
     val imeTargets = imeTargetEvents.asSharedFlow()
 
@@ -394,7 +404,12 @@ class RcViewModel : ViewModel(), NativeCallback {
     override fun onImeTarget(sessionToken: Long, seq: Long, field: Long) {
         if (sessionGen.get() != sessionToken) return
         viewModelScope.launch(Dispatchers.Main.immediate) {
-            if (sessionGen.get() == sessionToken) imeTargetEvents.emit(ImeTargetEvent(seq, field))
+            if (sessionGen.get() != sessionToken) return@launch
+            if (seq == 0L && field == 0L) {
+                unlockPower.reset()
+                _ui.update { it.copy(hostSupportsPower = false) }
+            }
+            imeTargetEvents.emit(ImeTargetEvent(seq, field))
         }
     }
 
@@ -1070,6 +1085,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     /** The app left the screen: the picture pauses; after 3 minutes the engine ends the session. */
     fun onBackground() {
         appInForeground = false
+        unlockPower.dismissPower()
         mainHandler.removeCallbacks(launchScan)
         if (_ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
         onGamepadPause()
@@ -1276,6 +1292,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHz: Int = 60,
     ) {
         val gen = beginSessionGeneration()
+        appContext?.let(unlockPower::configure)
         clipboardSync?.session(null)
         decoder.resetSession(gen)
         audioPlayer.stopAndRelease()
@@ -2281,6 +2298,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                     sessionPhase = phase,
                     hostSupportsMultiTouch = if (phase == SessionPhase.Connected || phase == SessionPhase.Paused) st.hostSupportsMultiTouch else false,
                     pendingPrivacy = if (phase == SessionPhase.Connected) st.pendingPrivacy else null,
+                    hostSupportsPower = !resetGamepad && st.hostSupportsPower,
                     sessionMessage = message,
                     layer = if (leave) AppLayer.Hub else st.layer,
                     activeWindow = if (leave) null else st.activeWindow,
@@ -2295,6 +2313,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         mainHandler.post {
             if (phase != SessionPhase.Connected) releaseVirtualKbm(false)
             if (sessionGen.get() == sessionToken) {
+                if (resetGamepad) unlockPower.reset()
                 clipboardSync?.session(sessionToken.takeIf {
                     phase == SessionPhase.Connected || phase == SessionPhase.Paused
                 })
@@ -2325,6 +2344,11 @@ class RcViewModel : ViewModel(), NativeCallback {
     override fun onStreamInfo(sessionToken: Long, width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
         if (sessionGen.get() != sessionToken) return
         decoder.onStreamInfo(sessionToken)
+        mainHandler.post {
+            if (sessionGen.get() == sessionToken) {
+                _ui.update { it.copy(hostSupportsPower = RcNative.nativePowerBinding(sessionToken) != null) }
+            }
+        }
         _ui.update { st ->
             if (sessionGen.get() != sessionToken) return@update st
             // Once video is live, let VideoDecoder.onOutputSizeChanged drive rendered width/height
@@ -2342,6 +2366,18 @@ class RcViewModel : ViewModel(), NativeCallback {
                 ),
             )
         }
+    }
+
+    override fun onUnlockOffer(sessionToken: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray) {
+        mainHandler.post { unlockPower.offer(sessionToken, nonce, recipient, account, binding) }
+    }
+
+    override fun onUnlockResult(sessionToken: Long, nonce: ByteArray, status: Int) {
+        mainHandler.post { unlockPower.result(sessionToken, nonce, status) }
+    }
+
+    override fun onPowerReply(sessionToken: Long, requestId: Int, accepted: Boolean, reason: String) {
+        mainHandler.post { unlockPower.powerReply(sessionToken, requestId, accepted, reason) }
     }
 
     override fun onMonitors(sessionToken: Long, monitorsJson: String, currentIndex: Int) {
@@ -2818,6 +2854,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         // service without this view model. With no session left the service stops now
         // (its watcher ended with viewModelScope).
         cleared = true
+        unlockPower.reset()
         if (SessionService.onDisconnect === serviceDisconnect) SessionService.onDisconnect = null
         if (serviceDeviceName(_ui.value) == null) {
             appContext?.let { SessionService.stopOrphaned(it) }

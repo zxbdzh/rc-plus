@@ -120,7 +120,7 @@ internal class ClipboardSyncManager(
                 val remote = if (manual || !canSend(id)) null else logic.pendingRemote
                 if (remote != null) {
                     val clip = try {
-                        if (remote.text != null) ClipData.newPlainText("Remote Control", remote.text)
+                        if (remote.text != null) ClipData.newPlainText("RC Plus", remote.text)
                         else {
                             val protectedName = lastPublishedImage
                             withContext(Dispatchers.IO) { cacheImage(remote.bytes, protectedName) }
@@ -190,7 +190,7 @@ internal class ClipboardSyncManager(
                 if (!it.delete()) Log.w("ClipboardSync", "Cannot prune clipboard cache")
             }
         val uri = FileProvider.getUriForFile(context, context.packageName + ".update", file)
-        return ClipData.newUri(context.contentResolver, "Remote Control image", uri)
+        return ClipData.newUri(context.contentResolver, "RC Plus image", uri)
     }
 
     private fun readImage(uri: Uri): ByteArray? {

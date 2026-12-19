@@ -252,6 +252,7 @@ fun FullscreenScreen(
     onToggleRememberMonitorDpi: () -> Unit = {},
     onInstallVirtualDisplayDriver: () -> Unit,
     onTogglePrivacyScreen: () -> Unit = {},
+    onAskPower: (Int) -> Unit = {},
     onToggleAutoPrivacy: () -> Unit = {},
     onToggleLockOnDisconnect: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
@@ -632,7 +633,7 @@ fun FullscreenScreen(
         }, 120L)
     }
 
-    /** P3 Morphing Capsule: tapping ⌨ morphs main capsule in-place WITHOUT auto-popping System IME. */
+    /** P3 Morphing Capsule: tapping ⌨ morphs main capsule in-place and pops the System IME for direct typing. */
     fun toggleKeyboard() {
         autoIme.manual()
         onMenuExpandedChange(false)
@@ -652,8 +653,10 @@ fun FullscreenScreen(
             }
             barOpenedManually = true
             inputBarOpen = true
-            morphImeMode = MorphImeMode.None
+            // 打开键盘条即直输上屏，不再先落到草稿框；只有首次引导还没看过时先停在快捷键栏
+            morphImeMode = openModeForToggle(OnboardingStore.shouldShow(morphCtx, OnboardingModule.MorphKeyboard))
             pcKeyboardOpen = false
+            if (morphImeMode == MorphImeMode.Direct) directImeShowNonce++
         }
     }
 
@@ -1964,6 +1967,7 @@ fun FullscreenScreen(
                 onExportKbmShareCode = onExportKbmShareCode,
                 onImportKbmShareCode = onImportKbmShareCode,
                 onTogglePrivacyScreen = onTogglePrivacyScreen,
+                onAskPower = onAskPower,
                 onToggleAutoPrivacy = onToggleAutoPrivacy,
                 onToggleLockOnDisconnect = onToggleLockOnDisconnect,
                 onSendCtrlAltDel = if (state.hostMac) {
@@ -2220,7 +2224,6 @@ fun FullscreenScreen(
 
         // P3 Morphing Capsule Keyboard (in-place morph from main capsule + independent bottom PC keyboard + customizer)
         val screenHDp = config.screenHeightDp.toFloat()
-        val compactKeys = screenHDp < 480f
         val isWideMorph = capLandscape || config.screenWidthDp >= 560
         var morphSavedPos by remember(capLandscape, morphPosResetTick) {
             mutableStateOf(MorphKeyStore.loadPos(context, capLandscape))
@@ -2523,6 +2526,11 @@ fun FullscreenScreen(
                 onDismiss = {
                     kbTutorialVisible = false
                     OnboardingStore.markSeen(context, OnboardingModule.MorphKeyboard)
+                    // 引导看完就切到默认的直输上屏（引导本身要求系统输入法收起）
+                    if (inputBarOpen && !menuExpanded && !pcKeyboardOpen && morphImeMode == MorphImeMode.None) {
+                        morphImeMode = MorphImeMode.Direct
+                        directImeShowNonce++
+                    }
                 },
             )
         }
@@ -2628,7 +2636,6 @@ fun FullscreenScreen(
                 .onSizeChanged { pcKbHeightPx = it.height },
         ) {
             RemoteKeyBar(
-                compact = compactKeys,
                 phoneKeyboardOn = false,
                 pcKeyboardOpen = true,
                 hasHardwareKeyboard = hasHardwareKeyboard,

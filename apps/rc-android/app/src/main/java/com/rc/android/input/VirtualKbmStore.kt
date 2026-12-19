@@ -239,6 +239,9 @@ object VirtualKbmCodec {
             mapOf("index" to it.index, "binding" to it.binding?.let(::encodeBinding))
         })
         put("haptic", c.haptic.wire)
+        if ((c.type == KbmControlType.LOOK_ORB || c.type == KbmControlType.FIRE_AIM) && c.sensitivity != 1f) {
+            put("sensitivity", c.sensitivity)
+        }
     }
 
     private fun encodeBinding(b: KbmBinding) = buildMap<String, Any> {
@@ -285,7 +288,7 @@ object VirtualKbmCodec {
         if (items.size > KBM_MAX_CONTROLS) invalid(TOO_MANY_CONTROLS)
         val ids = mutableSetOf<String>()
         return items.map {
-            val c = it.fields("id", "type", "x", "y", "scale", "triggerMode", "stickMode", "binding", "sectors", "turboRateHz", "haptic")
+            val c = it.fields("id", "type", "x", "y", "scale", "triggerMode", "stickMode", "binding", "sectors", "turboRateHz", "haptic", "sensitivity")
             val id = c["id"].string()
             if (id.isBlank() || id.any { ch -> ch.isISOControl() } || !ids.add(id)) invalid()
             val type = KbmControlType.fromWire(c["type"].string()) ?: invalid()
@@ -314,6 +317,7 @@ object VirtualKbmCodec {
                 haptic = if ("haptic" in c) {
                     KbmControlHaptic.fromWire(c["haptic"].string()) ?: invalid()
                 } else KbmControlHaptic.MEDIUM,
+                sensitivity = if ("sensitivity" in c) c["sensitivity"].number() else 1f,
             )
             if (type == KbmControlType.WHEEL) control.copy(sectors = control.normalizedSectors()) else control
         }

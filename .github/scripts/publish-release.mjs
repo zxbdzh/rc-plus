@@ -19,7 +19,7 @@ const inheritPc = process.env.INHERIT_PC === '1';
 const prevManifestUrl = (process.env.PREV_MANIFEST_URL || '').trim();
 
 function stripTagPrefix(rawTag) {
-  return rawTag.replace(/^(?:pc-|android-|macos-|linux-|ios-|relay-)?v/, '');
+  return rawTag.replace(/^(?:plus-|pc-|android-|macos-|linux-|ios-|relay-)?v/, '');
 }
 
 function resolveReleaseNotes(rawTag, version) {
@@ -32,7 +32,7 @@ function resolveReleaseNotes(rawTag, version) {
     const md = fs.readFileSync(changelogPath, 'utf8');
     for (const key of keys) {
       const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`^##\\s+v?${escaped}\\b[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|$(?!\\n))`, 'm');
+      const re = new RegExp(`^##\\s+v?${escaped}(?=\\s|$)[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|(?![\\s\\S]))`, 'm');
       const m = md.match(re);
       if (m) return m[1].trim();
     }
@@ -77,9 +77,32 @@ async function fetchPreviousManifest() {
   throw lastErr || new Error('No previous manifest URL available');
 }
 
+// 自用标签与上游隔离，两个客户端始终在同一次发布中生成。
+const plus = githubRepo === 'zxbdzh/rc-plus';
+function plusVersionCode() {
+  const match = /^plus-v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-([1-9]\d*)$/.exec(tag);
+  if (!match) throw new Error('Expected plus-vX.Y.Z-N');
+  const [major, minor, patch, revision] = match.slice(1).map(Number);
+  if (major > 20 || minor > 99 || patch > 999 || revision > 999) throw new Error('RC Plus version overflow');
+  return ((major * 100 + minor) * 1000 + patch) * 1000 + revision;
+}
+
+function downloadUrls(name) {
+  const direct = `https://github.com/${githubRepo}/releases/download/${tag}/${name}`;
+  if (plus) return [`https://ghfast.top/${direct}`, `https://gh-proxy.com/${direct}`, direct];
+  return cnbRepo ? [`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/${name}`, direct] : [direct];
+}
 async function buildManifest() {
   requireEnv('TAG', tag);
   requireEnv('GITHUB_REPO', githubRepo);
+  if (plus || tag.startsWith('plus-')) {
+    if (!plus || cnbRepo || !exePath || !apkPath || path.basename(apkPath) !== 'remote-control.apk') {
+      throw new Error('RC Plus requires its own repository and both release assets, without CNB');
+    }
+    if (!/^[0-9a-f]{64}$/i.test(signingKeyHex)) throw new Error('Invalid RC Plus signing key');
+    if (String(plusVersionCode()) !== process.env.RC_PLUS_APK_CODE) throw new Error('RC Plus APK versionCode mismatch');
+    if (!notes) throw new Error('Missing RC Plus release notes');
+  }
   if (!exePath && !apkPath) {
     throw new Error('At least one of EXE_PATH or APK_PATH must be provided');
   }
@@ -101,14 +124,15 @@ async function buildManifest() {
       type: 'pkcs8',
     });
 
+    if (plus) {
+      const key = crypto.createPublicKey(privKey).export({ format: 'jwk' });
+      const publicHex = Buffer.from(key.x, 'base64url').toString('hex');
+      if (publicHex !== process.env.RC_PLUS_UPDATE_PUBLIC_KEY) throw new Error('RC Plus public key mismatch');
+    }
     const payload = Buffer.from(`remote-control-update-v1\n${version}\n${sha256}\n`, 'utf8');
     const sig = crypto.sign(null, payload, privKey).toString('hex');
 
-    const urls = [];
-    if (cnbRepo) {
-      urls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/remote-control.exe`);
-    }
-    urls.push(`https://github.com/${githubRepo}/releases/download/${tag}/remote-control.exe`);
+    const urls = downloadUrls('remote-control.exe');
 
     manifest = { version, sha256, notes, urls, sig };
   } else if (inheritPc) {
@@ -134,11 +158,9 @@ async function buildManifest() {
   if (apkPath) {
     const apk = fs.readFileSync(apkPath);
     const parts = version.split('-')[0].split('.').map((p) => parseInt(p, 10) || 0);
-    const code = Math.max(1, (parts[0] || 0) * 1_000_000 + (parts[1] || 0) * 1_000 + (parts[2] || 0));
+    const code = plus ? plusVersionCode() : Math.max(1, (parts[0] || 0) * 1_000_000 + (parts[1] || 0) * 1_000 + (parts[2] || 0));
     const name = path.basename(apkPath);
-    const apkUrls = [];
-    if (cnbRepo) apkUrls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/${name}`);
-    apkUrls.push(`https://github.com/${githubRepo}/releases/download/${tag}/${name}`);
+    const apkUrls = downloadUrls(name);
     manifest.android = {
       version,
       notes,

@@ -37,6 +37,10 @@ pub struct Snap {
     pub awake: bool,
     pub wake_display_on_connect: bool,
     pub privacy_overlay: bool,
+    #[cfg(windows)]
+    pub allow_remote_power: bool,
+    #[cfg(windows)]
+    pub allow_remote_unlock: bool,
     pub language: crate::i18n::LangPref,
     pub theme: crate::theme::ThemePref,
     pub theme_axes: crate::theme::ThemeAxes,
@@ -165,6 +169,7 @@ impl Dev {
     // The controller's local auto-accept flag describes the opposite direction.
     pub fn can_remote_update(&self) -> bool {
         self.listed && !self.phone && self.platform == rc_proto::proto::PLATFORM_WINDOWS
+            && crate::update::is_plus_version(&self.version)
     }
 
     /// Online sends now, offline queues only for My Devices. None disables submission.
@@ -285,6 +290,10 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                 s.wake_display_on_connect = f.get(16) != Some(&"0");
                 s.privacy_overlay = on(17);
             }
+            #[cfg(windows)]
+            "remote-power" => s.allow_remote_power = g(1) == "1",
+            #[cfg(windows)]
+            "remote-unlock" => s.allow_remote_unlock = g(1) == "1",
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "files-active" => s.files_active = true,
             "files-supported" => s.files_supported = true,
@@ -461,6 +470,8 @@ struct Sh {
     busy: Mutex<Option<String>>,
     /// Creating, closing or installing virtual display / driver.
     vdisplay_busy: AtomicBool,
+    #[cfg(windows)]
+    unlock_auth_busy: AtomicBool,
     vdisplay_recover_failed: AtomicBool,
     /// The lobby's own messages (sessions, install), not yet shown.
     notes: Mutex<Vec<Note>>,
@@ -890,6 +901,8 @@ impl Backend {
             sessions: Mutex::default(),
             busy: Mutex::default(),
             vdisplay_busy: AtomicBool::new(false),
+            #[cfg(windows)]
+            unlock_auth_busy: AtomicBool::new(false),
             vdisplay_recover_failed: AtomicBool::new(false),
             notes: Mutex::default(),
             job: Mutex::default(),
@@ -1062,6 +1075,11 @@ impl Backend {
 
     /// A request whose answer only matters if it failed (shown as a notice).
     pub fn act(&self, line: &str) {
+        #[cfg(windows)]
+        if matches!(line, "set\tremote-unlock\t0" | "set\tremote-unlock\t1") {
+            self.set_remote_unlock(line.ends_with('1'));
+            return;
+        }
         if PREVIEW
             && let Some(tok) = line.strip_prefix("revoke\t")
         {
@@ -1074,6 +1092,37 @@ impl Backend {
             self.sh.note(Tone::Err, format!("{e:#}"));
         }
         self.refresh();
+    }
+
+    #[cfg(windows)]
+    pub fn unlock_auth_busy(&self) -> bool {
+        self.sh.unlock_auth_busy.load(Ordering::SeqCst)
+    }
+
+    #[cfg(windows)]
+    fn set_remote_unlock(&self, on: bool) {
+        if PREVIEW { return self.preview_only(); }
+        if self.sh.unlock_auth_busy.swap(true, Ordering::SeqCst) { return; }
+        let b = self.clone();
+        self.sh.changed();
+        if let Err(e) = std::thread::Builder::new().name("unlock-auth".into()).spawn(move || {
+            if let Err(e) = std::env::current_exe().context("locate local remote-unlock authorization executable")
+                .and_then(|exe| std::process::Command::new(exe)
+                    .args(["unlock-auth", if on { "on" } else { "off" }])
+                    .status().context("start local remote-unlock authorization"))
+                .and_then(|status| {
+                    anyhow::ensure!(status.success(), "{}", crate::i18n::tr("远程解锁授权失败或已取消；请在本机完成管理员确认与 Windows Hello", "Remote unlock authorization failed or was cancelled; complete administrator confirmation and Windows Hello locally"));
+                    Ok(())
+                }) {
+                b.sh.note(Tone::Err, format!("{e:#}"));
+            }
+            b.sh.unlock_auth_busy.store(false, Ordering::SeqCst);
+            b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
+            b.refresh();
+        }) {
+            self.sh.unlock_auth_busy.store(false, Ordering::SeqCst);
+            self.sh.note(Tone::Err, format!("{e:#}"));
+        }
     }
 
     pub(super) fn hotkeys(&self) -> Result<crate::hotkeys::Hotkeys> {
@@ -2226,6 +2275,15 @@ mod tests {
         assert!(snap.devs[0].phone);
         assert!(!snap.devs[1].phone);
         assert!(!snap.devs[2].phone);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_snap_remote_unlock_defaults_off_and_reads_authority_status() {
+        assert!(!parse_snap("").0.allow_remote_unlock);
+        assert!(parse_snap("remote-unlock\t1\n").0.allow_remote_unlock);
+        assert!(!parse_snap("remote-unlock\t0\n").0.allow_remote_unlock);
+        assert!(!parse_snap("remote-unlock\tinvalid\n").0.allow_remote_unlock);
     }
 
     #[test]

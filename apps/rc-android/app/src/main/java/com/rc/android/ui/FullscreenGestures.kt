@@ -282,7 +282,7 @@ internal fun Modifier.trackpadGestureInput(
                 override fun onTapDragArmedHaptic() {
                     bridge.haptic(false, false)
                 }
-                override fun onLongPressRightBuzz() {
+                override fun onLongPressBuzz() {
                     bridge.onCancelLongPressRing()
                     bridge.haptic(true, false)
                 }
@@ -516,8 +516,7 @@ internal fun Modifier.trackpadGestureInput(
 
             // 2. Direct Touch Mode (unified across all zoom levels):
             //    1-finger tap = immediate left-click, 1-finger swipe = pan canvas,
-            //    1-finger hold (300ms) -> lift (<10dp) = right-click, drag (>=10dp) = left-drag / text select.
-
+            //    1-finger hold (300ms) = hold left button at the press point; drag (>=10dp) = left-drag / text select.
             if (useDirect) {
                 if (onVideo) trackpadCtrl.flushPendingTap() else trackpadCtrl.cancelPendingTap()
                 directCtrl.onFirstDown(firstDown.position, firstDown.uptimeMillis, firstDown.id.value, onVideo)
@@ -563,7 +562,7 @@ internal fun Modifier.trackpadGestureInput(
             }
 
             // 3. Precision Trackpad Mode (laptop Precision Touchpad: deferred Tap 1 for tap-and-drag,
-            //    no cursor fling, long-press / 2-finger tap = right-click, 2-finger pinch/pan canvas)
+            //    no cursor fling, long-press = hold left button, 2-finger tap = right-click, 2-finger pinch/pan canvas)
             // The mouse at the computer may have moved the cursor: start from where it shows,
             // unless we moved it locally within the last 300ms (avoids stale hostCursor snap-back).
             cursorChecked = false

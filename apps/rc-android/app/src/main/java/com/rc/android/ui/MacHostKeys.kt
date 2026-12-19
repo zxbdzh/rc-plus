@@ -37,45 +37,23 @@ internal fun macComboLabel(mods: List<Int>, key: String): String =
 
 // ---- Full keyboard (the PC tab of RemoteKeyBar) ----
 
-private fun macLetters(row: String, base: Int) = row.mapIndexed { i, c ->
-    K(c.toString(), base + i, isLetter = true, shiftLabel = c.uppercase())
-}
+/** Mac names for the keys of the paged PC keyboard, by PC scan. */
+internal val MAC_PC_KEY_LABELS: Map<Int, String> = mapOf(
+    Scan.ESC to "esc",
+    Scan.DELETE to "⌦",
+    Scan.BACKSPACE to "⌫",
+    Scan.TAB to "tab",
+    Scan.CAPS to "⇪",
+    Scan.ENTER to "return",
+    Scan.SPACE to "space",
+)
 
-/** Mac layout of the full keyboard. Each row adds up to the same 14.6 key widths as the PC layout. */
-internal val MacPcRows: List<List<K>> = listOf(
-    listOf(K("esc", Scan.ESC)) + (1..12).map { K("F$it", Scan.f(it)) } + K("⌦", Scan.DELETE, repeat = true),
-    listOf(K("`", 0x29, shiftLabel = "~")) +
-        "1234567890".mapIndexed { i, c ->
-            K(c.toString(), 0x02 + i, shiftLabel = ")!@#$%^&*(".let { s -> s[(i + 1) % 10].toString() })
-        } +
-        listOf(
-            K("-", 0x0C, shiftLabel = "_"),
-            K("=", 0x0D, shiftLabel = "+"),
-            K("⌫", Scan.BACKSPACE, w = 1.6f, repeat = true),
-        ),
-    listOf(K("tab", Scan.TAB, w = 1.4f)) + macLetters("qwertyuiop", 0x10) +
-        listOf(K("[", 0x1A, shiftLabel = "{"), K("]", 0x1B, shiftLabel = "}"), K("\\", 0x2B, w = 1.2f, shiftLabel = "|")),
-    listOf(K("⇪", Scan.CAPS, w = 1.7f, caps = true)) + macLetters("asdfghjkl", 0x1E) +
-        listOf(K(";", 0x27, shiftLabel = ":"), K("'", 0x28, shiftLabel = "\""), K("return", Scan.ENTER, w = 1.9f)),
-    listOf(K("⇧ shift", MacScan.SHIFT, w = 2.4f, mod = true)) + macLetters("zxcvbnm", 0x2C) +
-        listOf(
-            K(",", 0x33, shiftLabel = "<"),
-            K(".", 0x34, shiftLabel = ">"),
-            K("/", 0x35, shiftLabel = "?"),
-            K("⇧ shift", MacScan.SHIFT, w = 2.2f, mod = true),
-        ),
-    listOf(
-        K("⌃", MacScan.CONTROL, w = 1.1f, mod = true),
-        K("⌥", MacScan.OPTION, w = 1.1f, mod = true),
-        K("⌘", MacScan.COMMAND, w = 1.4f, mod = true),
-        K("space", Scan.SPACE, w = 4.6f),
-        K("⌘", MacScan.RIGHT_COMMAND, w = 1.4f, mod = true),
-        K("⌥", MacScan.RIGHT_OPTION, w = 1.0f, mod = true),
-        K("←", Scan.LEFT, repeat = true),
-        K("↑", Scan.UP, repeat = true),
-        K("↓", Scan.DOWN, repeat = true),
-        K("→", Scan.RIGHT, repeat = true),
-    ),
+/** Sticky modifier row for a Mac in Apple's order (⌃ ⌥ ⇧ ⌘); each sends the PC scan the host maps to it. */
+internal val MacModifierRow: List<K> = listOf(
+    K("⌃", MacScan.CONTROL, mod = true),
+    K("⌥", MacScan.OPTION, mod = true),
+    K("⇧", MacScan.SHIFT, mod = true),
+    K("⌘", MacScan.COMMAND, mod = true),
 )
 
 // ---- Shortcut bar (MorphKeyboardBar) catalogue ----

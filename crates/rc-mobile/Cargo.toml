@@ -17,11 +17,13 @@ rc-node = { path = "../rc-node", features = ["doctor"] }
 rc-proto = { path = "../rc-proto" }
 rc-relay = { path = "../../apps/rc-relay", default-features = false }
 rc-stream = { path = "../rc-stream" }
+rc-unlock = { path = "../rc-unlock" }
 rc-viewer = { path = "../rc-viewer" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 tracing = "0.1"
+zeroize = "1"
 
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 libc = "0.2"

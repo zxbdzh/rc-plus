@@ -43,11 +43,11 @@ fn window(pid: u32, class: PCWSTR, title: PCWSTR) -> Option<HWND> {
 }
 
 fn visible(pid: u32) -> Option<bool> {
-    window(pid, PCWSTR::null(), w!("Remote Control")).map(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+    window(pid, PCWSTR::null(), w!("RC Plus")).map(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
 }
 
 fn ready(pid: u32, hidden: bool) -> bool {
-    let Some(hwnd) = window(pid, PCWSTR::null(), w!("Remote Control")) else { return false };
+    let Some(hwnd) = window(pid, PCWSTR::null(), w!("RC Plus")) else { return false };
     window(pid, TRAY_CLASS, PCWSTR::null()).is_some()
         && window(pid, goaway::WINDOW_CLASS, PCWSTR::null()).is_some()
         && unsafe {
@@ -88,6 +88,21 @@ pub(crate) fn capture(target: &Path) -> Result<Option<Lobby>> {
     Ok(lobby)
 }
 
+pub(crate) fn close_for_update(old: Lobby) -> Result<()> {
+    let exit = window(old.pid, goaway::WINDOW_CLASS, PCWSTR::null()).context("no lobby shutdown window")?;
+    // WM_CLOSE on the *goaway* window runs goodbye(), not tray Quit (which
+    // would stop the freshly updated service). This also works on older versions.
+    install::active_console_session()?;
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(exit, Some(&mut owner)); }
+    ensure!(owner == old.pid && old.running() && window(owner, TRAY_CLASS, PCWSTR::null()).is_some(),
+        "previous lobby changed during handoff");
+    unsafe { PostMessageW(Some(exit), WM_CLOSE, Default::default(), Default::default())?; }
+    let handle = HANDLE(old.process.as_raw_handle());
+    ensure!(unsafe { WaitForSingleObject(handle, 5_000) } == WAIT_OBJECT_0, "previous lobby did not exit");
+    Ok(())
+}
+
 pub(crate) fn handoff(
     old: Option<Lobby>, was_open: bool, target: &Path, backup: &Path,
     launch: impl FnOnce(bool) -> Result<u32>,
@@ -100,18 +115,7 @@ pub(crate) fn handoff(
     ensure!(install::process_image_path(old.pid).is_some_and(|p| install::same_file(&p, backup)),
         "previous lobby is not using this update's backup");
     let hidden = !visible(old.pid).context("previous lobby window unavailable")?;
-    let exit = window(old.pid, goaway::WINDOW_CLASS, PCWSTR::null()).context("no lobby shutdown window")?;
-    // WM_CLOSE on the *goaway* window runs goodbye(), not tray Quit (which
-    // would stop the freshly updated service). This also works on older versions.
-    install::active_console_session()?;
-    let mut owner = 0;
-    unsafe { GetWindowThreadProcessId(exit, Some(&mut owner)); }
-    ensure!(owner == old.pid && old.running() && window(owner, TRAY_CLASS, PCWSTR::null()).is_some(),
-        "previous lobby changed during handoff");
-    unsafe { PostMessageW(Some(exit), WM_CLOSE, Default::default(), Default::default())?; }
-    let handle = HANDLE(old.process.as_raw_handle());
-    ensure!(unsafe { WaitForSingleObject(handle, 5_000) } == WAIT_OBJECT_0, "previous lobby did not exit");
-
+    close_for_update(old)?;
     let pid = launch(hidden)?;
     let replacement = Lobby::open(pid)?;
     ensure!(install::process_image_path(pid).is_some_and(|p| install::same_file(&p, target)),

@@ -822,6 +822,7 @@ internal fun MorphKeyboardBar(
                     if (curClean.isEmpty()) {
                         Text(
                             text = when {
+                                latestImeMode == MorphImeMode.Direct -> if (curEn) "Tap for a draft…" else "点此改用草稿框…"
                                 curWideTakeover -> if (curEn) "Type here, auto-wraps & scrolls…" else "输入文字，超长自动换行可上下滑改…"
                                 curWideIdle -> if (curEn) "Type here…" else "点此打字…"
                                 else -> if (curEn) "Tap to type (multi-line)…" else "点此打字（支持多行长文本）…"

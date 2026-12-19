@@ -21,10 +21,12 @@ remote-control.exe set fleet off    # 隐藏界面（命令行照常可用）
 
 ## 二、批量部署新电脑
 
+RC Plus 正式版已内嵌匹配的登录组件。下列方式用于新装；已有原版后台服务的电脑须先在本机按[首次切换与回退](rc-plus.md)操作，不能直接重新部署。
+
 ### 方式 1：导出 `deploy.toml`（发给他人双击安装）
 
 1. 主控端打开 **设置 → 远程运维与批量部署**，按需勾选 **仅被控模式** 和 **安装后台服务**，点 **导出 `deploy.toml`**（保存在 `%LOCALAPPDATA%\remote-control\deploy-export\deploy.toml`，自动填入批量码与当前中转）。
-2. 将 `remote-control.exe` 与 `deploy.toml` 放进同一文件夹发给目标电脑，双击 `remote-control.exe` 即可自动完成配置、安装服务并上线入组。
+2. 将 `remote-control.exe` 和 `deploy.toml` 放进同一文件夹发给目标电脑，双击 `remote-control.exe` 即可自动完成配置、安装服务并上线入组。
 3. 生效后原 `deploy.toml` 会自动删除，同目录仅保留不含任何凭据的 `deploy.toml.applied` 完成回执（可直接删掉）。
 
 ### 方式 2：复制 PowerShell 一键命令
@@ -78,7 +80,7 @@ remote-control.exe set revoke <旧主控的64位ID>
 
 - **主控端推送**：单台在线设备右键 → **远程升级**；批量升级在 **设置 → 远程运维与批量部署 → 升级旧版设备**（仅手动触发、不弹窗打扰，升级失败自动回滚）。
 - **远控中更新**：在被控电脑的 **设置 → 关于 → 检查更新 → 立即更新**，重启后自动重连（最长等待 45 秒）。
-- **旧版（0.57 / 1.0.4 等）首次升级**：在远程终端执行 `& "C:\路径\remote-control.exe" update -y`，升完后即可走界面操作。
+- **原版首次切换**：远程升级仅接受已切换的 Windows 设备。原版的 `update` 仍会下载官方包；请先在目标电脑本机完成[预检和切换](rc-plus.md)。
 - **UAC 说明**：程序放在 `C:\Program Files` 等受保护目录时建议安装后台服务，否则远控中无法点击 UAC 弹窗。
 
 ---
@@ -159,5 +161,5 @@ remote-control.exe ctl admin-trigger-update <目标设备ID>
 | 部署后主控列表没出现该电脑 | 批量码过期/满额/已作废，或跨网漏填 `rcr1…` 中转码 | 主控重新生成批量码，并确认配置含自建中转码 |
 | 远程升级或改配置提示「无权限」 | 对方未将本机设为「我的设备」 | 在对方设为「我的设备」，或重新用 `deploy.toml` / `set allow` 授权 |
 | 克隆后的电脑互相顶下线 | 系统母盘打包了 `device.key` | 删除 `%APPDATA%\remote-control\device.key` 后重启服务 |
-| 在线但无版本号、远程管理超时 | 对方仍为旧版本 | 在远程终端执行一次 `remote-control.exe update -y` |
+| 在线但无版本号、远程管理超时 | 对方版本未知或服务未就绪 | 在本机核对版本与服务状态，原版按[切换指南](rc-plus.md)迁移 |
 | 本机隔离测试不想影响现有服务 | 默认共用 `%APPDATA%\remote-control\device.key` | 加 `--key C:\Temp\test\device.key`（部署加 `--no-service`，大厅加 `--own-node`） |

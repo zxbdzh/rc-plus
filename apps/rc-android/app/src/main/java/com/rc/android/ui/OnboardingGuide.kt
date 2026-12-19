@@ -118,7 +118,7 @@ internal object GuideCatalog {
                 listOf(
                     GuideRowItem("Single tap", "Instant left-click; tap twice to double-click"),
                     GuideRowItem("One-finger swipe", "After zooming in, drag to pan without moving files"),
-                    GuideRowItem("Hold 0.3s", "Release in place for right-click, or drag out for left-drag & text selection"),
+                    GuideRowItem("Hold 0.3s", "Buzz holds the left button; move to drag or select text, lift to release"),
                     GuideRowItem("Two-finger tap", "Right-click"),
                     scroll,
                     zoom,
@@ -128,7 +128,7 @@ internal object GuideCatalog {
                 listOf(
                     GuideRowItem("单指轻点", "即时左键单击，连点即原生双击"),
                     GuideRowItem("单指滑动", "放大后可拖动画布，不会误拖文件"),
-                    GuideRowItem("按住 0.3 秒", "震动后原地松手右键，拖走切蓝环左键划选或拖拽"),
+                    GuideRowItem("按住 0.3 秒", "震动后按住左键，移动即拖拽或划选，松手抬起"),
                     GuideRowItem("双指轻点", "点击右键"),
                     scroll,
                     zoom,
@@ -144,7 +144,8 @@ internal object GuideCatalog {
                 listOf(
                     GuideRowItem("Move & tap", "Slide to move cursor; single tap for left-click"),
                     GuideRowItem("Double-tap & drag", "Double-tap and hold to lock left button for dragging or text selection"),
-                    GuideRowItem("2-finger tap / hold", "2-finger tap or hold-and-release for right-click"),
+                    GuideRowItem("Long-press", "Buzz holds the left button; move to drag, lift to release"),
+                    GuideRowItem("2-finger tap", "Right-click"),
                     scroll,
                     zoom,
                     threeFinger,
@@ -153,7 +154,8 @@ internal object GuideCatalog {
                 listOf(
                     GuideRowItem("单指滑动 / 轻点", "移动远程光标，轻点即左键单击"),
                     GuideRowItem("双击并拖拽", "双击按住不放锁定左键，拖动窗口、文件或划选文字"),
-                    GuideRowItem("双指轻点 / 长按松手", "呼出右键菜单"),
+                    GuideRowItem("长按", "震动后按住左键，移动即拖拽，松手抬起"),
+                    GuideRowItem("双指轻点", "呼出右键菜单"),
                     scroll,
                     zoom,
                     threeFinger,
@@ -472,7 +474,7 @@ internal fun HubFlingTutorialOverlay(
 private enum class GestureAnimKind {
     Tap,
     Pan,
-    HoldRightOrSelect,
+    HoldDrag,
     TwoFinger,
     TrackpadMoveTap,
     DoubleTapDrag,
@@ -521,14 +523,14 @@ internal fun FullscreenGestureTutorialOverlay(
                 listOf(
                     GestureDemoTile("Tap", "Tap to click, double-tap to double-click. Two-finger tap: right-click.", GestureAnimKind.Tap),
                     GestureDemoTile("1-Finger Swipe", "Zoom in, then drag to pan the view", GestureAnimKind.Pan),
-                    GestureDemoTile("Hold 0.3s", "Release for right-click; drag out for left-drag", GestureAnimKind.HoldRightOrSelect),
+                    GestureDemoTile("Hold 0.3s", "Buzz holds left button; move to drag", GestureAnimKind.HoldDrag),
                     twoFinger,
                 )
             } else {
                 listOf(
                     GestureDemoTile("轻点", "单指轻点左键，连点双击；双指轻点右键", GestureAnimKind.Tap),
                     GestureDemoTile("单指滑动", "放大后可拖动画布", GestureAnimKind.Pan),
-                    GestureDemoTile("按住 0.3 秒", "松手右键；拖走切蓝环划选或拖拽", GestureAnimKind.HoldRightOrSelect),
+                    GestureDemoTile("按住 0.3 秒", "震动后按住左键；移动即拖拽或划选", GestureAnimKind.HoldDrag),
                     twoFinger,
                 )
             }
@@ -537,14 +539,14 @@ internal fun FullscreenGestureTutorialOverlay(
                 listOf(
                     GestureDemoTile("Move & Tap", "Slide to move cursor; tap for left-click", GestureAnimKind.TrackpadMoveTap),
                     GestureDemoTile("Double-Tap Drag", "Double-tap & hold to lock left button & drag", GestureAnimKind.DoubleTapDrag),
-                    GestureDemoTile("Right-Click", "2-finger tap or hold-and-release", GestureAnimKind.TwoFingerRight),
+                    GestureDemoTile("Right-Click", "2-finger tap", GestureAnimKind.TwoFingerRight),
                     twoFinger,
                 )
             } else {
                 listOf(
                     GestureDemoTile("单指移光标", "滑动控指针，轻点左键单击", GestureAnimKind.TrackpadMoveTap),
                     GestureDemoTile("双击并拖拽", "双击按住锁定左键，拖拽或框选", GestureAnimKind.DoubleTapDrag),
-                    GestureDemoTile("呼出右键", "双指轻点或长按后松手", GestureAnimKind.TwoFingerRight),
+                    GestureDemoTile("呼出右键", "双指轻点", GestureAnimKind.TwoFingerRight),
                     twoFinger,
                 )
             }
@@ -766,7 +768,7 @@ private fun GestureDemoCard(
                         drawCircle(Color(0x40FFFFFF), radius = 10.dp.toPx(), center = Offset(x, cy))
                         drawCircle(Color.White, radius = 5.dp.toPx(), center = Offset(x, cy))
                     }
-                    GestureAnimKind.HoldRightOrSelect -> {
+                    GestureAnimKind.HoldDrag -> {
                         // Phase 1 (0..0.42): hold hollow ring; Phase 2 (0.42..1.0): blue solid ring + upper crosshair dragging
                         val startX = size.width * 0.30f
                         val endX = size.width * 0.74f
@@ -912,11 +914,11 @@ internal fun MorphKeyboardTutorialOverlay(
                 )
             }
             TutorialBullet(
-                title = if (isEn) "Draft · Aa · Full PC Keyboard" else "草稿框 · Aa 直输 · PC 全键盘",
+                title = if (isEn) "Direct typing · Draft · Full PC Keyboard" else "直输上屏 · 草稿框 · PC 全键盘",
                 body = if (isEn) {
-                    "Tap the input box for multiline drafts; Aa streams keystrokes live; keyboard icon opens the full PC layout."
+                    "Typing goes straight to the PC; tap the input box for a multiline draft; the keyboard icon opens the full PC layout."
                 } else {
-                    "点输入框可写多行草稿再发；点 Aa 实时直输上屏；右侧键盘图标呼出完整 PC 键盘。"
+                    "打开键盘条就直接上屏；点输入框改写多行草稿再发；右侧键盘图标呼出完整 PC 键盘。"
                 },
             )
             TutorialBullet(

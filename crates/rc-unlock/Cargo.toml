@@ -1,0 +1,11 @@
+[package]
+name = "rc-unlock"
+description = "Session-bound one-shot password envelopes for remote-control"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+hpke = { version = "0.15.3", default-features = false, features = ["alloc", "getrandom", "x25519", "aes"] }
+zeroize = { version = "1", features = ["alloc"] }

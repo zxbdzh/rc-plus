@@ -151,3 +151,66 @@ mod tests {
         drop(guard);
     }
 }
+
+/// Remote shutdown is reserved for the Windows service's SYSTEM helper.
+pub(crate) fn remote_shutdown_supported(service: bool) -> bool {
+    service && crate::install::current_process_is_system()
+}
+
+pub(crate) fn remote_shutdown(
+    service: bool,
+    restart: bool,
+    before_shutdown: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Shutdown::{
+        InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_APPLICATION,
+        SHTDN_REASON_MINOR_MAINTENANCE,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::PCWSTR;
+
+    ensure!(remote_shutdown_supported(service), "Run the Windows service to use remote power");
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LOCK.lock().map_err(|_| anyhow::anyhow!("Shutdown privilege lock failed"))?;
+    unsafe {
+        let mut luid = LUID::default();
+        LookupPrivilegeValueW(PCWSTR::null(), SE_SHUTDOWN_NAME, &mut luid)
+            .context("Look up SeShutdownPrivilege")?;
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)
+            .context("Open shutdown token")?;
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+        };
+        let mut previous = TOKEN_PRIVILEGES::default();
+        let mut len = 0;
+        let result = (|| {
+            AdjustTokenPrivileges(
+                token, false, Some(&privileges), size_of::<TOKEN_PRIVILEGES>() as u32,
+                Some(&mut previous), Some(&mut len),
+            ).context("Enable SeShutdownPrivilege")?;
+            let status = GetLastError();
+            ensure!(status == ERROR_SUCCESS, "SeShutdownPrivilege was not assigned ({status:?})");
+            before_shutdown()?;
+            // Leave time to notify the viewers once Windows accepts the shutdown.
+            InitiateSystemShutdownExW(
+                PCWSTR::null(), PCWSTR::null(), 1, false, restart,
+                SHTDN_REASON_FLAG_PLANNED | SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_MAINTENANCE,
+            ).context("Initiate planned shutdown")
+        })();
+        if previous.PrivilegeCount != 0 {
+            if let Err(e) = AdjustTokenPrivileges(token, false, Some(&previous), 0, None, None) {
+                log!("remote power: could not restore shutdown privilege: {e}");
+            }
+        }
+        let _ = CloseHandle(token);
+        result
+    }
+}

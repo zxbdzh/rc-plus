@@ -80,6 +80,7 @@ pub struct PipeConfig {
 
 pub struct PipeShared {
     pub(crate) read_only: bool,
+    pub(crate) power_supported: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     pub output: Arc<crate::video_tx::OutputFence>,
     /// Only installed by the authorized, writable primary session.
     pub(crate) recover_private: Option<Box<dyn Fn(&PipeShared, &str, u64, Instant, bool) -> Result<bool> + Send + Sync>>,
@@ -120,6 +121,7 @@ impl Default for PipeShared {
     fn default() -> Self {
         Self {
             read_only: true,
+            power_supported: None,
             output: Default::default(),
             recover_private: None,
             privacy: None,
@@ -1924,7 +1926,7 @@ fn stream(
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: false, host_mac: false },
+        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: false, host_mac: false, power_supported: sh.power_supported.as_ref().is_some_and(|supported| supported()), ..Default::default() },
     };
     let _ = info.send(info_msg(&enc, can444));
     if let Some(name) = desktop {

@@ -195,11 +195,12 @@ class AppUpdater(context: Context) {
             // phone reads its own `android` section.
             val root = JSONObject(text)
             val j = root.optJSONObject("android") ?: throw IllegalStateException("no android entry")
-            val urls = j.getJSONArray("urls").let { a -> List(a.length()) { a.getString(it) } }
-                .filter { it.startsWith("https://") || it.startsWith("http://127.0.0.1") }
-            require(urls.isNotEmpty()) { "no download url" }
+            val version = j.getString("version")
+            val urls = plusApkUrls(version)
+            val declared = j.getJSONArray("urls")
+            require(List(declared.length()) { declared.getString(it) } == urls) { "Unexpected RC Plus sources" }
             UpdateManifest(
-                version = j.optString("version").ifEmpty { root.getString("version") }.trim().removePrefix("v"),
+                version = version,
                 code = j.getLong("code"),
                 sha256 = j.getString("sha256").lowercase(),
                 size = j.optLong("size", -1L),
@@ -276,7 +277,7 @@ class AppUpdater(context: Context) {
         if (theirs.longVersionCode <= currentCode) {
             throw IllegalStateException("安装包版本不高于当前版本，已拒绝安装")
         }
-        if (theirs.longVersionCode != m.code) {
+        if (theirs.longVersionCode != m.code || theirs.versionName != m.version) {
             throw IllegalStateException("安装包版本号与清单不一致，已拒绝安装")
         }
         val mine = packageInfo(PackageManager.GET_SIGNING_CERTIFICATES)
@@ -351,9 +352,17 @@ class AppUpdater(context: Context) {
     }
 }
 
-/** Wait for both mirrors up to one deadline; a usable update only waits briefly for a newer peer. */
+// 不信任镜像提供的任意 URL；文件还需通过哈希、包名、版本号和本机签名校验。
+internal fun plusApkUrls(version: String): List<String> {
+    require(Regex("""\d+\.\d+\.\d+-[1-9]\d{0,2}""").matches(version))
+    return BuildConfig.UPDATE_MANIFEST_URLS.split(',').map {
+        it.removeSuffix("/latest/download/latest.json") + "/download/plus-v$version/remote-control.apk"
+    }
+}
+
+/** A usable update waits only briefly for a newer mirror. */
 internal fun queryUpdateMirrors(installedCode: Long, mirrors: List<Callable<UpdateManifest?>>): UpdateManifest? {
-    val pool = Executors.newFixedThreadPool(2)
+    val pool = Executors.newFixedThreadPool(mirrors.size.coerceIn(1, 3))
     val completed = ExecutorCompletionService<UpdateManifest?>(pool)
     var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
     val replies = mutableListOf<UpdateManifest>()

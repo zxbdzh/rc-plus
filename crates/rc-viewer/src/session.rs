@@ -77,6 +77,9 @@ pub trait Callback: Send + Sync + 'static {
     fn on_touch_capability(&self, _token: u64, _supported: bool) {}
     /// The host is a Mac (`Streaming::host_mac`): the viewer shows its Mac controls.
     fn on_host_mac(&self, _token: u64, _mac: bool) {}
+    fn on_unlock_offer(&self, _token: u64, _nonce: &[u8], _recipient: &[u8], _account: &[u8], _binding: &[u8]) {}
+    fn on_unlock_result(&self, _token: u64, _nonce: &[u8], _status: u8) {}
+    fn on_power_reply(&self, _token: u64, _request_id: u32, _accepted: bool, _reason: &str) {}
     fn on_vdriver_status(&self, session_token: u64, status: i32, error: &str);
     fn on_vdisplay_error(&self, session_token: u64, message: &str);
     fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str);
@@ -212,6 +215,57 @@ fn fail_pending_display(selection: &DisplaySelection) -> bool {
     true
 }
 
+#[derive(Default)]
+struct SessionCaps {
+    viewer: (bool, bool),
+    host: (bool, bool),
+    advertised: Option<(bool, bool)>,
+    out_tx: Option<mpsc::UnboundedSender<Msg>>,
+}
+
+impl SessionCaps {
+    fn reset(&mut self) {
+        self.host = (false, false);
+        self.advertised = None;
+        self.out_tx = None;
+    }
+
+    fn advertise(&mut self) {
+        if self.advertised.is_some() || !(self.viewer.0 && self.host.0 || self.viewer.1 && self.host.1) {
+            return;
+        }
+        if let Some(tx) = &self.out_tx
+            && tx.send(Msg::ViewerCaps { unlock: self.viewer.0, power: self.viewer.1 }).is_ok()
+        {
+            self.advertised = Some(self.viewer);
+        }
+    }
+
+    fn negotiated(&self) -> (bool, bool) {
+        let sent = self.advertised.unwrap_or_default();
+        (sent.0 && self.viewer.0 && self.host.0, sent.1 && self.viewer.1 && self.host.1)
+    }
+
+    fn send(&self, msg: Msg) -> anyhow::Result<()> {
+        let allowed = match &msg {
+            Msg::UnlockSubmit { .. } => self.negotiated().0,
+            Msg::PowerRequest { action, .. } => self.negotiated().1 && *action <= 1,
+            _ => false,
+        };
+        anyhow::ensure!(allowed, "session capability unavailable or invalid action");
+        self.out_tx.as_ref().ok_or_else(|| anyhow::anyhow!("session disconnected"))?.send(msg)
+            .map_err(|_| anyhow::anyhow!("session disconnected"))
+    }
+}
+
+struct SessionCapsGuard(Arc<Mutex<SessionCaps>>);
+
+impl Drop for SessionCapsGuard {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().reset();
+    }
+}
+
 pub struct ActiveSession {
     pub token: u64,
     pub target: EndpointId,
@@ -223,6 +277,7 @@ pub struct ActiveSession {
     view_state: Arc<Mutex<SessionViewState>>,
     cancel: Arc<AtomicBool>,
     conn: Arc<Mutex<Option<Connection>>>,
+    caps: Arc<Mutex<SessionCaps>>,
     /// The session's own endpoint (只走中转 only; 自动 uses the lobby's).
     ep: Arc<Mutex<Option<Endpoint>>>,
     /// Network changed: a redial waiting out its backoff tries at once.
@@ -283,6 +338,7 @@ impl ActiveSession {
         let cancel = Arc::new(AtomicBool::new(false));
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
         let ep_slot: Arc<Mutex<Option<Endpoint>>> = Arc::new(Mutex::new(None));
+        let caps = Arc::new(Mutex::new(SessionCaps::default()));
         let net_change = Arc::new(tokio::sync::Notify::new());
         let is_away = audio.runtime.is_away();
         let throttle = Arc::new(AtomicU8::new(if is_away { THROTTLE_AWAY } else { 0 }));
@@ -318,6 +374,7 @@ impl ActiveSession {
             route_rx,
             cancel.clone(),
             conn_slot.clone(),
+            caps.clone(),
             ep_slot.clone(),
             net_change.clone(),
             cb,
@@ -341,6 +398,7 @@ impl ActiveSession {
             view_state,
             cancel,
             conn: conn_slot,
+            caps,
             ep: ep_slot,
             net_change,
             throttle,
@@ -371,7 +429,50 @@ impl ActiveSession {
         self.net_change.notify_one();
     }
 
+    pub fn set_viewer_caps(&self, unlock: bool, power: bool) {
+        let mut caps = self.caps.lock().unwrap();
+        caps.viewer = (unlock, power);
+        caps.advertise();
+    }
+
+    pub fn host_supports_unlock(&self) -> bool {
+        self.caps.lock().unwrap().host.0
+    }
+
+    pub fn host_supports_power(&self) -> bool {
+        self.caps.lock().unwrap().host.1
+    }
+
+    pub fn session_binding(&self) -> anyhow::Result<[u8; 32]> {
+        let slot = self.conn.lock().unwrap();
+        let conn = slot.as_ref().ok_or_else(|| anyhow::anyhow!("session disconnected"))?;
+        anyhow::ensure!(conn.close_reason().is_none(), "session disconnected");
+        let mut binding = [0; 32];
+        conn.export_keying_material(&mut binding, rc_unlock::SESSION_BINDING_LABEL, b"")
+            .map_err(|err| anyhow::anyhow!("session binding export failed: {err:?}"))?;
+        Ok(binding)
+    }
+
+    pub fn send_unlock_submit(&self, nonce: Vec<u8>, enc: Vec<u8>, ciphertext: Vec<u8>) -> anyhow::Result<()> {
+        self.caps.lock().unwrap().send(Msg::UnlockSubmit { nonce, enc, ciphertext })
+    }
+
+    pub fn send_power_request(&self, action: u8, request_id: u32) -> anyhow::Result<()> {
+        self.caps.lock().unwrap().send(Msg::PowerRequest { action, request_id })
+    }
+
     pub fn send(&self, msg: Msg) {
+        match msg {
+            Msg::ViewerCaps { unlock, power } => {
+                self.set_viewer_caps(unlock, power);
+                return;
+            }
+            Msg::UnlockSubmit { .. } | Msg::PowerRequest { .. } => {
+                let _ = self.caps.lock().unwrap().send(msg);
+                return;
+            }
+            _ => {}
+        }
         if let Msg::Throttle { fps } = &msg {
             self.throttle.store(*fps, Ordering::Relaxed);
             let away = *fps == THROTTLE_AWAY;
@@ -446,6 +547,7 @@ impl ActiveSession {
     }
 
     pub fn close(self) {
+        self.caps.lock().unwrap().reset();
         self.cancel.store(true, Ordering::SeqCst);
         let _ = self.ctrl_tx.send(Msg::ReleaseAll);
         if let Some(c) = self.conn.lock().unwrap().take() {
@@ -1399,11 +1501,13 @@ async fn run_session(
     mut route_rx: mpsc::UnboundedReceiver<bool>,
     cancel: Arc<AtomicBool>,
     conn_slot: Arc<Mutex<Option<Connection>>>,
+    caps: Arc<Mutex<SessionCaps>>,
     ep_slot: Arc<Mutex<Option<Endpoint>>>,
     net_change: Arc<tokio::sync::Notify>,
     cb: Arc<dyn Callback>,
     token: u64,
 ) {
+    let _caps_guard = SessionCapsGuard(caps.clone());
     cb.on_session_state(token, "connecting", tr("正在连接电脑…", "Connecting to the computer…"));
 
     let cur_relay_only = initial_relay_only && peer.can_relay_only();
@@ -1511,6 +1615,7 @@ async fn run_session(
         &cb,
         token,
     );
+    caps.lock().unwrap().out_tx = Some(tasks.out_tx.clone());
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
     let mut touch_supported = false;
@@ -1575,6 +1680,14 @@ async fn run_session(
         let mut lost: Option<Rejoin> = None;
         let mut fresh = None;
         match ev {
+            LoopEvent::Outbound(Some(Msg::ViewerCaps { unlock, power })) => {
+                let mut caps = caps.lock().unwrap();
+                caps.viewer = (unlock, power);
+                caps.advertise();
+            }
+            LoopEvent::Outbound(Some(msg @ (Msg::UnlockSubmit { .. } | Msg::PowerRequest { .. }))) => {
+                let _ = caps.lock().unwrap().send(msg);
+            }
             LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported => {}
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
@@ -1605,6 +1718,7 @@ async fn run_session(
                     conn.close(0u32.into(), b"host silent");
                     lost = Some(Rejoin::Lost);
                 } else if picture_due.is_some_and(|due| now >= due) && !tasks.first_video.received.load(Ordering::Relaxed) {
+                    caps.lock().unwrap().reset();
                     tasks.abort_all();
                     conn.close(0u32.into(), b"no first video frame");
                     cb.on_session_state(token, "disconnected", tr("已连接，但 18 秒内未收到完整视频帧", "Connected, but no complete video frame arrived within 18 seconds."));
@@ -1621,6 +1735,7 @@ async fn run_session(
                 if !peer.should_switch(line.relay_only, want, cb.as_ref(), token) {
                     continue;
                 }
+                caps.lock().unwrap().reset();
                 if fail_pending_display(&initial_display) {
                     tasks.abort_all();
                     conn.close(0u32.into(), b"display switch interrupted");
@@ -1688,6 +1803,7 @@ async fn run_session(
                 }
             }
             LoopEvent::Inbound(None) => {
+                caps.lock().unwrap().reset();
                 if fail_pending_display(&initial_display) {
                     tasks.abort_all();
                     let reason = conn.close_reason().as_ref().map(close_reason_text)
@@ -1714,6 +1830,7 @@ async fn run_session(
             }
             LoopEvent::Inbound(Some(msg)) | LoopEvent::Aux(msg) => match msg {
                 Msg::Hint { what: HINT_NO_DISPLAY } if fail_pending_display(&initial_display) => {
+                    caps.lock().unwrap().reset();
                     tasks.abort_all();
                     conn.close(0u32.into(), b"display unavailable");
                     cb.on_session_state(token, "disconnected", tr("所选显示器已不可用", "The selected display is no longer available."));
@@ -1733,6 +1850,11 @@ async fn run_session(
                     }
                 }
                 Msg::Info { width, height, encoder, streaming: s } => {
+                    {
+                        let mut caps = caps.lock().unwrap();
+                        caps.host = (s.unlock_supported, s.power_supported);
+                        caps.advertise();
+                    }
                     touch_supported = s.multi_touch_supported;
                     cb.on_touch_capability(token, touch_supported);
                     cb.on_host_mac(token, s.host_mac);
@@ -1759,6 +1881,7 @@ async fn run_session(
                         }
                     };
                     if display_failed {
+                        caps.lock().unwrap().reset();
                         tasks.abort_all();
                         conn.close(0u32.into(), b"display unavailable");
                         cb.on_session_state(token, "disconnected", tr("所选显示器已不可用", "The selected display is no longer available."));
@@ -1904,6 +2027,15 @@ async fn run_session(
                     (peer.vdisplay.on_vdisplay_error)();
                     cb.on_vdisplay_error(token, &message);
                 }
+                Msg::UnlockOffer { nonce, recipient, account, binding } if caps.lock().unwrap().negotiated().0 => {
+                    cb.on_unlock_offer(token, &nonce, &recipient, &account, &binding);
+                }
+                Msg::UnlockResult { nonce, status } if caps.lock().unwrap().negotiated().0 => {
+                    cb.on_unlock_result(token, &nonce, status);
+                }
+                Msg::PowerReply { request_id, accepted, reason } if caps.lock().unwrap().negotiated().1 => {
+                    cb.on_power_reply(token, request_id, accepted, &reason);
+                }
                 Msg::PrivacyScreenState { on, error, allowed } => {
                     cb.on_privacy_screen_state(token, on, &error, allowed);
                 }
@@ -1941,6 +2073,7 @@ async fn run_session(
         }
 
         if let Some(why) = lost {
+            caps.lock().unwrap().reset();
             tasks.abort_all();
             // Do not reuse a token and frame queue while that token is still proving
             // the initial display on the original connection.
@@ -2017,6 +2150,11 @@ async fn run_session(
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
+        {
+            let mut caps = caps.lock().unwrap();
+            caps.reset();
+            caps.out_tx = Some(tasks.out_tx.clone());
+        }
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -2029,6 +2167,7 @@ async fn run_session(
         touch_supported = false;
     }
 
+    caps.lock().unwrap().reset();
     if !cancel.load(Ordering::Relaxed) {
         let reason = match conn.close_reason() {
             Some(err) => close_reason_text(&err),
@@ -2081,6 +2220,8 @@ fn flush_takeover_ctrl(
     while let Ok(msg) = ctrl_rx.try_recv() {
         match msg {
             ref input if is_common_input(input) => {}
+            // 能力声明和敏感操作只属于原连接，切线后必须重新协商与确认。
+            Msg::ViewerCaps { .. } | Msg::UnlockSubmit { .. } | Msg::PowerRequest { .. } => {}
             Msg::InputTick { .. } | Msg::TouchFrame(_) | Msg::ReleaseAll | Msg::SetMonitorDpi { .. } => {}
             Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } => {
                 dropped_vdisplay_op = true;
@@ -2235,6 +2376,67 @@ fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_caps_require_both_peers_and_advertise_once_per_connection() {
+        for viewer in [(false, false), (true, false), (false, true), (true, true)] {
+            for host in [(false, false), (true, false), (false, true), (true, true)] {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let mut caps = SessionCaps { viewer, out_tx: Some(tx), ..Default::default() };
+                caps.advertise();
+                assert!(rx.try_recv().is_err());
+                caps.host = host;
+                caps.advertise();
+                let expected = (viewer.0 && host.0, viewer.1 && host.1);
+                assert_eq!(caps.negotiated(), expected);
+                if expected.0 || expected.1 {
+                    assert_eq!(rx.try_recv().unwrap(), Msg::ViewerCaps { unlock: viewer.0, power: viewer.1 });
+                }
+                caps.advertise();
+                assert!(rx.try_recv().is_err());
+                let submit = Msg::UnlockSubmit { nonce: vec![1], enc: vec![2], ciphertext: vec![3] };
+                assert_eq!(caps.send(submit.clone()).is_ok(), expected.0);
+                if expected.0 { assert_eq!(rx.try_recv().unwrap(), submit); }
+                for action in [0, 1, 2, 255] {
+                    let msg = Msg::PowerRequest { action, request_id: 7 };
+                    let allowed = expected.1 && action <= 1;
+                    assert_eq!(caps.send(msg.clone()).is_ok(), allowed);
+                    if allowed { assert_eq!(rx.try_recv().unwrap(), msg); }
+                }
+                caps.reset();
+                assert_eq!(caps.viewer, viewer);
+                assert_eq!(caps.negotiated(), (false, false));
+                assert!(caps.send(Msg::PowerRequest { action: 0, request_id: 8 }).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn viewer_caps_can_be_declared_after_info_and_resend_after_reconnect() {
+        let (tx, mut old_rx) = mpsc::unbounded_channel();
+        let mut caps = SessionCaps { host: (true, true), out_tx: Some(tx), ..Default::default() };
+        caps.advertise();
+        assert!(old_rx.try_recv().is_err());
+        caps.viewer = (true, true);
+        caps.advertise();
+        assert_eq!(old_rx.try_recv().unwrap(), Msg::ViewerCaps { unlock: true, power: true });
+        caps.viewer = (false, false);
+        assert_eq!(caps.negotiated(), (false, false));
+        caps.viewer = (true, true);
+        caps.reset();
+        let (tx, mut new_rx) = mpsc::unbounded_channel();
+        caps.out_tx = Some(tx);
+        caps.advertise();
+        assert!(new_rx.try_recv().is_err());
+        caps.host = (true, false);
+        caps.advertise();
+        assert_eq!(new_rx.try_recv().unwrap(), Msg::ViewerCaps { unlock: true, power: true });
+        assert!(old_rx.try_recv().is_err());
+        let caps = Arc::new(Mutex::new(caps));
+        drop(SessionCapsGuard(caps.clone()));
+        assert_eq!(caps.lock().unwrap().host, (false, false));
+        assert_eq!(caps.lock().unwrap().negotiated(), (false, false));
+    }
 
     #[test]
     fn coalesce_same_axis_wheels_under_the_latest_tick() {
@@ -2715,10 +2917,19 @@ mod tests {
         ime_targets: Mutex<Vec<(u64, u32, u32)>>,
         errors: Mutex<Vec<(u64, String)>>,
         driver_statuses: Mutex<Vec<(u64, i32, String)>>,
+        sensitive_messages: Mutex<Vec<(u64, Msg)>>,
+        caps_on_disconnect: Option<Arc<Mutex<SessionCaps>>>,
     }
     impl Callback for RecordingCb {
         fn on_devices_updated(&self, _: &str) {}
-        fn on_session_state(&self, _: u64, _: &str, _: &str) {}
+        fn on_session_state(&self, _: u64, state: &str, _: &str) {
+            if state == "disconnected" && let Some(caps) = &self.caps_on_disconnect {
+                let caps = caps.lock().unwrap();
+                assert_eq!(caps.host, (false, false));
+                assert_eq!(caps.negotiated(), (false, false));
+                assert!(caps.out_tx.is_none());
+            }
+        }
         fn on_stream_info(&self, _: u64, _: i32, _: i32, _: &str, _: i32, _: i32) {}
         fn on_monitors(&self, _: u64, _: &str, _: i32) {}
         fn on_windows(&self, _: u64, _: &str) {}
@@ -2735,6 +2946,17 @@ mod tests {
         fn on_cursor_meta(&self, _: u64, _: i32) {}
         fn on_ime_target(&self, token: u64, seq: u32, field: u32) {
             self.ime_targets.lock().unwrap().push((token, seq, field));
+        }
+        fn on_unlock_offer(&self, token: u64, nonce: &[u8], recipient: &[u8], account: &[u8], binding: &[u8]) {
+            self.sensitive_messages.lock().unwrap().push((token, Msg::UnlockOffer {
+                nonce: nonce.to_vec(), recipient: recipient.to_vec(), account: account.to_vec(), binding: binding.to_vec(),
+            }));
+        }
+        fn on_unlock_result(&self, token: u64, nonce: &[u8], status: u8) {
+            self.sensitive_messages.lock().unwrap().push((token, Msg::UnlockResult { nonce: nonce.to_vec(), status }));
+        }
+        fn on_power_reply(&self, token: u64, request_id: u32, accepted: bool, reason: &str) {
+            self.sensitive_messages.lock().unwrap().push((token, Msg::PowerReply { request_id, accepted, reason: reason.into() }));
         }
         fn on_cursor_pos(&self, token: u64, visible: bool, x: i32, y: i32) {
             self.positions.lock().unwrap().push((token, visible, x, y));
@@ -2884,7 +3106,7 @@ mod tests {
         let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
         let (_route_tx, route_rx) = mpsc::unbounded_channel();
         let session = run_session(peer, Default::default(), false, ctrl_tx, ctrl_rx, clip_rx,
-            route_rx, Default::default(), Default::default(), Default::default(), Default::default(), cb.clone(), 99);
+            route_rx, Default::default(), Default::default(), Default::default(), Default::default(), Default::default(), cb.clone(), 99);
         tokio::time::timeout(Duration::from_secs(8), async {
             tokio::join!(session, async {
                 let conn = host.accept().await.unwrap().await.unwrap();
@@ -2899,6 +3121,72 @@ mod tests {
                 conn.close(CLOSE_NOT_MET.into(), b"test finished");
             });
         }).await.unwrap();
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_and_power_callbacks_require_negotiation_on_the_current_connection() {
+        let lobby = local_ep().await;
+        let mut peer = test_peer(Arc::new(move || Some(lobby.clone())));
+        let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+            .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let addr = host.bound_sockets()[0];
+        peer.target = host.id();
+        peer.candidates = Arc::new(move || (vec![addr], vec![], vec![]));
+        let caps = Arc::new(Mutex::new(SessionCaps { viewer: (true, true), ..Default::default() }));
+        let cb = Arc::new(RecordingCb { caps_on_disconnect: Some(caps.clone()), ..Default::default() });
+        let conn_slot = Arc::new(Mutex::new(None));
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let (_route_tx, route_rx) = mpsc::unbounded_channel();
+        let session = run_session(peer, Default::default(), false, ctrl_tx, ctrl_rx, clip_rx,
+            route_rx, Default::default(), conn_slot.clone(), caps.clone(), Default::default(), Default::default(), cb.clone(), 99);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(session, async {
+                let remote = host.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = remote.accept_bi().await.unwrap();
+                assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { .. }));
+                let messages = vec![
+                    Msg::UnlockOffer { nonce: vec![1; 32], recipient: vec![2; 32], account: vec![0, 5], binding: vec![3; 32] },
+                    Msg::UnlockResult { nonce: vec![1; 32], status: 0 },
+                    Msg::PowerReply { request_id: 7, accepted: true, reason: String::new() },
+                ];
+                for (step, negotiated) in [false, true, false, true].into_iter().enumerate() {
+                    let info = Msg::Info { width: 640, height: 480, encoder: "test".into(),
+                        streaming: rc_proto::proto::Streaming { unlock_supported: negotiated, power_supported: negotiated, ..Default::default() } };
+                    send.write_all(&info.encode()).await.unwrap();
+                    for msg in &messages { send.write_all(&msg.encode()).await.unwrap(); }
+                    send.write_all(&Msg::Ping { t_us: 42 }.encode()).await.unwrap();
+                    let mut announcements = 0;
+                    loop {
+                        match read_msg(&mut recv).await.unwrap() {
+                            Msg::ViewerCaps { unlock: true, power: true } => announcements += 1,
+                            Msg::Pong { t_us: 42 } => break,
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(announcements, usize::from(step == 1));
+                    assert_eq!(caps.lock().unwrap().host, (negotiated, negotiated));
+                    if negotiated {
+                        let mut host_binding = [0; 32];
+                        remote.export_keying_material(&mut host_binding, rc_unlock::SESSION_BINDING_LABEL, b"").unwrap();
+                        let mut viewer_binding = [0; 32];
+                        conn_slot.lock().unwrap().as_ref().unwrap().export_keying_material(
+                            &mut viewer_binding, rc_unlock::SESSION_BINDING_LABEL, b"",
+                        ).unwrap();
+                        assert_eq!(host_binding, viewer_binding);
+                        assert_ne!(viewer_binding, [0; 32]);
+                    }
+                }
+                assert_eq!(*cb.sensitive_messages.lock().unwrap(), messages.iter().cycle().take(messages.len() * 2)
+                    .cloned().map(|msg| (99, msg)).collect::<Vec<_>>());
+                remote.close(CLOSE_NOT_MET.into(), b"test finished");
+            });
+        }).await.unwrap();
+        assert_eq!(caps.lock().unwrap().host, (false, false));
+        assert_eq!(caps.lock().unwrap().negotiated(), (false, false));
         host.close().await;
     }
 
@@ -2946,6 +3234,9 @@ mod tests {
         ctrl_tx.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl_tx.send(Msg::TextInput { text: "stale".into() }).unwrap();
         ctrl_tx.send(Msg::ImeTapUp { seq: 7 }).unwrap();
+        ctrl_tx.send(Msg::ViewerCaps { unlock: true, power: true }).unwrap();
+        ctrl_tx.send(Msg::UnlockSubmit { nonce: vec![1], enc: vec![2], ciphertext: vec![3] }).unwrap();
+        ctrl_tx.send(Msg::PowerRequest { action: 0, request_id: 7 }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayCreate { width: 1920, height: 1080, hz: 60, dpi_percent: 100, auto: false }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayDriverInstall).unwrap();
         ctrl_tx.send(Msg::SetMonitorDpi { monitor_id: "screen".into(), dpi_percent: 150 }).unwrap();
@@ -2974,6 +3265,7 @@ mod tests {
         }
         assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. })));
         assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll | Msg::ImeTapUp { .. })));
+        assert!(!sent.iter().any(|m| matches!(m, Msg::ViewerCaps { .. } | Msg::UnlockSubmit { .. } | Msg::PowerRequest { .. })));
         assert!(sent.iter().any(|m| matches!(m, Msg::Audio(a) if a.channels == 1 && a.host_volume == 55)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Quality(q) if q.short == 1080)));
         assert!(sent.iter().any(|m| matches!(m, Msg::WatchWindows { mode: 1 })));

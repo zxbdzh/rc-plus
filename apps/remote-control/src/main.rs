@@ -38,11 +38,15 @@ mod term;
 mod term_proc;
 #[cfg_attr(not(win_mac_desktop), path = "theme_settings.rs")]
 mod theme;
+#[cfg(all(windows, win_mac_desktop))]
+mod unlock_auth;
 
 #[cfg(win_mac_desktop)]
 include!("desktop_modules.rs");
 #[cfg(linux_desktop)]
 include!("linux/modules.rs");
+#[cfg(any(win_mac_desktop, linux_desktop))]
+mod viewer_unlock;
 #[cfg(linux_desktop)]
 mod clipfiles;
 #[cfg(linux_desktop)]
@@ -84,6 +88,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[cfg(all(windows, win_mac_desktop))]
+    /// Allow remote unlock after local Windows Hello, or revoke it without Hello.
+    UnlockAuth {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     #[cfg(feature = "desktop")]
     /// Open the lobby window (what running without a command does).
     Lobby(lobby::LobbyArgs),
@@ -274,6 +284,15 @@ enum DesktopCmd {
     Vdisplay(cli::VdisplayArgs),
     /// Check for a newer release and optionally download and install it.
     Update(update::UpdateArgs),
+    /// Verify a signed RC Plus release against the running Windows service; add --apply to migrate.
+    #[cfg(windows)]
+    Takeover {
+        /// The latest.json downloaded together with this RC Plus executable.
+        manifest: std::path::PathBuf,
+        /// Back up, replace in place and wait for an existing device to reconnect.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Provision this computer from a deploy.toml config file (batch deployment).
     Deploy(deploy::DeployArgs),
     /// Elevated network fix helper invoked by the lobby.
@@ -565,6 +584,8 @@ fn main() -> Result<()> {
         return Ok(());
     };
     match cmd {
+        #[cfg(all(windows, win_mac_desktop))]
+        Cmd::UnlockAuth { state } => unlock_auth::run(state == "on"),
         #[cfg(feature = "desktop")]
         Cmd::Lobby(a) => {
             #[cfg(win_mac_desktop)]
@@ -725,6 +746,8 @@ fn run_desktop(cmd: DesktopCmd) -> Result<()> {
         DesktopCmd::RestartService => install::restart_service(),
         DesktopCmd::Vdisplay(a) => cli::vdisplay(a),
         DesktopCmd::Update(a) => update::run_cli(a),
+        #[cfg(windows)]
+        DesktopCmd::Takeover { manifest, apply } => update::takeover::run(&manifest, apply),
         DesktopCmd::Deploy(a) => deploy::run_cli(a),
         DesktopCmd::FixNet(a) => doctor::run_fix_net(a),
         DesktopCmd::ApplyUpdate(a) => update::apply_update(a),

@@ -696,6 +696,27 @@ impl App {
             }
             #[cfg(windows)]
             {
+                let title = tr("允许远程关机/重启", "Allow Remote Shutdown and Restart");
+                let mut enabled = snap.allow_remote_power;
+                Item::new(Lead::Icon(ic::BOLT), title)
+                    .desc(tr("仅允许「我的设备」的主控端操作，需要 Windows 后台服务", "Only My Devices can use remote power. The Windows background service must be running."))
+                    .enabled(on)
+                    .show(ui, |ui| {
+                        if switch(ui, &mut enabled, on, title).changed() {
+                            b.act(&format!("set\tremote-power\t{}", enabled as u8));
+                        }
+                    });
+                let title = tr("允许远程解锁", "Allow Remote Unlock");
+                let mut enabled = snap.allow_remote_unlock;
+                let ready = !b.unlock_auth_busy();
+                Item::new(Lead::Icon(ic::SHIELD), title)
+                    .desc(tr("开启需在本机完成管理员确认与 Windows Hello；关闭无需 Hello，需要 Windows 后台服务与登录组件", "Enabling requires local administrator confirmation and Windows Hello; disabling does not require Hello. Requires the Windows background service and logon component."))
+                    .enabled(ready)
+                    .show(ui, |ui| {
+                        if switch(ui, &mut enabled, ready, title).changed() {
+                            b.act(&format!("set\tremote-unlock\t{}", enabled as u8));
+                        }
+                    });
                 let mut v = snap.privacy_overlay;
                 let title = tr(
                     "隐私屏兼容模式（黑屏遮罩）",
@@ -819,13 +840,13 @@ impl App {
                 let updating = self.remote_update.upgrade().is_some();
                 if !windows.is_empty() || updating {
                     let targets: Vec<_> = windows.iter()
-                        .filter(|d| d.version.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, &d.version))
+                        .filter(|d| crate::update::is_newer(crate::update::APP_VERSION, &d.version))
                         .map(|d| d.id)
                         .collect();
                     let batch_desc = if is_en() {
-                        format!("{} Windows PCs online, {} older/unknown version", windows.len(), targets.len())
+                        format!("{} RC Plus PCs online, {} outdated", windows.len(), targets.len())
                     } else {
-                        format!("当前 {} 台 Windows 电脑在线，其中 {} 台版本较旧或未知", windows.len(), targets.len())
+                        format!("当前 {} 台 RC Plus 电脑在线，其中 {} 台版本较旧", windows.len(), targets.len())
                     };
                     Item::new(Lead::Icon(ic::REFRESH), tr("批量远程升级", "Batch Remote Update"))
                         .desc(&batch_desc)
@@ -961,7 +982,7 @@ impl App {
         let phase = self.self_update.snapshot();
         let controlling_others = !self.b.sessions().is_empty();
         let being_controlled = snap.hosting.is_some();
-        let title = format!("Remote Control v{}", crate::update::APP_VERSION);
+        let title = format!("RC Plus v{}", crate::update::APP_VERSION);
         let desc = match &phase {
             UpdatePhase::Idle => tr("仅支持手动检查更新，不在后台自动弹窗", "Check for updates manually; never prompts in background").to_string(),
             UpdatePhase::Checking => tr("正在检查更新…", "Checking for updates…").to_string(),

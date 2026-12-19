@@ -100,25 +100,21 @@ class MacHostKeysTest {
     }
 
     @Test
-    fun macKeyboardRowsMatchTheMacLayout() {
-        assertEquals(6, MacPcRows.size)
-        // Same widths as the PC layout: the top row leaves room for the close key.
-        assertEquals(14f, MacPcRows[0].sumOf { it.w.toDouble() }.toFloat(), 0.001f)
-        for (row in MacPcRows.drop(1)) assertEquals(14.6f, row.sumOf { it.w.toDouble() }.toFloat(), 0.001f)
-        assertEquals(Scan.ESC, MacPcRows[0].first().scan)
-        assertEquals(Scan.DELETE, MacPcRows[0].last().scan)
-        assertEquals(Scan.BACKSPACE, MacPcRows[1].last().scan)
-        assertEquals(Scan.TAB, MacPcRows[2].first().scan)
-        assertEquals(Scan.CAPS, MacPcRows[3].first().scan)
-        assertEquals(Scan.ENTER, MacPcRows[3].last().scan)
-        assertEquals(listOf(Scan.SHIFT, Scan.SHIFT), MacPcRows[4].filter { it.mod }.map { it.scan })
-        // control ⌃, option ⌥, command ⌘, space, command ⌘, option ⌥, ← ↑ ↓ →
-        assertEquals(
-            listOf(Scan.WIN, Scan.ALT, Scan.CTRL, Scan.SPACE, 0xE01D, 0xE038, Scan.LEFT, Scan.UP, Scan.DOWN, Scan.RIGHT),
-            MacPcRows[5].map { it.scan },
-        )
-        assertEquals(listOf("⌃", "⌥", "⌘", "space", "⌘", "⌥", "←", "↑", "↓", "→"), MacPcRows[5].map { it.label })
-        assertEquals(listOf(true, true, true, false, true, true, false, false, false, false), MacPcRows[5].map { it.mod })
+    fun macKeyboardUsesMacKeyNamesAndModifiers() {
+        val labels = pcKeyPages(macHost = true).flatten().flatten().associate { it.scan to it.label }
+        assertEquals("esc", labels[Scan.ESC])
+        assertEquals("⌦", labels[Scan.DELETE])
+        assertEquals("⌫", labels[Scan.BACKSPACE])
+        assertEquals("tab", labels[Scan.TAB])
+        assertEquals("⇪", labels[Scan.CAPS])
+        assertEquals("return", labels[Scan.ENTER])
+        assertEquals("space", labels[Scan.SPACE])
+        // control ⌃, option ⌥, shift ⇧, command ⌘
+        assertEquals(listOf(Scan.WIN, Scan.ALT, Scan.SHIFT, Scan.CTRL), pcModifierRow(macHost = true).map { it.scan })
+        assertEquals(listOf("⌃", "⌥", "⇧", "⌘"), pcModifierRow(macHost = true).map { it.label })
+        assertTrue(pcModifierRow(macHost = true).all { it.mod })
+        // The Windows keyboard keeps its own names and order.
+        assertEquals(listOf("Ctrl", "Shift", "Alt", "Win"), pcModifierRow(macHost = false).map { it.label })
     }
 
     @Test

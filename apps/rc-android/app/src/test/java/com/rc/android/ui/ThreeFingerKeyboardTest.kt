@@ -41,6 +41,12 @@ class ThreeFingerKeyboardTest {
         assertEquals(ToggleBar, action(enabled = false, mode = MorphImeMode.Direct, visible = true))
     }
 
+    @Test
+    fun barOpensStraightIntoDirectImeUnlessTutorialPending() {
+        assertEquals(MorphImeMode.Direct, openModeForToggle(tutorialPending = false))
+        assertEquals(MorphImeMode.None, openModeForToggle(tutorialPending = true))
+    }
+
     private fun action(
         enabled: Boolean = true,
         barOpen: Boolean = true,

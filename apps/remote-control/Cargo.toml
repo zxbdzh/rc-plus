@@ -20,9 +20,14 @@ desktop = [
     "dep:rc-audio",
     "dep:rc-stream",
     "dep:rc-viewer",
+    "dep:rc-unlock",
     "dep:reqwest",
     "dep:rusty-opus",
     "dep:sha2",
+    "dep:rc-logon",
+    "dep:keyring",
+    "dep:zeroize",
+    "windows/Win32_Security_Credentials",
     "dep:egui-wgpu",
     "dep:zbus",
     "dep:futures-util",
@@ -66,11 +71,13 @@ rc-proto = { path = "../../crates/rc-proto" }
 rc-relay = { path = "../rc-relay", default-features = false }
 rc-stream = { path = "../../crates/rc-stream", optional = true }
 rc-viewer = { path = "../../crates/rc-viewer", optional = true }
+rc-unlock = { path = "../../crates/rc-unlock", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
 rusty-opus = { version = "1.2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", optional = true }
+zeroize = { version = "1", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi"] }
 
@@ -78,6 +85,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", optional = true, features = ["async-secret-service", "async-io", "crypto-rust"] }
 egui-winit = { version = "0.35", default-features = false, features = ["clipboard", "links"], optional = true }
 ashpd = { version = "=0.14.3", default-features = false, features = ["tokio", "remote_desktop", "screencast", "clipboard"], optional = true }
 pipewire = { version = "=0.10.1", features = ["v0_3_65"], optional = true }
@@ -93,6 +101,8 @@ ksni = { version = "0.3", features = ["blocking"], optional = true }
 libpulse-binding = { version = "2.30", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+rc-logon = { path = "../../crates/rc-logon", optional = true }
+rc-unlock = { path = "../../crates/rc-unlock", optional = true }
 gilrs = "0.11"
 vigem-client = { version = "0.1", features = ["unstable_xtarget_notification"] }
 windows-service = "0.8"
@@ -105,6 +115,7 @@ netdev_snapshot = { package = "netdev", version = "0.46.3", default-features = f
 version = "0.62"
 features = [
     "Foundation",
+    "Security_Credentials_UI",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",
@@ -140,6 +151,7 @@ features = [
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Environment",
+    "Win32_System_EventLog",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
@@ -174,6 +186,7 @@ features = [
 # decode with VideoToolbox, input with CoreGraphics events, windows with AppKit
 # (src/mac). The lobby draws egui with wgpu (Metal) instead of D3D11.
 [target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", optional = true, features = ["apple-native"] }
 block2 = "0.6"
 dispatch2 = "0.3"
 # Re-exports the wgpu it was built with (`egui_wgpu::wgpu`), Metal only.

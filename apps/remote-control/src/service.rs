@@ -239,6 +239,8 @@ fn run_service() -> Result<()> {
         | ServiceControlAccept::SHUTDOWN
         | ServiceControlAccept::PRESHUTDOWN
         | ServiceControlAccept::SESSION_CHANGE;
+    #[cfg(all(plus_bundled_logon, win_mac_desktop))]
+    crate::logon_install::refresh_installed().context("refresh installed RC Plus logon component")?;
     handle.set_service_status(status(ServiceState::Running, accept))?;
 
     std::thread::spawn(|| {

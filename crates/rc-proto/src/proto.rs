@@ -122,6 +122,8 @@ pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
 pub const INFO_MULTI_TOUCH_SUPPORTED: u8 = 16;
 /// The host is a Mac (see `Streaming::host_mac`).
 pub const INFO_HOST_MAC: u8 = 32;
+pub const INFO_UNLOCK: u8 = 64;
+pub const INFO_POWER: u8 = 128;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -243,6 +245,8 @@ pub struct Streaming {
     /// also show the Mac controls (keyboard, shortcuts) instead of the Windows
     /// ones. Older viewers ignore it.
     pub host_mac: bool,
+    pub unlock_supported: bool,
+    pub power_supported: bool,
 }
 
 pub const MAX_TOUCH_CONTACTS: usize = 10;
@@ -588,6 +592,15 @@ pub enum Msg {
     /// Host -> viewer: the input desktop the host now shows ("Default", or
     /// "Winlogon" for the UAC prompt, lock, login and Ctrl+Alt+Del screens).
     Desktop { name: String },
+    /// 主控端 → 被控端，仅在 Info 声明支持后发送。
+    ViewerCaps { unlock: bool, power: bool },
+    UnlockOffer { nonce: Vec<u8>, recipient: Vec<u8>, account: Vec<u8>, binding: Vec<u8> },
+    UnlockSubmit { nonce: Vec<u8>, enc: Vec<u8>, ciphertext: Vec<u8> },
+    /// status：0 accepted、1 rejected、2 expired、3 invalid。
+    UnlockResult { nonce: Vec<u8>, status: u8 },
+    /// action：0 关机、1 重启。
+    PowerRequest { action: u8, request_id: u32 },
+    PowerReply { request_id: u32, accepted: bool, reason: String },
     /// Host -> viewer: a new cursor image, shown from now on and kept under `id`.
     CursorShape { id: u32, image: CursorImage },
     /// Host -> viewer: show the image sent earlier under `id`.
@@ -790,6 +803,11 @@ impl W<'_> {
     }
     fn u64(&mut self, v: u64) -> &mut Self {
         self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    fn bytes(&mut self, v: &[u8]) -> &mut Self {
+        self.u32(u32::try_from(v.len()).expect("byte field too long"));
+        self.0.extend_from_slice(v);
         self
     }
     /// `u8 length` + UTF-8, cut at 200 bytes on a character boundary.
@@ -997,6 +1015,12 @@ impl Msg {
             Msg::Paused { .. } => 15,
             Msg::SendSas => 50,
             Msg::Desktop { .. } => 51,
+            Msg::ViewerCaps { .. } => 52,
+            Msg::UnlockOffer { .. } => 53,
+            Msg::UnlockSubmit { .. } => 54,
+            Msg::UnlockResult { .. } => 55,
+            Msg::PowerRequest { .. } => 56,
+            Msg::PowerReply { .. } => 57,
             Msg::CursorShape { .. } => 30,
             Msg::CursorUse { .. } => 31,
             Msg::CursorHidden => 32,
@@ -1152,10 +1176,30 @@ impl Msg {
                 let switch = if s.private_primary_switch { INFO_PRIVATE_PRIMARY_SWITCH } else { 0 };
                 let touch = if s.multi_touch_supported { INFO_MULTI_TOUCH_SUPPORTED } else { 0 };
                 let mac = if s.host_mac { INFO_HOST_MAC } else { 0 };
-                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac);
+                let unlock = if s.unlock_supported { INFO_UNLOCK } else { 0 };
+                let power = if s.power_supported { INFO_POWER } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac | unlock | power);
             }
             Msg::Desktop { name } => {
                 w.str(name);
+            }
+            Msg::ViewerCaps { unlock, power } => {
+                w.u8(*unlock as u8).u8(*power as u8);
+            }
+            Msg::UnlockOffer { nonce, recipient, account, binding } => {
+                w.bytes(nonce).bytes(recipient).bytes(account).bytes(binding);
+            }
+            Msg::UnlockSubmit { nonce, enc, ciphertext } => {
+                w.bytes(nonce).bytes(enc).bytes(ciphertext);
+            }
+            Msg::UnlockResult { nonce, status } => {
+                w.bytes(nonce).u8(*status);
+            }
+            Msg::PowerRequest { action, request_id } => {
+                w.u8(*action).u32(*request_id);
+            }
+            Msg::PowerReply { request_id, accepted, reason } => {
+                w.u32(*request_id).u8(*accepted as u8).long_str(reason);
             }
             Msg::MeetHi { name, home, token, event, platform, form, version, direct_wan_candidates } => {
                 w.str(name).long_str(home).u8(*event).u8(token.is_some() as u8);
@@ -1387,6 +1431,8 @@ impl Msg {
                     private_primary_switch: f & INFO_PRIVATE_PRIMARY_SWITCH != 0,
                     multi_touch_supported: f & INFO_MULTI_TOUCH_SUPPORTED != 0,
                     host_mac: f & INFO_HOST_MAC != 0,
+                    unlock_supported: f & INFO_UNLOCK != 0,
+                    power_supported: f & INFO_POWER != 0,
                 } }
             }
             11 => Msg::Stats(HostStats {
@@ -1411,6 +1457,12 @@ impl Msg {
             15 => Msg::Paused { on: r.u8()? != 0 },
             50 => Msg::SendSas,
             51 => Msg::Desktop { name: r.str()? },
+            52 => Msg::ViewerCaps { unlock: r.u8()? != 0, power: r.u8()? != 0 },
+            53 => Msg::UnlockOffer { nonce: r.bytes()?, recipient: r.bytes()?, account: r.bytes()?, binding: r.bytes()? },
+            54 => Msg::UnlockSubmit { nonce: r.bytes()?, enc: r.bytes()?, ciphertext: r.bytes()? },
+            55 => Msg::UnlockResult { nonce: r.bytes()?, status: r.u8()? },
+            56 => Msg::PowerRequest { action: r.u8()?, request_id: r.u32()? },
+            57 => Msg::PowerReply { request_id: r.u32()?, accepted: r.u8()? != 0, reason: r.long_str()? },
             30 => {
                 let id = r.u32()?;
                 let (width, height, hot_x, hot_y) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
@@ -1591,6 +1643,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unlock_and_power_messages_round_trip_with_binary_fields() {
+        let nonce = vec![0, 255, 128, 1];
+        let recipient = vec![2; 32];
+        let account = vec![1, 0, 0, 0, 5, 255];
+        let binding = vec![3; 32];
+        let enc = vec![4; 32];
+        let ciphertext = vec![5; 1040];
+        let mut messages = vec![
+            (53, Msg::UnlockOffer { nonce: nonce.clone(), recipient, account, binding }),
+            (54, Msg::UnlockSubmit { nonce: nonce.clone(), enc, ciphertext }),
+        ];
+        for unlock in [false, true] {
+            for power in [false, true] { messages.push((52, Msg::ViewerCaps { unlock, power })); }
+        }
+        for status in 0..=3 { messages.push((55, Msg::UnlockResult { nonce: nonce.clone(), status })); }
+        for action in 0..=1 { messages.push((56, Msg::PowerRequest { action, request_id: 0x8123_4567 })); }
+        for accepted in [false, true] {
+            messages.push((57, Msg::PowerReply { request_id: u32::MAX, accepted, reason: "电源授权已关闭".into() }));
+        }
+        for (tag, msg) in messages {
+            let wire = msg.encode();
+            assert_eq!(u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize, wire.len() - 4);
+            assert_eq!(wire[4], tag);
+            assert_eq!(Msg::decode(&wire[4..]).unwrap(), msg);
+            for n in 4..wire.len() { assert!(Msg::decode(&wire[4..n]).is_err(), "tag {tag}, length {n}"); }
+        }
+        assert_eq!(Msg::ViewerCaps { unlock: true, power: false }.encode(), vec![0, 0, 0, 3, 52, 1, 0]);
+        assert_eq!(Msg::PowerRequest { action: 1, request_id: 0x8123_4567 }.encode(), vec![0, 0, 0, 6, 56, 1, 0x81, 0x23, 0x45, 0x67]);
+        assert!(Msg::decode(&[54, 255, 255, 255, 255]).is_err());
+        assert!(Msg::decode(&[58]).unwrap_err().to_string().contains("unknown message type 58"));
+    }
+
+    #[test]
+    fn unlock_and_power_use_only_the_remaining_info_flag_bits() {
+        let legacy = Msg::Info {
+            width: 1920, height: 1080, encoder: "x".into(),
+            streaming: Streaming { fps: 60, max_kbps: 1000, can444: true, yuv444: true,
+                detached_display_supported: true, private_primary_switch: true,
+                multi_touch_supported: true, host_mac: true, ..Default::default() },
+        };
+        for unlock_supported in [false, true] {
+            for power_supported in [false, true] {
+                let mut upgraded = legacy.clone();
+                let Msg::Info { streaming, .. } = &mut upgraded else { panic!() };
+                streaming.unlock_supported = unlock_supported;
+                streaming.power_supported = power_supported;
+                let mut wire = upgraded.encode();
+                let old = legacy.encode();
+                assert_eq!(&wire[..wire.len() - 1], &old[..old.len() - 1]);
+                let flags = *wire.last().unwrap();
+                assert_eq!(flags & 63, 63);
+                assert_eq!(flags & INFO_UNLOCK != 0, unlock_supported);
+                assert_eq!(flags & INFO_POWER != 0, power_supported);
+                assert_eq!(Msg::decode(&wire[4..]).unwrap(), upgraded);
+                // 旧主控按位读取 flags，高两位不会改变已有六项能力。
+                *wire.last_mut().unwrap() &= 63;
+                assert_eq!(Msg::decode(&wire[4..]).unwrap(), legacy);
+            }
+        }
+    }
+
+    #[test]
     fn vdisplay_memory_hello_preserves_legacy_privacy_and_bounds_the_list() {
         let hello = |restore_vdisplays| Msg::HelloWithVdisplayMemory {
             caps: CAN_VDISPLAY_MEMORY, proof: String::new(), quality: Default::default(),
@@ -1696,9 +1810,9 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false } },
-            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false, ..Default::default() } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, ..Default::default() } },
+            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true, ..Default::default() } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1851,6 +1965,7 @@ mod tests {
                 private_primary_switch: false,
                 multi_touch_supported: false,
                 host_mac,
+                ..Default::default()
             },
         };
         let (pc, mac) = (info(false).encode(), info(true).encode());
@@ -1893,7 +2008,7 @@ mod tests {
             for yuv444 in [false, true] {
                 let info = |detached_display_supported| Msg::Info {
                     width: 640, height: 480, encoder: "h264".into(),
-                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false },
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false, ..Default::default() },
                 };
                 let legacy = info(false).encode();
                 let mut upgraded = info(true).encode();
@@ -1903,9 +2018,10 @@ mod tests {
                 assert_eq!(*legacy_flags, (can444 as u8) | ((yuv444 as u8) << 1));
                 assert_eq!(*new_flags, *legacy_flags | INFO_DETACHED_DISPLAY_SUPPORTED);
                 assert_eq!(Msg::decode(&legacy[4..]).unwrap(), info(false));
-                // Unknown future bits must not affect codec or capability reporting.
-                *new_flags |= 0x80;
-                assert_eq!(Msg::decode(&upgraded[4..]).unwrap(), info(true));
+                *new_flags |= INFO_UNLOCK | INFO_POWER;
+                let Msg::Info { streaming, .. } = Msg::decode(&upgraded[4..]).unwrap() else { panic!() };
+                assert_eq!((streaming.can444, streaming.yuv444), (can444, yuv444));
+                assert!(streaming.detached_display_supported && streaming.unlock_supported && streaming.power_supported);
             }
         }
     }

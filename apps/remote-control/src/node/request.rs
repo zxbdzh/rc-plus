@@ -235,6 +235,19 @@ impl Node {
                     "boot" => Ok(self.settings(|s| s.boot_online = on)),
                     "lock" => Ok(self.settings(|s| s.lock_control = on)),
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
+                    #[cfg(all(windows, win_mac_desktop))]
+                    "remote-unlock" => Err(anyhow!("remote-unlock can only be changed locally: remote-control unlock-auth on|off")),
+                    #[cfg(all(windows, win_mac_desktop))]
+                    "remote-power" => match &f[2..] {
+                        ["0" | "1"] => {
+                            let mut st = self.sh.st.lock().unwrap();
+                            let result = st.settings.save_allow_remote_power(&store::settings_path(&self.sh.opts.key), on);
+                            drop(st);
+                            if result.is_ok() { self.sh.changed(); }
+                            result.map(|()| String::new())
+                        }
+                        _ => Err(anyhow!("remote-power expects 0 or 1")),
+                    },
                     #[cfg(win_mac_desktop)]
                     "wake-display" => match &f[2..] {
                         ["0" | "1"] => self.sh.set_wake_display_on_connect(on).map(|()| String::new()),
@@ -423,6 +436,10 @@ impl Node {
             s.wake_display_on_connect as u8,
             s.privacy_overlay as u8,
         );
+        #[cfg(all(windows, win_mac_desktop))]
+        out.push_str(&format!("remote-power\t{}\n", s.allow_remote_power as u8));
+        #[cfg(all(windows, win_mac_desktop))]
+        out.push_str(&format!("remote-unlock\t{}\n", crate::unlock_auth::enabled() as u8));
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
         // round trip that answers, carrying the data meanwhile); on / down:
@@ -626,6 +643,13 @@ impl Node {
                 && !peer.is_some_and(|p| p.platform == proto::PLATFORM_WINDOWS && !p.phone)
             {
                 return Err(anyhow!("{}", crate::i18n::tr("仅支持远程升级 Windows 设备", "Only Windows targets support remote update")));
+            }
+            // 远程升级由对端下载；原版会去官方源，不能拿它代替首次接管。
+            #[cfg(win_mac_desktop)]
+            if matches!(kind, proto::ADMIN_CHECK_UPDATE | proto::ADMIN_TRIGGER_UPDATE)
+                && !peer.is_some_and(|p| crate::update::is_plus_version(&p.version))
+            {
+                return Err(anyhow!("{}", crate::i18n::tr("请先在目标电脑上切换至 RC Plus", "Switch the target to RC Plus locally first")));
             }
             peer.and_then(|p| p.conn.as_ref().filter(|c| c.close_reason().is_none()).cloned())
         }

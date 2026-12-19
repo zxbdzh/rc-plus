@@ -565,6 +565,7 @@ data class RcUiState(
     val touchMode: TouchMode = TouchMode.Trackpad,
     val nativeMultiTouch: Boolean = false,
     val hostSupportsMultiTouch: Boolean = false,
+    val hostSupportsPower: Boolean = false,
     /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls; no virtual displays. */
     val hostMac: Boolean = false,
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
@@ -615,6 +616,7 @@ data class RcUiState(
         hintMessage = "",
         hasFirstFrame = false,
         hostSupportsMultiTouch = false,
+        hostSupportsPower = false,
         hostMac = false,
         // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
         // while clearing per-host quality overrides until the next device connects.

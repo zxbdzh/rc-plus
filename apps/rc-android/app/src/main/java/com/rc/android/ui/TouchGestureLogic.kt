@@ -440,7 +440,7 @@ internal interface TrackpadCallbacks : TwoFingerCallbacks {
     override fun onScrollStart(anchor: Offset?) {}
     fun onTapHaptic() {}
     fun onTapDragArmedHaptic()
-    fun onLongPressRightBuzz()
+    fun onLongPressBuzz()
     fun onLongPressArmed() {}
     fun onLongPressCleared() {}
     fun onRightClickHaptic()
@@ -465,8 +465,8 @@ internal interface TrackpadCallbacks : TwoFingerCallbacks {
  * - Single tap is held back for [doubleTapWindowMs] so a quick second tap-and-hold starts a clean
  *   single-button drag without sending WM_LBUTTONDBLCLK (no accidental title-bar maximize / file open).
  * - Second tap lifted quickly without moving past [dragMicroSlopPx] completes a clean double-click on lift.
- * - Single-finger long-press ([longPressTimeoutMs]) is strictly right-click on lift (never drag).
- * - Two-finger tap is also right-click. No cursor fling on lift.
+ * - Single-finger long-press ([longPressTimeoutMs]) holds the left button until lift; moving drags it.
+ * - Two-finger tap is right-click. No cursor fling on lift.
  * - Two-finger parallel drag always scrolls naturally (vertical & horizontal) with gentle fling inertia.
  * - Two-finger pinch zooms & pans the canvas.
  * - Three-finger tap toggles the keyboard bar.
@@ -584,7 +584,11 @@ internal class TrackpadGestureController(
     fun onLongPressTimeout() {
         if (mode != PadGesture.Pending) return
         mode = PadGesture.LongPressed
-        callbacks.onLongPressRightBuzz()
+        callbacks.onLongPressBuzz()
+        val (cx, cy) = callbacks.currentCursor()
+        callbacks.sendMouseMove(cx, cy)
+        callbacks.sendMouseButton(0, true)
+        leftButtonDown = true
         callbacks.onLongPressArmed()
     }
 
@@ -674,16 +678,16 @@ internal class TrackpadGestureController(
                 callbacks.applyTrackpadDelta(dx, dy, dt, forceSend = false)
             }
             PadGesture.LongPressed -> {
-                if ((pos - startPos).getDistance() > touchSlop) {
+                if ((pos - startPos).getDistance() > dragMicroSlopPx) {
                     callbacks.onLongPressCleared()
-                    mode = PadGesture.TrackpadMove
+                    mode = PadGesture.Dragging
                     prevSinglePos = pos
                     prevMoveMs = nowMs
                     callbacks.applyTrackpadDelta(
                         dx = pos.x - startPos.x,
                         dy = pos.y - startPos.y,
                         dtMs = eventDtMs.toFloat(),
-                        forceSend = false,
+                        forceSend = true,
                     )
                 }
             }
@@ -731,12 +735,7 @@ internal class TrackpadGestureController(
             }
             PadGesture.LongPressed -> {
                 callbacks.onLongPressCleared()
-                val (cx, cy) = callbacks.currentCursor()
-                callbacks.onRippleAtCursor(isRight = true)
-                callbacks.sendMouseMove(cx, cy)
-                callbacks.sendMouseButton(1, true)
-                callbacks.sendMouseButton(1, false)
-                callbacks.onReleaseModifiers()
+                releaseLeftIfHeld()
             }
             else -> Unit
         }
@@ -805,9 +804,8 @@ internal interface DirectCallbacks : TwoFingerCallbacks {
  * - 1-finger direct swipe (move > touchSlop before hold): pans the local canvas (no accidental drags;
  *   at 1.0x zoom it is a no-op so it never mutates remote desktop items).
  * - 1-finger hold ([longPressTimeoutMs], 300ms) -> Armed (`Hold`):
- *   - Lift within [holdDragSlopPx] (10dp deadzone): right-click at press point.
- *   - Drag past [holdDragSlopPx] (10dp): left-button drag / text selection anchored at the original
- *     press point, with edge auto-pan and lift releasing left button.
+ * - 1-finger hold ([longPressTimeoutMs], 300ms) -> Armed (`Hold`): left button pressed at the press point
+ *   and held until lift; drag past [holdDragSlopPx] (10dp) moves it with edge auto-pan.
  * - 2-finger tap: right-click at midpoint.
  * - 2-finger parallel drag: natural scroll (vertical & horizontal) with gentle fling inertia.
  * - 2-finger pinch: zoom & pan canvas.
@@ -889,6 +887,9 @@ internal class DirectGestureController(
         isMultiTapCandidate = false
         lastTapAnchorPos = null
         callbacks.onHoldBuzz()
+        callbacks.onMouseTo(startPos)
+        callbacks.sendMouseButton(0, true)
+        leftButtonDown = true
         callbacks.onHoldArmed(startPos)
     }
 
@@ -969,9 +970,6 @@ internal class DirectGestureController(
                 if ((pos - startPos).getDistance() >= holdDragSlopPx) {
                     mode = DirectGesture.Drag
                     callbacks.onHoldCleared()
-                    callbacks.onMouseTo(startPos)
-                    callbacks.sendMouseButton(0, true)
-                    leftButtonDown = true
                     callbacks.onDragHaptic()
                     lastDragPos = pos
                     callbacks.onMouseTo(pos)
@@ -1028,10 +1026,9 @@ internal class DirectGestureController(
             DirectGesture.Hold -> {
                 lastTapAnchorPos = null
                 callbacks.onHoldCleared()
-                callbacks.onRipple(startPos, isRight = true)
                 callbacks.onMouseTo(startPos)
-                callbacks.sendMouseButton(1, true)
-                callbacks.sendMouseButton(1, false)
+                callbacks.sendMouseButton(0, false)
+                leftButtonDown = false
                 callbacks.onReleaseModifiers()
             }
             else -> Unit

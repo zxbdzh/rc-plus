@@ -2095,9 +2095,14 @@ html[data-theme="glass-dark"] .scan-hero {
 .kbar-v2.p3m-bottom .pk .r { display: flex; gap: 3px; align-items: center; }
 .kbar-v2.p3m-bottom .pk .kc { height: 28px; min-width: 0; padding: 0 3px; font-size: 10.5px; border-radius: 7px; }
 .landscape .kbar-v2.p3m-bottom .pk .kc { height: 22px; font-size: 9.5px; }
+.kbar-v2.p3m-bottom .pk .pk-dots { display: flex; justify-content: center; gap: 6px; padding: 3px 0 1px; }
+.kbar-v2.p3m-bottom .pk .pk-dots i { width: 8px; height: 4px; border-radius: 2px; background: rgba(255,255,255,.25); cursor: pointer; }
+.kbar-v2.p3m-bottom .pk .pk-dots i.on { width: 18px; background: rgba(255,255,255,.8); }
 .kbar-v2.p3m-bottom .v2-ime { background: rgba(18,19,24,.95); border-top: .75px solid rgba(255,255,255,.14); padding: 7px 6px 10px; }
 .kbar-v2.p3m-bottom .v2-ime .ik.ent { background: #f5f5f7 !important; color: #141519 !important; font-weight: 700; }
 .kbar-v2.p3m-bottom .v2-ime .ik.ent:active { background: #fff !important; }
+/* 给模拟系统返回条留出空间，避免它截获分页点和空格键的点击。 */
+.kbar-v2.p3m-bottom :is(.v2-ext, .v2-ime) { padding-bottom: 22px; }
 
 
 /* Drag-and-Drop Shortcut Settings Modal */
@@ -3549,7 +3554,7 @@ const I18N_A = {
     btnWx: '模拟微信分享图', btnAsk: '模拟请求记住', btnDrop: '模拟断线', btnBack: '◁ 系统返回', btnReset: '重置',
     tipDevices: '点<b>书房台式机</b>进导播台（自带 16:9 主屏、9:16 竖屏、21:9 带鱼屏）；顶部可切<b>竖屏 / 横屏 / 折叠屏 / 平板</b>、<b>浅色 / 深色</b>和<b>中文 / EN</b>，设置里也有<b>外观与语言</b>。',
     tipHub: '切换<b>主屏 1 / 屏幕 2 / 带鱼屏</b>或点 <b>+</b> 新建 32:9 / 9:21 / 4:3：外框、卡片列数与 Dock 均纹丝不动；在「屏幕 2」点右侧卡片切<b>纯白文档 / Edge 彩色页 / 黑底终端</b>，可直接看色度门控微光效果。',
-    tipFull: '拖动 = 移光标，单击 = 点击，长按 / 右键 = 右键菜单；鼠标滚轮 = 双指缩放，放大后用左下摇杆平移；右下轮盘滚动代码；⌨ 打开按键条。',
+    tipFull: '拖动 = 移光标，单击 = 点击，长按 = 按住左键拖拽，双指轻点 / 右键 = 右键菜单；鼠标滚轮 = 双指缩放，放大后用左下摇杆平移；右下轮盘滚动代码；⌨ 打开按键条。',
     // Devices
     pullRefresh: '下拉刷新', releaseRefresh: '松手刷新', scanningLan: '正在扫描局域网…',
     available: '发现设备', offline: '离线', countUnit: n => `${n} 台`,
@@ -3658,7 +3663,7 @@ const I18N_A = {
     btnWx: 'WeChat QR', btnAsk: 'Trust Request', btnDrop: 'Drop', btnBack: '◁ Back', btnReset: 'Reset',
     tipDevices: 'Tap <b>Study Desktop</b> to enter the Stage (16:9 main, 9:16 portrait, 21:9 ultrawide); switch <b>form factor / theme / language</b> above, or check <b>Appearance & Language</b> in Settings.',
     tipHub: 'Switch <b>Main 1 / Display 2 / Ultrawide</b> or tap <b>+</b> to add 32:9 / 9:21 / 4:3 virtual screens without shifting layout; try white doc / Edge / dark terminal cards on Display 2 to see chroma-gated ambient glow.',
-    tipFull: 'Drag to move cursor, tap to click, long-press / right-click for menu; scroll wheel = pinch zoom (use bottom-left joystick to pan); bottom-right wheel scrolls; ⌨ opens key bar.',
+    tipFull: 'Drag to move cursor, tap to click, hold to press-and-drag with the left button, 2-finger tap / right-click for menu; scroll wheel = pinch zoom (use bottom-left joystick to pan); bottom-right wheel scrolls; ⌨ opens key bar.',
     pullRefresh: 'Pull to refresh', releaseRefresh: 'Release to refresh', scanningLan: 'Scanning local network…',
     available: 'Computers', offline: 'Offline', countUnit: n => `${n}`,
     emptyScanning: 'Scanning for computers on LAN…',
@@ -4335,6 +4340,21 @@ const PCK = [
   ['Caps', ...'asdfghjkl', ';', "'", 'Enter'],
   ['Shift', ...'zxcvbnm', ',', '.', '/', '↑', 'Home'],
   ['Ctrl', 'Win', 'Alt', 'Space', '←', '↓', '→', 'End'],
+];
+// 电脑键盘两页（与 App 一致）：每页四行、每行十个键宽；第一页打字，第二页功能键与符号
+const PCK_PAGES = [
+  [
+    [...'1234567890'],
+    [...'qwertyuiop'],
+    [...'asdfghjkl', 'Bksp'],
+    [...'zxcvbnm', ['Space', 1.5], ['Enter', 1.5]],
+  ],
+  [
+    ['Esc', ...Array.from({ length: 12 }, (_, i) => ['F' + (i + 1), 0.75])],
+    [['Tab', 1.5], ['Caps', 1.5], '-', '=', '[', ']', '\\', ';', "'"],
+    ['`', ',', '.', '/', 'Ins', 'Del', 'Home', 'End', 'PgUp', 'PgDn'],
+    [['←', 2.5], ['↑', 2.5], ['↓', 2.5], ['→', 2.5]],
+  ],
 ];
 const SHIFTED = { '`': '~', 1: '!', 2: '@', 3: '#', 4: '$', 5: '%', 6: '^', 7: '&', 8: '*', 9: '(', 0: ')', '-': '_', '=': '+', '[': '{', ']': '}', '\\': '|', ';': ':', "'": '"', ',': '<', '.': '>', '/': '?' };
 const MODS = ['Shift', 'Ctrl', 'Alt', 'Win'];
@@ -5345,7 +5365,7 @@ document.addEventListener('pointerdown', e => {
     if (G && !G.moved) {
       G.long = true;
       if (G.ring) { G.ring.remove(); G.ring = null; }
-      rightClick();
+      const pt = cursorClient(); if (pt) ripple(pt[0], pt[1]);
     }
   }, 320);
 });
@@ -5386,13 +5406,13 @@ document.addEventListener('pointerup', e => {
   if (!G || e.pointerId !== G.id) return;
   clearTimeout(G.lt); clearTimeout(G.rt);
   if (G.ring) { G.ring.remove(); G.ring = null; }
-  if (!G.moved && !G.long) clickPc();
+  if (!G.moved) clickPc();
   G = null;
 });
 document.addEventListener('pointercancel', cancelGestures);
 window.addEventListener('blur', cancelGestures);
 document.addEventListener('contextmenu', e => {
-  if (e.target.closest('#fullv') && !e.target.closest(FULLV_OVERLAY_SEL)) { e.preventDefault(); if (A.full.mode === 'direct') moveTo(e.clientX, e.clientY); rightClick(); }
+  if (e.target.closest('#fullv') && !e.target.closest(FULLV_OVERLAY_SEL)) { e.preventDefault(); if (e.pointerType === 'touch') return; if (A.full.mode === 'direct') moveTo(e.clientX, e.clientY); rightClick(); }
 });
 document.addEventListener('wheel', e => {
   if (!e.target.closest('#fullv') || e.target.closest(FULLV_OVERLAY_SEL)) return;
@@ -6840,7 +6860,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     toast(A.full.capEdgeHide ? L('已开启：胶囊拖到边缘自动缩为光条', 'Enabled: capsule collapses to edge bar') : L('已关闭：胶囊贴边保持完整显示', 'Disabled: capsule stays full-size at edge'));
   };
 
-  // Morph #cap -> Keyboard Bar WITHOUT auto-popping System IME!
+  // Morph #cap -> Keyboard Bar with the System IME up for direct typing (same as the app)
   window.toggleKb = function() {
     ensureP3();
     const f = A.full;
@@ -6852,7 +6872,9 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       f.kbCust = false;
     } else {
       f.kb = true;
-      f.ime = false;     // NEVER auto-pop System IME! User taps input box to pop IME.
+      f.ime = true;      // 打开键盘条即直输上屏；点输入框才改用草稿框
+      f.imeMode = 'direct';
+      f.inputMode = 'direct';
       f.pckb = false;
       f.kbCust = false;
       if (f.gamepad) { f.gamepad = false; f.gpEdit = false; }
@@ -7301,7 +7323,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     const icBolt = '<svg viewBox="0 0 24 24" style="width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>';
     const grabDots = `<div class="p3m-grab-dots" id="p3mGrab" title="${L('按住 6 点把手拖动位置', 'Drag 6-dot handle to move')}"><i></i><i></i><i></i><i></i><i></i><i></i></div>`;
     const inpWrap = `<div class="p3m-inp-wrap ${!isPreview && f.ime && f.imeMode === 'draft' ? 'focused' : ''}" onclick="p3mFocusInput()">
-      <textarea id="draft" class="p3m-inp" rows="1" placeholder="${wideTakeover ? L('输入文字，超长自动换行可上下滑改…', 'Type here, auto-wraps & scrolls…') : (isWide ? L('点此打字…', 'Type here…') : L('点此打字（支持多行长文本）…', 'Tap to type (multi-line)…'))}" onpointerdown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onfocus="p3mFocusInput()" oninput="p3mOnDraftInput(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendDraft(false);}" spellcheck="false" autocomplete="off">${esc(A.draft || '')}</textarea>
+      <textarea id="draft" class="p3m-inp" rows="1" placeholder="${f.ime && f.imeMode === 'direct' ? L('点此改用草稿框…', 'Tap for a draft…') : wideTakeover ? L('输入文字，超长自动换行可上下滑改…', 'Type here, auto-wraps & scrolls…') : (isWide ? L('点此打字…', 'Type here…') : L('点此打字（支持多行长文本）…', 'Tap to type (multi-line)…'))}" onpointerdown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onfocus="p3mFocusInput()" oninput="p3mOnDraftInput(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendDraft(false);}" spellcheck="false" autocomplete="off">${esc(A.draft || '')}</textarea>
       <button id="p3mClear" class="p3m-clear" style="display:${A.draft ? 'grid' : 'none'}" onclick="p3mClearDraft(event)" title="${L('清空草稿', 'Clear draft')}">×</button>
       <button id="p3mSend" class="p3m-send ${A.draft ? '' : 'dis'}" onclick="event.stopPropagation();sendDraft(false)">${L('发送', 'Send')}</button>
     </div>`;
@@ -7344,12 +7366,12 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     const tiles = dm ? [
       { t: L('单指轻点', 'Single-finger tap'), d: L('零延迟左键单击，连点即双击', 'Zero-latency left click; double-tap for double click'), a: '<div class="v122-ring"></div><div class="v122-dot"></div>' },
       { t: L('放大后单指滑', '1-finger pan when zoomed'), d: L('双指放大后平移画布，不误拖文件', 'Pan zoomed view without dragging files by mistake'), a: '<div class="v122-pan"></div>' },
-      { t: L('按住 0.3 秒', 'Hold 0.3s'), d: L('原地松手右键；拖走切蓝环划选或拖拽', 'Release for right-click; drag for blue-ring box select'), a: '<div class="v122-hold"></div>' },
+      { t: L('按住 0.3 秒', 'Hold 0.3s'), d: L('震动后按住左键；移动即拖拽或划选', 'Buzz holds left button; move to drag or select'), a: '<div class="v122-hold"></div>' },
       { t: L('双指与轮盘', 'Two fingers & wheel'), d: L('轻点右键 · 捏合缩放 · 平行滑或右下轮盘滚轮', 'Tap right-click · Pinch zoom · 2-finger or bottom-right wheel'), a: '<div class="v122-pinch"><i></i><i></i></div>' },
     ] : [
       { t: L('单指移光标', '1-finger cursor'), d: L('滑动控指针，轻点左键单击', 'Slide to move pointer, tap for left click'), a: '<div class="v122-pan"></div>' },
       { t: L('双击按住拖', 'Double-tap & hold'), d: L('震动锁定左键，拖拽或框选', 'Buzz locks left button for drag or box select'), a: '<div class="v122-hold"></div>' },
-      { t: L('呼出右键', 'Right click'), d: L('单指长按或双指轻点', 'Long-press 1 finger or tap 2 fingers'), a: '<div class="v122-ring"></div><div class="v122-dot"></div>' },
+      { t: L('呼出右键', 'Right click'), d: L('双指轻点', 'Tap 2 fingers'), a: '<div class="v122-ring"></div><div class="v122-dot"></div>' },
       { t: L('缩放与滚动', 'Zoom & scroll'), d: L('捏合缩放画布 · 平行滑或右下轮盘滚轮', 'Pinch to zoom · 2-finger or bottom-right wheel scroll'), a: '<div class="v122-pinch"><i></i><i></i></div>' },
     ];
     return `<div class="v122-guide-ov" data-k="v122-guide-ov" onpointerdown="event.stopPropagation()" onclick="A.full.touchDemoOpen=false;render()">
@@ -7444,13 +7466,13 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         <div class="p3m-wcard">
           <div class="p3m-wrow"><span>${L('直触模式', 'Direct mode')}</span>${dm ? `<span style="background:#f5f5f7;color:#141519;padding:1px 6px;border-radius:999px;font-size:9.5px">${L('当前', 'Active')}</span>` : ''}</div>
           <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
-            ${L('• <b>单指轻点</b>：即时左键单击，连点即原生双击<br>• <b>放大后单指滑</b>：平移画布，未放大时不会误拖文件<br>• <b>单指按住 0.3 秒</b>：原地松手右键，拖走切蓝环划选或拖拽<br>• <b>双指与轮盘</b>：轻点右键 · 捏合缩放 · 平行滑或右下轮盘滚轮', '• <b>1-finger tap</b>: instant left click; double-tap for double click<br>• <b>1-finger pan when zoomed</b>: pan view without dragging files<br>• <b>1-finger hold 0.3s</b>: release for right-click; drag for box select<br>• <b>Two fingers & wheel</b>: tap right-click · pinch zoom · parallel or bottom-right wheel')}
+            ${L('• <b>单指轻点</b>：即时左键单击，连点即原生双击<br>• <b>放大后单指滑</b>：平移画布，未放大时不会误拖文件<br>• <b>单指按住 0.3 秒</b>：震动后按住左键，移动即拖拽或划选，松手抬起<br>• <b>双指与轮盘</b>：轻点右键 · 捏合缩放 · 平行滑或右下轮盘滚轮', '• <b>1-finger tap</b>: instant left click; double-tap for double click<br>• <b>1-finger pan when zoomed</b>: pan view without dragging files<br>• <b>1-finger hold 0.3s</b>: buzz holds left button; move to drag or select, lift to release<br>• <b>Two fingers & wheel</b>: tap right-click · pinch zoom · parallel or bottom-right wheel')}
           </div>
         </div>
         <div class="p3m-wcard">
           <div class="p3m-wrow"><span>${L('触控板模式', 'Trackpad mode')}</span>${!dm ? `<span style="background:#f5f5f7;color:#141519;padding:1px 6px;border-radius:999px;font-size:9.5px">${L('当前', 'Active')}</span>` : ''}</div>
           <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
-            ${L('• <b>单指滑动 / 轻点</b>：移动远程光标、轻点左键<br>• <b>双击按住不放</b>：震动锁定左键，拖拽或框选<br>• <b>长按 / 双指轻点</b>：呼出右键菜单<br>• <b>缩放与滚动</b>：双指捏合缩放 · 平行滑或右下轮盘滚动', '• <b>1-finger slide / tap</b>: move remote cursor, tap to left-click<br>• <b>Double-tap & hold</b>: buzz locks left button for drag/select<br>• <b>Long-press / 2-finger tap</b>: open context menu<br>• <b>Zoom & scroll</b>: pinch zoom · 2-finger or bottom-right wheel')}
+            ${L('• <b>单指滑动 / 轻点</b>：移动远程光标、轻点左键<br>• <b>双击按住不放</b>：震动锁定左键，拖拽或框选<br>• <b>长按</b>：震动后按住左键，移动即拖拽，松手抬起<br>• <b>双指轻点</b>：呼出右键菜单<br>• <b>缩放与滚动</b>：双指捏合缩放 · 平行滑或右下轮盘滚动', '• <b>1-finger slide / tap</b>: move remote cursor, tap to left-click<br>• <b>Double-tap & hold</b>: buzz locks left button for drag/select<br>• <b>Long-press</b>: buzz holds left button, move to drag, lift to release<br>• <b>2-finger tap</b>: open context menu<br>• <b>Zoom & scroll</b>: pinch zoom · 2-finger or bottom-right wheel')}
           </div>
         </div>
         <div class="p3m-wcard">
@@ -7504,12 +7526,14 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     if (f.pckb) {
       const mac = isMacHost();
       const macKeyDisp = k => mac ? ({ Win: '⌘', Alt: '⌥', Ctrl: '⌃' }[k] || keyLabel(k)) : keyLabel(k);
-      const pk = `<div class="pk">${PCK.map(r => `<div class="r">${r.map(k => {
+      const page = f.pcPage || 0;
+      const rowHtml = r => `<div class="r">${r.map(x => {
+        const [k, w] = Array.isArray(x) ? x : [x, 1];
         const mod = MODS.includes(k), st = mod ? A.mods[k] : 0;
         const cls = st === 2 ? 'lock' : st === 1 || (k === 'Caps' && A.caps) ? 'on' : '';
-        const flex = k === 'Space' ? 'flex:5' : ['Bksp', 'Tab', 'Caps', 'Enter', 'Shift'].includes(k) ? 'flex:1.6' : '';
-        return `<div class="kc ${cls}" style="${flex}" data-key="${esc(k)}">${esc(macKeyDisp(k))}</div>`;
-      }).join('')}</div>`).join('')}</div>`;
+        return `<div class="kc ${cls}" style="flex:${w}" data-key="${esc(k)}">${esc(macKeyDisp(k))}</div>`;
+      }).join('')}</div>`;
+      const pk = `<div class="pk" id="p3mPcKeys">${rowHtml(['Ctrl', 'Shift', 'Alt', 'Win'])}${PCK_PAGES[page].map(rowHtml).join('')}<div class="pk-dots">${PCK_PAGES.map((_, i) => `<i class="${i === page ? 'on' : ''}" onclick="A.full.pcPage=${i};render()"></i>`).join('')}</div></div>`;
       return `<div class="kbar-v2 p3m-bottom" id="p3mBottom" data-k="p3m-pc" onclick="event.stopPropagation()"><div class="v2-ext">${pk}</div></div>`;
     }
     if (f.ime) {
@@ -7525,6 +7549,24 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     return '';
   };
 
+  // 电脑键盘页：左右滑动切页，抬手没滑动才发键（与 App 一致）
+  let pkSw = null;
+  document.addEventListener('pointerdown', e => {
+    const box = e.target.closest('#p3mPcKeys'); if (!box) return;
+    pkSw = { x: e.clientX, y: e.clientY, key: e.target.closest('.kc') };
+    e.stopPropagation();
+  }, true);
+  document.addEventListener('pointerup', e => {
+    if (!pkSw) return; const sw = pkSw; pkSw = null;
+    const dx = e.clientX - sw.x, dy = e.clientY - sw.y;
+    if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy)) {
+      const f = A.full, cur = f.pcPage || 0;
+      f.pcPage = Math.max(0, Math.min(PCK_PAGES.length - 1, cur + (dx < 0 ? 1 : -1)));
+      return render();
+    }
+    if (sw.key && sw.key.dataset.key) pcKey(sw.key.dataset.key);
+  }, true);
+
   render();
 })();
 
@@ -7534,9 +7576,10 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
   const KBM_MAX_CONTROLS = 24;
   const KBM_MAX_SHARE_BYTES = 32 * 1024;
   const KBM_MODS = ['Ctrl', 'Shift', 'Alt', 'Win'];
-  const KBM_MOUSE_ACTS = ['LMB', 'RMB', 'MMB', 'WheelUp', 'WheelDown'];
-  const KBM_MOUSE_SHORT = { LMB: 'LMB', RMB: 'RMB', MMB: 'MMB', WheelUp: 'Whl+', WheelDown: 'Whl-' };
-  const KBM_BASE_DIAM = { key: 48, fire_aim: 64, look_orb: 64, stick: 118, wheel: 48 };
+  const KBM_MOUSE_ACTS = ['LMB', 'RMB', 'MMB', 'WheelUp', 'WheelDown', 'Mouse4', 'Mouse5'];
+  const KBM_MOUSE_SHORT = { LMB: 'LMB', RMB: 'RMB', MMB: 'MMB', WheelUp: 'Whl+', WheelDown: 'Whl-', Mouse4: 'X1', Mouse5: 'X2' };
+  const KBM_KEY_SHORT = { NumLock: 'NumLk', NumSlash: 'Num/', NumStar: 'Num*', NumMinus: 'Num-', NumPlus: 'Num+', NumEnter: 'NumEnt', NumDot: 'Num.' };
+  const KBM_BASE_DIAM = { key: 48, fire_aim: 64, look_orb: 64, stick: 118, wheel: 48, rmb_mode: 48 };
   const KBM_GAME_KEYS = [
     'W','A','S','D','Space','Shift','Ctrl','Alt',
     'E','F','R','Q','G','V','C','X',
@@ -7558,6 +7601,8 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     ['Caps','A','S','D','F','G','H','J','K','L',';',"'",'Enter'],
     ['Z','X','C','V','B','N','M',',','.','/','Up'],
     ['Space','Ins','Del','Home','End','PgUp','PgDn','Left','Down','Right']
+,
+    ['NumLock','NumSlash','NumStar','NumMinus','NumPlus','NumEnter','NumDot','Num0','Num1','Num2','Num3','Num4','Num5','Num6','Num7','Num8','Num9']
   ];
   const KBM_VALID_KEYS = new Set([...KBM_MODS, ...KBM_GAME_KEYS, ...KBM_FULL_ROWS.flat()]);
 
@@ -7577,6 +7622,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       confirm: '确定', cancel: '取消', shareCopied: '已复制方案分享码', importSuccess: '已导入为新方案', importFailed: '导入失败',
       unlockCursor: '解锁指针', restoreKbm: '恢复键鼠', addControl: '添加控件', testMode: '测试', backToEdit: '返回编辑', done: '完成',
       typeKey: '按键 / 鼠标键', typeFireAim: '开火瞄准', typeLookOrb: '右键视角球', typeStick: 'WASD 摇杆', typeWheel: '6 格快捷轮盘',
+      typeRmbMode: '右键模式', rmbModeBadge: '右键',
       propBind: '改键', propSectors: '轮盘改键', propMode: '模式', propSize: '大小', propClone: '复制', propFixed: '固定',
       triggerTap: '点按', triggerHold: '按住', triggerToggle: '切换', triggerTurbo: '连发',
       stickFixed: '固定摇杆', stickFree: '自由摇杆',
@@ -7615,6 +7661,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       confirm: 'Confirm', cancel: 'Cancel', shareCopied: 'Share code copied', importSuccess: 'Imported as new profile', importFailed: 'Import failed',
       unlockCursor: 'Unlock Cursor', restoreKbm: 'Restore KBM', addControl: 'Add', testMode: 'Test', backToEdit: 'Back to Edit', done: 'Done',
       typeKey: 'Key / Mouse', typeFireAim: 'Fire + Aim', typeLookOrb: 'RMB Look Orb', typeStick: 'WASD Stick', typeWheel: '6-Sector Wheel',
+      typeRmbMode: 'Right-Click Mode', rmbModeBadge: 'RMB',
       propBind: 'Bind', propSectors: 'Sectors', propMode: 'Mode', propSize: 'Size', propClone: 'Clone', propFixed: 'Fixed',
       triggerTap: 'Tap', triggerHold: 'Hold', triggerToggle: 'Toggle', triggerTurbo: 'Turbo',
       stickFixed: 'Fixed Stick', stickFree: 'Free Stick',
@@ -8007,7 +8054,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { error: 'errInvalidSchema' };
     if (obj.v !== 2) return { error: typeof obj.v === 'number' ? 'errUnsupportedVer' : 'errInvalidSchema' };
     if (!obj.layouts || typeof obj.layouts !== 'object') return { error: 'errInvalidSchema' };
-    const validTypes = new Set(['key', 'fire_aim', 'look_orb', 'stick', 'wheel']);
+    const validTypes = new Set(['key', 'fire_aim', 'look_orb', 'stick', 'wheel', 'rmb_mode']);
     const validCam = new Set(['fps_look', 'mmo_blank_rmb', 'passthrough']);
     const validGyro = new Set(['off', 'always', 'aim_or_fire']);
     const validHaptic = new Set(['off', 'light', 'medium', 'strong', 'follow']);
@@ -8028,6 +8075,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         seen.add(c.id);
         if (!validTypes.has(c.type)) return { error: 'errInvalidSchema' };
         if (!checkNum(c.x) || !checkNum(c.y) || (c.scale !== undefined && !checkNum(c.scale))) return { error: 'errInvalidNum' };
+        if (c.sensitivity !== undefined && !checkNum(c.sensitivity)) return { error: 'errInvalidNum' };
         if (c.binding && typeof c.binding === 'object') {
           if (c.binding.keyIds && (!Array.isArray(c.binding.keyIds) || c.binding.keyIds.length > 4)) return { error: 'errInvalidBind' };
           if (c.binding.mouseAction && !KBM_MOUSE_ACTS.includes(c.binding.mouseAction)) return { error: 'errInvalidBind' };
@@ -8052,6 +8100,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
             return { index: i, binding: s && s.binding ? s.binding : null };
           }) : undefined,
           haptic: hap,
+          ...(c.sensitivity !== undefined ? { sensitivity: clamp(c.sensitivity, 0.3, 3.0) } : {}),
         });
       }
     }
@@ -8144,6 +8193,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     let ctrl;
     if (type === 'stick') ctrl = { id, type, x, y, scale: 1.0, stickMode: 'fixed', haptic: 'light' };
     else if (type === 'look_orb') ctrl = { id, type, x, y, scale: 1.0, haptic: 'light' };
+    else if (type === 'rmb_mode') ctrl = { id, type, x, y, scale: 1.0, haptic: 'medium' };
     else if (type === 'fire_aim') ctrl = { id, type, x, y, scale: 1.0, triggerMode: 'hold', turboRateHz: 8, binding: { keyIds: [], mouseAction: 'LMB', label: '' }, haptic: 'strong' };
     else if (type === 'wheel') ctrl = { id, type, x, y, scale: 1.0, haptic: 'medium', sectors: mkSectors(['1','2','3','4','5','6']) };
     else ctrl = mkKey(id, x, y, ['E']);
@@ -8251,6 +8301,15 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     pushUndo();
     c.haptic = lvl;
     fireHaptic(lvl);
+    render();
+  };
+
+  window.kbmEdSetSens = function(v) {
+    const ed = ensureKbm().editor;
+    const c = edList().find(x => x.id === ed.selId);
+    if (!c) return;
+    pushUndo();
+    c.sensitivity = Math.max(0.3, Math.min(3.0, +v));
     render();
   };
   window.kbmEdSetTurbo = function(hz) {
@@ -8530,6 +8589,8 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         inner = SVG_LOOK_ORB;
       } else if (c.type === 'wheel') {
         inner = `<span style="font-size:${Math.round(20 * (c.scale || 1))}px;line-height:1;pointer-events:none">★</span>`;
+      } else if (c.type === 'rmb_mode') {
+        inner = `<span class="kbm-key-lbl">${esc(KS('rmbModeBadge'))}</span>`;
       } else {
         const lbl = compactBindingText(c.binding) || '·';
         inner = `<span class="kbm-key-lbl" style="font-size:${bindingKeyFontSize(lbl, c.scale)}px">${esc(lbl)}</span>`;
@@ -8560,7 +8621,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       ? `<div><div class="kbm-bs-sec">${KS('pickerMouseSection')}</div><div class="kbm-bs-grid">${KBM_MOUSE_ACTS.map(a => `<button class="kbm-bs-key ${bs.draft.mouseAction === a ? 'on' : ''}" onclick="kbmBsPickMouse('${a}')">${KBM_MOUSE_SHORT[a]}</button>`).join('')}</div></div>
          <div><div class="kbm-bs-sec">${KS('pickerGameKeysSection')}</div><div class="kbm-bs-grid">${KBM_GAME_KEYS.map(k => `<button class="kbm-bs-key ${(bs.draft.keyIds || []).includes(k) ? 'on' : ''}" onclick="kbmBsPickKey('${k}')">${k}</button>`).join('')}</div></div>
          <div><div class="kbm-bs-sec">${KS('pickerCombosSection')}</div><div class="kbm-bs-grid">${KBM_COMMON_COMBOS.map((cb, i) => `<button class="kbm-bs-key" onclick="kbmBsPickCombo(${i})">${cb.label}</button>`).join('')}</div></div>`
-      : KBM_FULL_ROWS.map(row => `<div class="kbm-bs-grid">${row.map(k => `<button class="kbm-bs-key ${(bs.draft.keyIds || []).includes(k) ? 'on' : ''}" onclick="kbmBsPickKey('${k}')">${k === 'Backslash' ? '\\' : k === 'Grave' ? '`' : k}</button>`).join('')}</div>`).join('');
+      : KBM_FULL_ROWS.map(row => `<div class="kbm-bs-grid">${row.map(k => `<button class="kbm-bs-key ${(bs.draft.keyIds || []).includes(k) ? 'on' : ''}" onclick="kbmBsPickKey('${k}')">${KBM_KEY_SHORT[k] || (k === 'Backslash' ? '\\' : k === 'Grave' ? '`' : k)}</button>`).join('')}</div>`).join('');
 
     return `<div class="kbm-bind-sheet ${posCls}" onpointerdown="event.stopPropagation()" onclick="event.stopPropagation()">
       <div class="kbm-bs-hd">
@@ -8585,7 +8646,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     const ctrls = list.map(c => {
       const diam = Math.round((KBM_BASE_DIAM[c.type] || 48) * (c.scale || 1));
       const isTurbo = (c.type === 'key' || c.type === 'fire_aim') && c.triggerMode === 'turbo';
-      const lbl = c.type === 'stick' ? 'WASD' : c.type === 'wheel' ? '✦' : c.type === 'look_orb' ? '↻' : (compactBindingText(c.binding) || '+');
+      const lbl = c.type === 'stick' ? 'WASD' : c.type === 'wheel' ? '✦' : c.type === 'look_orb' ? '↻' : c.type === 'rmb_mode' ? KS('rmbModeBadge') : (compactBindingText(c.binding) || '+');
       return `<div class="kbm-ed-ctrl ${sel && sel.id === c.id ? 'sel' : ''}" data-kbm-ed="${esc(c.id)}" style="left:${c.x}%;top:${c.y}%;width:${diam}px;height:${diam}px">${isTurbo ? '<i class="kbm-dot turbo"></i>' : ''}<span style="pointer-events:none">${esc(lbl)}</span></div>`;
     }).join('');
 
@@ -8629,6 +8690,13 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
           <span class="kbm-dock-lbl">${KS('editorHapticLabel')}</span>
           ${haps.map(([v, lb]) => `<button class="kbm-dbtn sm ${(sel.haptic || 'medium') === v ? 'cyan' : ''}" onclick="kbmEdSetHaptic('${v}')">${lb}</button>`).join('')}
         </div>
+        ${(sel.type === 'look_orb' || sel.type === 'fire_aim') ? `<div class="kbm-dock-row">
+          <span class="kbm-dock-lbl">${KS('sensitivityLabel')}</span>
+          <button class="kbm-dbtn sm" onclick="kbmEdSetSens(${((sel.sensitivity || 1) - 0.1).toFixed(1)})">−</button>
+          <input type="range" min="0.3" max="3.0" step="0.1" value="${(sel.sensitivity || 1).toFixed(1)}" style="flex:1;min-width:80px" oninput="kbmEdSetSens(this.value)">
+          <button class="kbm-dbtn sm" onclick="kbmEdSetSens(${((sel.sensitivity || 1) + 0.1).toFixed(1)})">+</button>
+          <span class="kbm-dock-lbl">${Math.round((sel.sensitivity || 1) * 100)}%</span>
+        </div>` : ''}
         ${isTurbo ? `<div class="kbm-dock-row">
           <span class="kbm-dock-lbl">${KS('turboRateLabel')}</span>
           <button class="kbm-dbtn sm" onclick="kbmEdSetTurbo(${(sel.turboRateHz || 8) - 1})">−</button>
@@ -8645,6 +8713,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       <button class="kbm-dbtn" onclick="kbmEdAdd('fire_aim')">${KS('typeFireAim')}</button>
       <button class="kbm-dbtn" onclick="kbmEdAdd('key')">${KS('typeKey')}</button>
       <button class="kbm-dbtn" onclick="kbmEdAdd('wheel')">${KS('typeWheel')}</button>
+      <button class="kbm-dbtn" onclick="kbmEdAdd('rmb_mode')">${KS('typeRmbMode')}</button>
     </div>` : '';
 
     const edPill = p.cameraMode !== 'passthrough'

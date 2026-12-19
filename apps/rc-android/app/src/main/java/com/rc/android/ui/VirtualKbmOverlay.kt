@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -523,6 +524,24 @@ private fun KbmButton(control: KbmControl, viewport: IntSize, snapshot: State<Kb
                     overflow = TextOverflow.Ellipsis,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 3.dp),
+                )
+            }
+            KbmControlType.RMB_MODE -> Canvas(Modifier.matchParentSize()) {
+                // Mouse outline with the right button filled: a held mode key, not a click.
+                val w = size.minDimension * .44f
+                val h = size.minDimension * .62f
+                val left = center.x - w / 2f
+                val top = center.y - h / 2f
+                val line = 1.5.dp.toPx()
+                val inset = w * .15f
+                drawRoundRect(Color.White, Offset(left, top), Size(w, h), CornerRadius(w / 2f), style = Stroke(line))
+                drawLine(Color.White, Offset(left, top + h * .4f), Offset(left + w, top + h * .4f), line)
+                drawLine(Color.White, Offset(center.x, top), Offset(center.x, top + h * .4f), line)
+                drawRoundRect(
+                    Color.White,
+                    Offset(center.x + inset, top + inset),
+                    Size(w / 2f - 2f * inset, h * .4f - 2f * inset),
+                    CornerRadius(w * .2f),
                 )
             }
             KbmControlType.FIRE_AIM -> Canvas(Modifier.matchParentSize()) {

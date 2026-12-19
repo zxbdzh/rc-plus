@@ -8,7 +8,7 @@ plugins {
 }
 
 val signingProps = Properties().apply {
-    val homeCfg = file("${System.getProperty("user.home")}/.config/remote-control/android-signing.properties")
+    val homeCfg = file("${System.getProperty("user.home")}/.config/rc-plus/android-signing.properties")
     if (homeCfg.isFile) {
         FileInputStream(homeCfg).use { load(it) }
     }
@@ -34,19 +34,16 @@ val appVersionName = System.getenv("RC_BUILD_VERSION")
     ?.takeIf { it.isNotEmpty() }
     ?: "0.1.0"
 
-// 0.1.2 -> 1002, 1.4.20 -> 1004020: grows with the semver, so Android accepts each update.
-val appVersionCode = appVersionName.substringBefore('-').split('.')
-    .map { it.toIntOrNull() ?: 0 }
-    .let { p -> p.getOrElse(0) { 0 } * 1_000_000 + p.getOrElse(1) { 0 } * 1_000 + p.getOrElse(2) { 0 } }
-    .coerceAtLeast(1)
+// 数字尾号是自用修订版，不是预发布；保持与发布清单的编码一致，越界直接拒绝。
+val parts = Regex("""(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([1-9]\d*))?""")
+    .matchEntire(appVersionName)?.groupValues ?: error("Invalid RC Plus version: $appVersionName")
+val (major, minor, patch, revision) = parts.drop(1).map { it.ifEmpty { "0" }.toInt() }
+require(major in 0..20 && minor in 0..99 && patch in 0..999 && revision in 0..999)
+val appVersionCode = (((major * 100 + minor) * 1000 + patch) * 1000 + revision).coerceAtLeast(1)
 
-// Where the app looks for the shared release manifest `latest.json` (comma-separated, tried in
-// order; the PC updater reads the same files). RC_UPDATE_URL overrides it for local tests.
-val updateManifestUrls = System.getenv("RC_UPDATE_URL")?.trim()?.takeIf { it.isNotEmpty() }
-    ?: listOf(
-        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/latest.json",
-        "https://github.com/Peteroooooooo/remote-control/releases/latest/download/latest.json",
-    ).joinToString(",")
+val releaseBase = "https://github.com/zxbdzh/rc-plus/releases"
+val updateManifestUrls = listOf("https://ghfast.top/", "https://gh-proxy.com/", "")
+    .joinToString(",") { "$it$releaseBase/latest/download/latest.json" }
 
 android {
     namespace = "com.rc.android"
@@ -57,7 +54,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.rc.android"
+        applicationId = "com.rc.android.plus"
         minSdk = 29
         targetSdk = 35
         versionCode = appVersionCode
@@ -143,6 +140,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.10.0")
+    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.security:security-crypto:1.1.0")
 
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")

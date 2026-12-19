@@ -38,6 +38,8 @@ mod gpu;
 mod hdr;
 mod host;
 #[cfg(windows)]
+mod host_unlock;
+#[cfg(windows)]
 mod ime_target;
 #[cfg_attr(target_os = "macos", path = "mac/inject.rs")]
 mod inject;
@@ -48,6 +50,10 @@ mod keys;
 pub(crate) use crate::store::hotkeys;
 mod mac_keys;
 mod lobby;
+#[cfg(windows)]
+mod logon_handoff;
+#[cfg(windows)]
+mod logon_install;
 mod lossim;
 #[cfg_attr(target_os = "macos", path = "mac/mf.rs")]
 mod mf;

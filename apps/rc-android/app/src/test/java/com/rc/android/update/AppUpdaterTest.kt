@@ -7,9 +7,26 @@ import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 
 class AppUpdaterTest {
+    @Test
+    fun apkDownloadsUseOnlyThePlusReleaseAndItsMirrors() {
+        val url = "https://github.com/zxbdzh/rc-plus/releases/download/plus-v1.3.6-10/remote-control.apk"
+        assertEquals(listOf("https://ghfast.top/$url", "https://gh-proxy.com/$url", url), plusApkUrls("1.3.6-10"))
+        assertThrows(IllegalArgumentException::class.java) { plusApkUrls("1.3.6-10/other") }
+        assertThrows(IllegalArgumentException::class.java) { plusApkUrls("1.3.6") }
+    }
     private val old = UpdateManifest("1", 1, "aaa", 0, "", emptyList())
     private val new = old.copy(version = "2", code = 2, sha256 = "bbb")
 
+    @Test(timeout = 4_000)
+    fun githubStillWorksWhenBothMirrorsStall() {
+        val stalled = CountDownLatch(1)
+        val mirror = Callable { stalled.await(); old }
+        try {
+            assertEquals(new, queryUpdateMirrors(1, listOf(mirror, mirror, Callable { new })))
+        } finally {
+            stalled.countDown()
+        }
+    }
     @Test(timeout = 4_000)
     fun aNewReleaseDoesNotWaitForAnUnresponsiveMirror() {
         val entered = CountDownLatch(1)
