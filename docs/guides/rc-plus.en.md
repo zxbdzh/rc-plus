@@ -2,7 +2,7 @@
 
 [简体中文](rc-plus.md) · [RC Plus releases](https://github.com/zxbdzh/rc-plus/releases) · [Upstream Remote Control](https://github.com/Peteroooooooo/remote-control)
 
-RC Plus is an unofficial fork for Windows x64 and Android arm64. Look for `plus-vX.Y.Z-N` in `zxbdzh/rc-plus`. If no such release exists, wait. For the initial installation, use the trusted release page, not an upstream build, a third-party mirror or a debug build. A program cannot establish its own trustworthiness by checking itself.
+RC Plus is an unofficial fork for Windows x64 and Android arm64. Use the [latest RC Plus release](https://github.com/zxbdzh/rc-plus/releases/latest) under `zxbdzh/rc-plus` and check that the tag is `plus-vX.Y.Z-N`. For the initial installation, use this release page, not an upstream build, a third-party mirror or a debug build. A program cannot establish its own trustworthiness by checking itself.
 
 ## Switch an existing Windows service
 

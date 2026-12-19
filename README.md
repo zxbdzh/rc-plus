@@ -3,20 +3,20 @@
   <h1>RC Plus</h1>
   <p><strong>用 Android 手机、平板或另一台 Windows 电脑，控制自己的 Windows 桌面。</strong></p>
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
-  <p><a href="https://github.com/zxbdzh/rc-plus/releases"><strong>下载 RC Plus</strong></a> · <a href="docs/guides/rc-plus.md">从原版切换</a> · <a href="docs/guides/android.md">手机操作指南</a> · <a href="CHANGELOG.md">更新记录</a></p>
+  <p><a href="https://github.com/zxbdzh/rc-plus/releases/latest"><strong>下载 RC Plus</strong></a> · <a href="docs/guides/rc-plus.md">从原版切换</a> · <a href="docs/guides/android.md">手机操作指南</a> · <a href="CHANGELOG.md">更新记录</a></p>
 </div>
 
 RC Plus 是 [Remote Control](https://github.com/Peteroooooooo/remote-control) 的**非官方增强版**，无需注册账号。保留远程桌面、双向文件传输、剪贴板、虚拟屏、隐私屏和远程终端，主要改进手机上的拖拽、打字、游戏键位，以及 Windows 锁屏后的操作。
 
 ## 下载与安装
 
-在 [Releases](https://github.com/zxbdzh/rc-plus/releases) 中选择标签以 `plus-v` 开头的版本，展开 **Assets**。如果还没有这样的版本，说明安装包尚未发布。`Source code` 是源码，不是安装包。
+可直接点下表中的文件名下载，也可以打开[最新版本](https://github.com/zxbdzh/rc-plus/releases/latest)的 **Assets**。[历史版本](https://github.com/zxbdzh/rc-plus/releases)请认准 `plus-v` 标签。`Source code` 是源码，不是安装包。
 
 | 使用场景 | 下载文件 | 怎么用 |
 | --- | --- | --- |
-| Windows 10 / 11 x64，新装 | `remote-control.exe` | 放在固定目录，双击运行。既可控制其他电脑，也可接受连接。 |
-| Windows 已安装原版后台服务 | 同一版本的 `remote-control.exe` 和 `latest.json` | 放进**新文件夹**，在被控电脑前按[切换与回退指南](docs/guides/rc-plus.md)先做预检。 |
-| Android 10 及以上，arm64 | `remote-control.apk` | 手机只做主控。可与原版共存，需重新配对；键位可用分享码迁移。 |
+| Windows 10 / 11 x64，新装 | [`remote-control.exe`](https://github.com/zxbdzh/rc-plus/releases/latest/download/remote-control.exe) | 放在固定目录，双击运行。既可控制其他电脑，也可接受连接。 |
+| Windows 已安装原版后台服务 | 同一版本的 [`remote-control.exe`](https://github.com/zxbdzh/rc-plus/releases/latest/download/remote-control.exe) 和 [`latest.json`](https://github.com/zxbdzh/rc-plus/releases/latest/download/latest.json) | 放进**新文件夹**，在被控电脑前按[切换与回退指南](docs/guides/rc-plus.md)先做预检。 |
+| Android 10 及以上，arm64 | [`remote-control.apk`](https://github.com/zxbdzh/rc-plus/releases/latest/download/remote-control.apk) | 手机只做主控。可与原版共存，需重新配对；键位可用分享码迁移。 |
 
 > [!IMPORTANT]
 > **已有原版服务，不要覆盖原 EXE，也不要从托盘退出。** 结束远控、传输和远程终端。已有配对时，保持至少一台旧设备在线。正式切换会先备份，再核对设备 ID、配对、中转和设置；重连检查失败时会尝试恢复原程序。正式版 EXE 已内嵌登录组件，无需另外安装 `rc_logon.dll`。

@@ -3,20 +3,20 @@
   <h1>RC Plus</h1>
   <p><strong>Control your Windows desktop from an Android phone, a tablet, or another Windows PC.</strong></p>
   <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
-  <p><a href="https://github.com/zxbdzh/rc-plus/releases"><strong>Download RC Plus</strong></a> · <a href="docs/guides/rc-plus.en.md">Switch from upstream</a> · <a href="docs/guides/android.en.md">Android guide</a> · <a href="CHANGELOG.md">Changelog (中文)</a></p>
+  <p><a href="https://github.com/zxbdzh/rc-plus/releases/latest"><strong>Download RC Plus</strong></a> · <a href="docs/guides/rc-plus.en.md">Switch from upstream</a> · <a href="docs/guides/android.en.md">Android guide</a> · <a href="CHANGELOG.md">Changelog (中文)</a></p>
 </div>
 
 RC Plus is an **unofficial fork** of [Remote Control](https://github.com/Peteroooooooo/remote-control). No account is required. It keeps remote desktop, two-way file transfer, clipboard sync, virtual displays, privacy screens and remote terminals. The main changes are easier dragging, typing and game controls on Android, plus options for locked Windows PCs.
 
 ## Download and install
 
-Open [Releases](https://github.com/zxbdzh/rc-plus/releases), look for a tag starting with `plus-v` and expand **Assets**. If there is no such tag, the installers are not available yet. The **Source code** archives are not installers.
+Choose a file below or open **Assets** on the [latest release](https://github.com/zxbdzh/rc-plus/releases/latest). For an older version, use [all releases](https://github.com/zxbdzh/rc-plus/releases) and look for a `plus-v` tag. **Source code** archives are not installers.
 
 | Your device | Download | Next step |
 | --- | --- | --- |
-| Windows 10 / 11 x64, new installation | `remote-control.exe` | Keep it in a permanent folder and double-click it. Windows can host or control a session. |
-| Windows with the upstream service installed | `remote-control.exe` and `latest.json` from the same release | Save both in a **separate folder**. At the host PC, follow the [switching and recovery guide](docs/guides/rc-plus.en.md) to run the preflight check. |
-| Android 10 or later, arm64 | `remote-control.apk` | Controller only. Keep the upstream app installed, pair again and import keymaps using share codes. |
+| Windows 10 / 11 x64, new installation | [`remote-control.exe`](https://github.com/zxbdzh/rc-plus/releases/latest/download/remote-control.exe) | Keep it in a permanent folder and double-click it. Windows can host or control a session. |
+| Windows with the upstream service installed | [`remote-control.exe`](https://github.com/zxbdzh/rc-plus/releases/latest/download/remote-control.exe) and [`latest.json`](https://github.com/zxbdzh/rc-plus/releases/latest/download/latest.json) from the same release | Save both in a **separate folder**. At the host PC, follow the [switching and recovery guide](docs/guides/rc-plus.en.md) to run the preflight check. |
+| Android 10 or later, arm64 | [`remote-control.apk`](https://github.com/zxbdzh/rc-plus/releases/latest/download/remote-control.apk) | Controller only. Keep the upstream app installed, pair again and import keymaps using share codes. |
 
 > [!IMPORTANT]
 > **If you have the upstream service, do not overwrite its EXE or quit from the tray.** End remote sessions, transfers and remote terminals. If you have paired devices, keep at least one online. RC Plus backs up the original installation before switching, then checks the device ID, pairings, relays and settings. If reconnection fails, it attempts to restore the original program. The release EXE includes the sign-in component; you do not need to install `rc_logon.dll` separately.

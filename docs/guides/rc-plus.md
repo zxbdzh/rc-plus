@@ -2,7 +2,7 @@
 
 [English](rc-plus.en.md) · [RC Plus 发布页](https://github.com/zxbdzh/rc-plus/releases) · [上游 Remote Control](https://github.com/Peteroooooooo/remote-control)
 
-RC Plus 是非官方分支，只发布 Windows x64 和 Android arm64。认准 `zxbdzh/rc-plus` 下的 `plus-vX.Y.Z-N`。如果还没有这样的正式发布，请等待，不要从上游、第三方镜像或调试构建做首次安装。首次下载要信任发布来源：程序自检不能证明一个来路不明的程序本身可信。
+RC Plus 是非官方分支，只发布 Windows x64 和 Android arm64。首次安装请从 `zxbdzh/rc-plus` 的[最新发布页](https://github.com/zxbdzh/rc-plus/releases/latest)下载，认准 `plus-vX.Y.Z-N` 标签。不要从上游、第三方镜像或调试构建做首次安装。程序自检不能证明一个来路不明的程序本身可信。
 
 ## Windows：从官方后台服务切换
 
