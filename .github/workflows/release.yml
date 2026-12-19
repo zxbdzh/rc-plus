@@ -166,7 +166,17 @@ jobs:
         run: |
           cargo test --locked -p rc-proto -p rc-unlock -p rc-viewer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p remote-control --bin remote-control -- plus_ viewer_unlock host_unlock power::
+          # 主机端的关机权限和回执测试在 host 模块，单靠 power:: 不会执行它们。
+          $filters = @(
+            'plus_manifest_sources_', 'plus_downloads_', 'plus_takeover_', 'windows_lobby_update_handoff', 'service_key_from_scm_command', 'remote_update_',
+            'viewer_unlock', 'host_unlock', 'unlock_auth::', 'power::', 'authorize_power', 'after_power_reply', 'more_menu_shows_power'
+          )
+          cargo test --locked -p remote-control --bin remote-control -- @filters --format pretty --color never | Tee-Object -Variable result
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # libtest 过滤条件失效时仍返回成功，逐组确认实际有测试通过。
+          foreach ($pattern in $filters) {
+            if (-not ($result -like "test *$pattern* ... ok")) { throw "Missing RC Plus tests: $pattern" }
+          }
 
       - name: Test display fallback without hardware
         shell: pwsh
