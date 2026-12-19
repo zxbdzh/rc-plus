@@ -5,13 +5,15 @@ use zeroize::Zeroizing;
 
 use super::credentials::{Credentials, entry_name};
 
-pub(super) struct Offer {
+#[derive(Clone)]
+pub(crate) struct Offer {
     pub nonce: Vec<u8>,
     pub recipient: Vec<u8>,
     pub account: Vec<u8>,
     pub binding: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub(super) struct ValidatedOffer {
     peer: EndpointId,
     offer: Offer,
@@ -41,6 +43,9 @@ pub(super) fn validate_offer(
 }
 
 impl ValidatedOffer {
+    pub(super) fn has_stored_password(&self, credentials: &impl Credentials) -> Result<bool> {
+        credentials.contains(&self.credential_name())
+    }
     pub(super) fn stored_password(
         &self,
         credentials: &impl Credentials,

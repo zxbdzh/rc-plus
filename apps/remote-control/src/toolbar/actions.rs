@@ -746,7 +746,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             st.more_guide = false;
             window::request_game_mouse(); // menu start runs after this no-activate popup closes
         }
-        MonAction::MorePower(_) => {
+        MonAction::MorePower(_) | MonAction::MoreUnlock => {
             st.more_menu = false;
             st.more_guide = false;
         }
@@ -1114,6 +1114,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_APP_UPDATE => {
                 changed();
+                if let Some(message) = crate::viewer_unlock::take_notice() {
+                    let owner = HWND(window::this_window() as *mut _);
+                    window::release_mouse_capture();
+                    let _ = MessageBoxW(Some(owner), &HSTRING::from(message),
+                        &HSTRING::from(tr("解锁", "Unlock")), MB_OK | MB_ICONINFORMATION);
+                }
                 if let Some(reason) = power::take_denial() {
                     let owner = HWND(window::this_window() as *mut _);
                     window::release_mouse_capture();
@@ -1382,6 +1388,7 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     changed();
                 } else if let Some(action) = mon {
                     let power_action = match &action { MonAction::MorePower(action) => Some(*action), _ => None };
+                    let unlock = action == MonAction::MoreUnlock;
                     if let Some(index) = with(|s| run_mon_action(s, action)).flatten() {
                         window::select_monitor_index(index);
                         if !window::detached() {
@@ -1389,6 +1396,10 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         }
                     }
                     changed();
+                    if unlock {
+                        window::release_mouse_capture();
+                        crate::viewer_unlock::start();
+                    }
                     if let Some(action) = power_action {
                         let owner = HWND(window::this_window() as *mut _);
                         window::release_mouse_capture();

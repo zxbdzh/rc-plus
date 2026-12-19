@@ -55,6 +55,7 @@ pub(super) fn spawn_ctrl_read(
     pause_route: Option<(Endpoint, Connection)>,
     input: bool,
     power: Arc<power::PowerConnection>,
+    unlock: Arc<crate::viewer_unlock::UnlockConnection>,
 ) -> (AbortHandle, Arc<AtomicBool>, Arc<Mutex<DpiRestore>>) {
     let device = input.then(crate::quality::current_device_id).flatten();
     let dpi = Arc::new(Mutex::new(DpiRestore { device, seen: HashSet::new(), early: Some(Vec::new()) }));
@@ -85,6 +86,7 @@ pub(super) fn spawn_ctrl_read(
                 Msg::LockKeysReady => ack.store(true, Ordering::Release),
                 Msg::Info { width, height, encoder, streaming: s } => {
                     power.info(input && s.power_supported, &mut power_caps_sent);
+                    unlock.info(s.unlock_supported);
                     HOST_POPOUTS.store(s.detached_display_supported, Ordering::Release);
                     HOST_PRIVATE_SWITCH.store(s.private_primary_switch, Ordering::Release);
                     log!(
@@ -97,6 +99,8 @@ pub(super) fn spawn_ctrl_read(
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
                 Msg::PowerReply { request_id, accepted, reason } => power.reply(request_id, accepted, reason),
+                Msg::UnlockOffer { nonce, recipient, account, binding } => unlock.offer(crate::viewer_unlock::Offer { nonce, recipient, account, binding }),
+                Msg::UnlockResult { nonce, status } => unlock.result(nonce, status),
                 Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),
                 Msg::Waiting => {
                     sh.waiting.store(true, Ordering::SeqCst);
@@ -127,6 +131,7 @@ pub(super) fn spawn_ctrl_read(
                 }
                 Msg::Hint { what } => {
                     log!("host hint: {}", hint_text(what).map_or("picture back", |t| t.0));
+                    unlock.hint(what == crate::proto::HINT_LOCKED);
                     sh.hint.store(what, Ordering::SeqCst);
                     window::set_no_display(what == crate::proto::HINT_NO_DISPLAY);
                 }
@@ -134,7 +139,10 @@ pub(super) fn spawn_ctrl_read(
                     sh.input_rtt.lock().unwrap().push(now_us().saturating_sub(t_us) as f64 / 1000.0)
                 }
                 Msg::ProbeReply { x, y } => sh.probe.lock().unwrap().push((x, y)),
-                Msg::Desktop { name } => log!("host desktop: {name}"),
+                Msg::Desktop { name } => {
+                    unlock.locked(name == "Winlogon");
+                    log!("host desktop: {name}");
+                }
                 Msg::Monitors { list, current } => {
                     // Legacy hosts can still send a transitional roster. Ignore it
                     // before changing the menu, saving preferences, or closing a pop-out.
@@ -250,6 +258,7 @@ pub(super) fn spawn_ctrl_read(
             }
         }
         power.stream_ended();
+        unlock.stream_ended();
     })
     .abort_handle();
     (task, lock_keys, dpi)

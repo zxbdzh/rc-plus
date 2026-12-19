@@ -408,6 +408,7 @@ pub(super) enum MonAction {
     MoreGameMouse,
     MoreSendSas,
     MorePower(crate::view::power::PowerAction),
+    MoreUnlock,
     MoreTerminal,
     MoreOpenGuide,
     MoreBackFromGuide,
@@ -494,6 +495,7 @@ pub(super) struct Look {
     /// The host is a Mac: its own menus (`mac_host`).
     pub(super) host_mac: bool,
     pub(super) power_supported: bool,
+    pub(super) unlock_available: bool,
 }
 
 pub(super) fn look() -> Look {
@@ -536,6 +538,7 @@ pub(super) fn look() -> Look {
         audio_mute_host: audio::config::host_muted(),
         host_mac: quality::host_mac(),
         power_supported: crate::view::power::is_supported(),
+        unlock_available: crate::viewer_unlock::is_available(),
     }
 }
 

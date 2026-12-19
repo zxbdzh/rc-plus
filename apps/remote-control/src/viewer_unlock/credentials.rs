@@ -16,6 +16,7 @@ pub(super) fn entry_name(peer: iroh::EndpointId, account: &[u8]) -> String {
 
 pub(super) trait Credentials {
     fn read(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>>;
+    fn contains(&self, name: &str) -> Result<bool> { Ok(self.read(name)?.is_some()) }
     /// Replace exactly this peer/account entry, never another account's entry.
     fn write(&self, name: &str, secret: &[u8]) -> Result<()>;
     /// Deleting an already absent entry succeeds. Backend errors are not absence.
@@ -69,6 +70,15 @@ mod win {
     }
 
     impl Credentials for SystemCredentials {
+        fn contains(&self, name: &str) -> Result<bool> {
+            let mut raw = std::ptr::null_mut();
+            let target = target(name);
+            match unsafe { CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &mut raw) } {
+                Ok(()) => { unsafe { CredFree(raw.cast()) }; Ok(true) }
+                Err(err) if err.code() == ERROR_NOT_FOUND.to_hresult() => Ok(false),
+                Err(err) => Err(err.into()),
+            }
+        }
         fn read(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
             let mut raw = std::ptr::null_mut();
             let target = target(name);
