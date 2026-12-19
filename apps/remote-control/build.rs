@@ -37,6 +37,14 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-env-changed=RC_BUILD_VERSION");
+    println!("cargo:rerun-if-env-changed=RC_PLUS_LOGON_DLL");
+    println!("cargo:rustc-check-cfg=cfg(plus_bundled_logon)");
+    if os == "windows" && let Some(dll) = std::env::var_os("RC_PLUS_LOGON_DLL") {
+        let dll = std::path::PathBuf::from(dll);
+        assert!(dll.is_absolute() && dll.is_file() && std::env::var_os("RC_LOGON_DLL_SHA256").is_some());
+        println!("cargo:rerun-if-changed={}", dll.display());
+        println!("cargo:rustc-cfg=plus_bundled_logon");
+    }
     let version = std::env::var("RC_BUILD_VERSION")
         .ok()
         .map(|s| s.trim().trim_start_matches('v').to_string())

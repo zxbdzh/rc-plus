@@ -200,6 +200,13 @@ fn create_locked(path: &Path, sa: &SECURITY_ATTRIBUTES) -> Result<Owned<HANDLE>>
 }
 
 fn stage_dll(exe: &Path, dest: &Path) -> Result<()> {
+    // 自用版更新只有一个已验签的 EXE，内嵌同一构建的 DLL，不依赖旁边的旧文件。
+    #[cfg(plus_bundled_logon)]
+    let bytes = {
+        let _ = exe;
+        &include_bytes!(env!("RC_PLUS_LOGON_DLL"))[..]
+    };
+    #[cfg(not(plus_bundled_logon))]
     let bytes = fs::read(exe.with_file_name(DLL))
         .context("read rc_logon.dll beside the service executable")?;
     if let Some(pin) = option_env!("RC_LOGON_DLL_SHA256") {
@@ -298,6 +305,19 @@ pub(crate) fn installed() -> bool {
             .and_then(|k| k.text(""))
             .is_ok_and(|v| path.to_str() == Some(&v))
         && verify_path(&path, false).is_ok()
+}
+
+#[cfg(plus_bundled_logon)]
+pub(crate) fn refresh_installed() -> Result<()> {
+    // 仅刷新已注册的自用组件；升级不代替用户安装或授权解锁。
+    if installed() {
+        let dest = installed_path()?;
+        let bytes = fs::read(&dest)?;
+        if bytes.as_slice() != &include_bytes!(env!("RC_PLUS_LOGON_DLL"))[..] {
+            stage_dll(&std::env::current_exe()?, &dest)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn unregister() -> Result<()> {

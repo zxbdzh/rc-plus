@@ -8,7 +8,7 @@ plugins {
 }
 
 val signingProps = Properties().apply {
-    val homeCfg = file("${System.getProperty("user.home")}/.config/remote-control/android-signing.properties")
+    val homeCfg = file("${System.getProperty("user.home")}/.config/rc-plus/android-signing.properties")
     if (homeCfg.isFile) {
         FileInputStream(homeCfg).use { load(it) }
     }

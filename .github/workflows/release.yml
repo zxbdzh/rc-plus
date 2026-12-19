@@ -9,6 +9,7 @@ on:
       - "macos-v*"
       - "linux-v*"
       - "ios-v*"
+      - "plus-v*"
   workflow_dispatch:
     inputs:
       tag:
@@ -30,11 +31,16 @@ on:
           - ios
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 jobs:
   plan:
+    # 自用发布默认关闭；不能用手工输入的 tag 或上游标签绕过开关。
+    if: >-
+      (github.repository == 'zxbdzh/rc-plus' && vars.RC_PLUS_RELEASE_ENABLED == 'true'
+       && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/plus-v') && !github.event.deleted)
+      || (github.repository != 'zxbdzh/rc-plus' && !startsWith(github.ref, 'refs/tags/plus-v'))
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.detect.outputs.tag }}
@@ -45,14 +51,34 @@ jobs:
       build_linux: ${{ steps.detect.outputs.build_linux }}
       build_ios: ${{ steps.detect.outputs.build_ios }}
     steps:
+      - uses: actions/checkout@v4
+        if: github.repository == 'zxbdzh/rc-plus'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - id: detect
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          PUBLIC_KEY: ${{ vars.RC_PLUS_UPDATE_PUBLIC_KEY }}
+          APK_CERT: ${{ vars.RC_PLUS_APK_CERT_SHA256 }}
         shell: bash
         run: |
           TAG=""
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
-          elif [[ -n "${{ inputs.tag }}" ]]; then
-            TAG="${{ inputs.tag }}"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          fi
+          if [[ "$GITHUB_REPOSITORY" == zxbdzh/rc-plus ]]; then
+            [[ "$TAG" =~ ^plus-v[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]{0,2}$ ]]
+            [[ "$PUBLIC_KEY" =~ ^[a-f0-9]{64}$ && "$APK_CERT" =~ ^[a-f0-9]{64}$ ]]
+            [[ "$(git rev-parse origin/main)" == "$(git rev-parse HEAD)" ]]
+            node .github/scripts/test-plus-release.mjs
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "version=${TAG#plus-v}" >> "$GITHUB_OUTPUT"
+            echo 'build_windows=true' >> "$GITHUB_OUTPUT"
+            echo 'build_android=true' >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
           # Strip pc- / android- / macos- / linux- / ios- / v prefix so build scripts receive pure semver
@@ -135,6 +161,12 @@ jobs:
 
       - name: Test Windows updater
         run: cargo test --locked -p remote-control --bin remote-control update::tests
+      - name: Test RC Plus compatibility
+        if: github.repository == 'zxbdzh/rc-plus'
+        run: |
+          cargo test --locked -p rc-proto -p rc-unlock -p rc-viewer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p remote-control --bin remote-control -- plus_ viewer_unlock host_unlock power::
 
       - name: Test display fallback without hardware
         shell: pwsh
@@ -159,12 +191,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath target/release/rc_logon.dll).Hash
           "RC_LOGON_DLL_SHA256=$hash" >> $env:GITHUB_ENV
+          if ($env:GITHUB_REPOSITORY -eq 'zxbdzh/rc-plus') {
+            "RC_PLUS_LOGON_DLL=$((Resolve-Path target/release/rc_logon.dll).Path)" >> $env:GITHUB_ENV
+          }
 
       - name: Build remote-control.exe
         env:
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          RC_PLUS_UPDATE_PUBLIC_KEY: ${{ vars.RC_PLUS_UPDATE_PUBLIC_KEY }}
         run: cargo build --release --locked -p remote-control
 
+      - name: Check RC Plus executable version before upload
+        if: github.repository == 'zxbdzh/rc-plus'
+        env:
+          EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
+        shell: pwsh
+        run: |
+          $v = (Get-Item target/release/remote-control.exe).VersionInfo.ProductVersion
+          if ($v -ne $env:EXPECTED_VERSION) { throw "Wrong RC Plus version: $v" }
       # While waiting for SignPath's production certificate (Release certificate 2026),
       # only run test-signing on untagged dry-runs so tagged releases stay cleanly unsigned.
       - name: Upload unsigned remote-control.exe
@@ -270,6 +314,7 @@ jobs:
         run: gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
 
       - name: Build remote-control.apk
+        if: github.repository != 'zxbdzh/rc-plus'
         env:
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
@@ -285,6 +330,15 @@ jobs:
           mkdir -p dist
           cp apps/rc-android/app/build/outputs/apk/release/remote-control-release.apk dist/remote-control.apk
 
+      # 不把自用签名材料交给每日合入的 Gradle 脚本。独立作业只签已测试的产物。
+      - name: Build unsigned RC Plus APK
+        if: github.repository == 'zxbdzh/rc-plus'
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          gradle --no-daemon -p apps/rc-android :app:assembleRelease
+          mkdir -p dist
+          cp apps/rc-android/app/build/outputs/apk/release/remote-control-release-unsigned.apk dist/remote-control.apk
       - uses: actions/upload-artifact@v4
         with:
           name: remote-control-android-arm64
@@ -554,10 +608,83 @@ jobs:
           path: apps/rc-ios/build/remote-control-ios-unsigned.ipa
           if-no-files-found: error
 
+  publish-plus:
+    if: github.repository == 'zxbdzh/rc-plus' && vars.RC_PLUS_RELEASE_ENABLED == 'true'
+    needs: [plan, windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    concurrency: rc-plus-publish
+    environment: rc-plus-release
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: remote-control-windows-x86_64
+          path: release-dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: remote-control-android-arm64
+          path: unsigned
+      - name: Sign APK and check package, version and pinned certificate
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.RC_PLUS_ANDROID_KEYSTORE_B64 }}
+          STORE_PASS: ${{ secrets.RC_PLUS_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RC_PLUS_ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.RC_PLUS_ANDROID_KEY_PASSWORD }}
+          EXPECT_CERT: ${{ vars.RC_PLUS_APK_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          apk=release-dist/remote-control.apk
+          ks="$RUNNER_TEMP/rc-plus.jks"
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$ks"
+          "$tools/apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$apk" unsigned/remote-control.apk
+          cert=$("$tools/apksigner" verify --print-certs "$apk" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}')
+          [[ "$cert" == "$EXPECT_CERT" ]]
+          analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+          [[ "$("$analyzer" manifest application-id "$apk")" == com.rc.android.plus ]]
+          [[ "$("$analyzer" manifest version-name "$apk")" == "$VERSION" ]]
+          code=$("$analyzer" manifest version-code "$apk")
+          [[ "$code" =~ ^[0-9]+$ ]]
+          echo "RC_PLUS_APK_CODE=$code" >> "$GITHUB_ENV"
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/librc_android.so'
+      - name: Sign RC Plus manifest
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+          EXE_PATH: release-dist/remote-control.exe
+          APK_PATH: release-dist/remote-control.apk
+          OUT_MANIFEST: release-dist/latest.json
+          RC_PLUS_UPDATE_PUBLIC_KEY: ${{ vars.RC_PLUS_UPDATE_PUBLIC_KEY }}
+          UPDATE_SIGNING_KEY: ${{ secrets.RC_PLUS_UPDATE_SIGNING_KEY }}
+        run: |
+          test -s release-dist/rc_logon.dll
+          node .github/scripts/publish-release.mjs --manifest
+          jq -er '.notes' release-dist/latest.json > release-notes.md
+      - name: Publish only the current main after both builds pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$(git rev-parse HEAD)" ]]
+          gh release create "$TAG" --verify-tag --latest --title "RC Plus $VERSION" --notes-file release-notes.md \
+            release-dist/{remote-control.exe,rc_logon.dll,remote-control.apk,latest.json}
   publish:
+    permissions:
+      contents: write
+      actions: read
     needs: [plan, windows, android, macos, linux, linux-smoke, ios]
     if: >-
       always()
+      && github.repository != 'zxbdzh/rc-plus'
       && needs.plan.outputs.tag != ''
       && needs.plan.result == 'success'
       && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
