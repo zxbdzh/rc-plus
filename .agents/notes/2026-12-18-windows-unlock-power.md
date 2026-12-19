@@ -1,6 +1,6 @@
 # Windows 锁屏免密解锁 + 远程关机/重启 — 需求设计
 
-日期：2026-12-18　状态：需求已确认，未实现
+日期：2026-12-18　状态：已实现；自动解锁需本机授权，真机冒烟未做，见 §14。
 依据：五轮需求访谈结论 + 对 `remote-control` 与 `F:\github\crossdesk` 的只读侦察。
 
 ## 1. 目标
@@ -13,7 +13,7 @@
 
 - Windows 被控端：锁屏免密解锁（账号密码）、关机、重启。
 - 主控端：桌面（Windows / macOS / Linux）+ Android。
-- 解锁授权：被控端设备卡片上的独立「允许解锁」开关。
+- 解锁授权：被控端全局授权位（默认关），开启需在受控电脑本机完成管理员确认与 Windows Hello。
 - 电源授权：被控端全局电源开关（默认关）+ 仅「我的电脑」设备 + 主控端二次确认。
 
 **不做**
@@ -37,7 +37,7 @@
 | 会话绑定 | iroh `Connection::export_keying_material` | 只有这条连接双方能算出同一段密钥，重连、换连接、旧会话重放全部失效；API 现成 |
 | offer 身份签名 | 不做 | 连接已由 iroh 双向认证，会话绑定已证明消息来自这条连接；协议层不留签名字段（`crates/rc-proto` 已按此落地） |
 | 授权 | 解锁：设备级独立开关；电源：全局开关 + 白名单 + 主控确认 | 解锁与电源风险不同，分开授权；避免开了一个就拿到全部 |
-| 绑定方式 | 设备卡片开关，但授权位存 SYSTEM 拥有的权威存储（HKLM 或 `%ProgramData%`，ACL 限 SYSTEM + Administrators），只能经 UAC 提权路径修改 | 锁屏时本机弹窗没人看得见；用户态 store 与大厅 IPC 可被远程注入键鼠、或有终端权限的对端改写，授权位必须放在提权边界之后；服务每次判断现读权威值 |
+| 绑定方式 | 全局授权位存 `HKLM\SOFTWARE\RemoteControlUnlock`（SYSTEM + Administrators 可写、Users 只读），只能由提权进程在通过本机 Windows Hello 后写入 | 用户态 store 与大厅 IPC 可被远程注入键鼠或有终端权限的对端改写；`runas` 提权能点 UAC，不算本地授权的证明；本机 PIN 与生物特征远程拿不到。服务每次判断现读权威值，读失败即关闭。剩余边界：能提权到管理员的对端可直接改注册表 |
 | 记住密码 | 主控端记住，每次解锁先过本机验证 | 手机丢失不会直接等于被控端桌面失守 |
 | 失败处理 | 提示原因 + 删除已存密码 + 保留远端键鼠手动重试 | 密码变更后不会反复失败 |
 | 关机执行 | 服务 SYSTEM helper 调 `InitiateSystemShutdownExW` | 不强制、不提权，锁屏时也可用；以用户身份走 `ExitWindowsEx` 会被组策略/UAC 拦 |
@@ -46,7 +46,7 @@
 
 ## 4. 术语
 
-- **解锁授权位**：设备卡片上独立于「我的电脑」的布尔位，表示这台主控设备可以解锁本机。
+- **解锁授权位**：机器级布尔位（`HKLM\SOFTWARE\RemoteControlUnlock\Enabled`），表示允许可控制本机的设备在锁屏时解锁；开启需本机 Windows Hello。
 - **会话绑定**：由当前 QUIC 连接导出的 32 字节密钥材料，只在这条连接的双方可算。
 - **密码信封**：主控端用一次性 X25519 公钥（HPKE：X25519 + HKDF-SHA256 + AES-128-GCM）封装的密码密文，`info` 与 AAD 都含会话绑定。
 - **offer / submit / result**：被控端发起挑战、主控端提交密文、被控端回执的三段握手。
@@ -81,8 +81,8 @@
 | 平台 | 方式 |
 |---|---|
 | Windows 桌面 | Windows Hello（`UserConsentVerifier`） |
-| macOS 桌面 | Touch ID（`LocalAuthentication`） |
-| Linux 桌面 | 降级为应用内二次确认，界面标明安全性较低 |
+| macOS 桌面 | 未接入：本轮不声明解锁能力，被控端不发 offer（待接 `LocalAuthentication` 或应用内确认） |
+| Linux 桌面 | 未接入，同 macOS |
 | Android | `BiometricPrompt` |
 
 ## 8. 协议改动（`crates/rc-proto/src/proto.rs`）
@@ -103,10 +103,11 @@
 | `apps/remote-control/src/reg.rs` | 可能需要补 `set_string`（写 CLSID 默认值） |
 | `apps/remote-control/src/host.rs` | 新消息分支 + `host_message_allowed` 闸门（默认拒绝、只读拒绝） |
 | `apps/remote-control/src/power.rs` | `InitiateSystemShutdownExW`（SYSTEM helper，`SeShutdownPrivilege`） |
-| `apps/remote-control/src/store.rs` | `Device` 增加解锁授权位；全局电源开关 |
+| `apps/remote-control/src/store.rs` | 全局电源开关（解锁授权位不进用户态 store） |
+| `apps/remote-control/src/unlock_auth.rs`（新建） | 授权位权威存储；命令 `unlock-auth on|off`；提权进程内的 Windows Hello 校验 |
 | `apps/remote-control/src/toolbar/` | 「更多」菜单新增关机/重启；菜单项存在性断言同步 `toolbar/tests.rs` |
 | `crates/rc-viewer`、`crates/rc-mobile`、`crates/rc-android` | 能力位声明、消息发送封装、JNI 接口 |
-| 主控端凭据存储（新建） | 桌面：Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service；Android：Keystore + `EncryptedSharedPreferences` |
+| `apps/remote-control/src/viewer_unlock/`（新建） | 桌面主控端：凭据存储（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service）、offer 校验、封装、能力声明、本机验证；Android 在 `apps/rc-android`（Keystore + `EncryptedSharedPreferences`） |
 
 ## 10. 测试要点
 
@@ -134,3 +135,16 @@
 
 - 关机/重启：约半天（含授权、回执、通知、测试）。
 - 锁屏解锁：约 2-3 天（含 CP DLL、协议、凭据存储、三端 UI、人工冒烟）。
+
+## 14. 实现状态（2026-12-18）
+
+已合入 main：
+- 协议与 `rc-unlock`（一次性 HPKE 信封、会话绑定）、`rc-viewer` 能力协商。
+- 被控端：`rc-logon`（Credential Provider + SYSTEM 共享内存交接）、受保护目录安装、一次性挑战与绑定校验、授权位（`unlock_auth`）。
+- 远程电源：Windows 服务关机/重启、默认关闭的全局开关、「我的设备」限制、回执先于执行并复核。
+- 主控端：Android（Keystore + `EncryptedSharedPreferences`、生物识别、二次确认）；Windows 桌面（凭据管理器、Windows Hello、菜单入口）。
+- macOS / Linux 桌面主控端：本轮不声明解锁能力。
+
+未验证（需人工冒烟）：
+- 真实关机 / 重启；Credential Provider 与共享内存；Windows Hello 开启授权与解锁；Android 真机；macOS 主控端电源确认框（未编译）。
+- 本机无 `cargo-ndk`，Android 的 `librc_android.so` 未产出，JNI 未在 Android 目标上编译。
