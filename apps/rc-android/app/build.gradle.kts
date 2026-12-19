@@ -140,6 +140,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.10.0")
+    // MainActivity 需要 Activity Result 回调，不能沿用 biometric 传入的 Fragment 1.2.5。
+    implementation("androidx.fragment:fragment:1.7.1")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.security:security-crypto:1.1.0")
 
