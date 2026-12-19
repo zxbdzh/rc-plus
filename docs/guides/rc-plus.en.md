@@ -33,6 +33,17 @@ RC Plus is an unofficial fork for Windows x64 and Android arm64. Use the [latest
 
 The protected backup in `%ProgramFiles%\Remote Control\before-plus-<timestamp>` holds the original program, device identity and any existing `devices.txt` and `settings.txt`. The backed-up `device.key` corresponds to the actual service key, whose original filename may differ. **Never upload, share or start a second node from this backup.**
 
+<a id="windows-remote-actions"></a>
+
+## Windows: shut down, restart and unlock
+
+If A controls B, **B decides what A can do**. The Auto-accept switch for B on A applies to connections from B to A, not the other way around.
+
+- **Shut down and restart:** B must be running the RC Plus background service, allow remote shutdown and restart, and list A under **My Devices**. A needs a session with control permission. Power actions do not require Windows Hello.
+- **Where to find them:** On `1.3.6-2`, right-click a saved Windows RC Plus device or open its **···** menu; `1.3.6-1` only offered them under **··· More** in the remote desktop toolbar. Wait for an offline or connecting device to be ready. Selecting an action opens or reuses a session. Verify B's name there before confirming. **No** is the default; select it to check the UI without sending a power request.
+- **Remote unlock:** B needs the background service and sign-in component. Enable **Allow Remote Unlock** locally on B with administrator approval and Windows Hello. A Windows controller also needs a working Hello method. This unlocks an existing signed-in session, not the first sign-in after boot. Turning off remote unlock does not require Hello.
+- **If the switch turns back off:** The updated settings page keeps the reason below the switch. If no Hello method is available or set up, check **Windows Settings → Accounts → Sign-in options → PIN (Windows Hello)** on the PC reporting the error. If policy disables Hello, contact your administrator. Cancelling administrator approval and cancelling Hello are reported separately.
+
 ## Android: keep the old app and pair again
 
 Export the desired keymap share codes first. Install `remote-control.apk` from RC Plus releases on Android 10+ arm64. The separate `com.rc.android.plus` package neither overwrites the old app nor imports private app data. Configure relays, pair again, import the keymaps and test a connection before deciding whether to keep the old app. Future upgrades require the same RC Plus signing identity.

@@ -896,6 +896,66 @@ pub(super) fn mobile_uncontrollable_msg(form: u8) -> &'static str {
     }
 }
 
+#[cfg(windows)]
+fn power_menu(ui: &mut egui::Ui, online: bool, session: Option<SessionState>) -> Option<crate::view::power::PowerAction> {
+    use crate::view::power::PowerAction::*;
+    let (enabled, hint) = match session {
+        Some(SessionState::Connected) => (true, tr("会话内确认", "Confirm in session")),
+        Some(_) => (false, tr("等待连接恢复", "Not ready")),
+        None if online => (true, tr("连入后确认", "After connecting")),
+        None => (false, tr("设备未在线", "Offline")),
+    };
+    let mut choice = None;
+    for (action, icon) in [(Shutdown, ic::POWER), (Restart, ic::REFRESH)] {
+        if menu_item_enabled(ui, Some(icon), action.label(), Some(hint), false, false, enabled).clicked() {
+            choice = Some(action);
+        }
+    }
+    choice
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn lobby_power_menu_clicks_require_an_online_device_or_connected_session() {
+    use crate::view::power::PowerAction::{Restart, Shutdown};
+    use egui::{Event, PointerButton};
+    // Exercise the actual rows without opening a session or triggering a real action.
+    for (online, state, enabled) in [
+        (true, None, true), (false, None, false),
+        (true, Some(SessionState::Connected), true), (false, Some(SessionState::Connected), true),
+        (true, Some(SessionState::Connecting), false), (true, Some(SessionState::Waiting), false),
+        (true, Some(SessionState::Paused), false),
+    ] {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let frame = |events| {
+            let mut choice = None;
+            let output = ctx.run_ui(egui::RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720.0, 496.0))),
+                ..Default::default()
+            }, |ui| {
+                ui.set_width(MENU_WIDTH);
+                choice = power_menu(ui, online, state);
+            });
+            (output, choice)
+        };
+        let (output, _) = frame(vec![]);
+        for action in [Shutdown, Restart] {
+            let pos = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == action.label() => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            }).unwrap();
+            assert_eq!(frame(vec![Event::PointerMoved(pos)]).1, None);
+            for pressed in [true, false] {
+                let (_, picked) = frame(vec![Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+                assert_eq!(picked, (enabled && !pressed).then_some(action), "{state:?}, online={online}");
+            }
+        }
+    }
+}
 
 impl App {
     pub(super) fn devices(&mut self, ui: &mut egui::Ui, snap: &Snap) {
@@ -2093,7 +2153,7 @@ impl App {
 
         if card.clicked() {
             match tap {
-                Tap::Control => self.b.control(d.id, &d.name),
+                Tap::Control => self.b.control(d.id, &d.name, None),
                 Tap::Why => self.why = if self.why == Some(d.id) { None } else { Some(d.id) },
                 Tap::Phone => self.toast(Tone::Info, mobile_uncontrollable_msg(d.form)),
                 Tap::Offline => {
@@ -2143,18 +2203,18 @@ impl App {
             egui::Popup::menu(&more).align(RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
                 ui.set_width(MENU_WIDTH);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                self.row_menu(ui, d);
+                self.row_menu(ui, d, state);
             });
         }
         egui::Popup::context_menu(&card).show(|ui| {
             ui.set_width(MENU_WIDTH);
             ui.spacing_mut().item_spacing.y = 0.0;
-            self.row_menu(ui, d);
+            self.row_menu(ui, d, state);
         });
     }
 
     /// What 「…」 and a right click on a card offer.
-    pub(super) fn row_menu(&mut self, ui: &mut egui::Ui, d: &Dev) {
+    pub(super) fn row_menu(&mut self, ui: &mut egui::Ui, d: &Dev, _session: Option<SessionState>) {
         let online = matches!(d.status, Status::Online { .. });
         let can_term = !self.host_only && !d.phone;
         if self.b.file_transfer().is_some() {
@@ -2204,7 +2264,7 @@ impl App {
             } else {
                 None
             };
-            if d.can_remote_update() {
+            if d.is_windows_plus() {
                 let job = self.remote_update.upgrade();
                 let updating = job.as_ref().is_some_and(|j| j.targets.contains(&d.id));
                 let title = if updating { tr("升级中…", "Updating…") } else { tr("远程升级", "Remote Update") };
@@ -2212,6 +2272,15 @@ impl App {
                 if menu_item_enabled(ui, Some(ic::REFRESH), title, sub, false, false, online && job.is_none()).clicked() {
                     ui.close();
                     self.trigger_remote_update(ui.ctx(), d.id, d.name.clone());
+                }
+                #[cfg(windows)]
+                if d.ask == Ask::None && !updating {
+                    menu_sep(ui);
+                    if let Some(action) = power_menu(ui, online, _session) {
+                        ui.close();
+                        self.b.control(d.id, &d.name, Some(action));
+                    }
+                    menu_sep(ui);
                 }
             }
             if self.fleet_mode

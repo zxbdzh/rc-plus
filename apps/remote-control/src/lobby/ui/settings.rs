@@ -249,6 +249,39 @@ fn cancel_recording_restores_only_owned_or_edited_boss_key() {
     assert!(recording.restore_boss());
 }
 
+#[cfg(windows)]
+pub(super) fn remote_access_rows(ui: &mut egui::Ui, b: &Backend, snap: &Snap) {
+    let on = snap.service;
+    let title = tr("允许远程关机/重启", "Allow Remote Shutdown and Restart");
+    let mut enabled = snap.allow_remote_power;
+    Item::new(Lead::Icon(ic::BOLT), title).right_width(48.0)
+        .desc(tr("仅允许「我的设备」的主控端操作，需要 Windows 后台服务", "Only My Devices can use remote power. The Windows background service must be running."))
+        .enabled(on)
+        .show(ui, |ui| {
+            if switch(ui, &mut enabled, on, title).changed() {
+                b.act(&format!("set\tremote-power\t{}", enabled as u8));
+            }
+        });
+    let title = tr("允许远程解锁", "Allow Remote Unlock");
+    let mut enabled = snap.allow_remote_unlock;
+    let auth = b.unlock_auth();
+    let ready = auth != backend::UnlockAuth::Busy && (on || enabled);
+    let mut row = Item::new(Lead::Icon(ic::SHIELD), title).enabled(ready).right_width(48.0);
+    row.desc = Some(match auth {
+        backend::UnlockAuth::Busy => (tr("正在等待本机确认…", "Waiting for local confirmation…"), pal().text2),
+        backend::UnlockAuth::Idle if !on && !enabled => (tr("远程解锁需要后台服务和登录组件。请先启动后台服务。",
+            "Remote unlock needs the background service and sign-in component. Start the service first."), pal().text2),
+        backend::UnlockAuth::Failed { requested, reason } if requested != enabled => (reason.message(), pal().danger),
+        _ => (tr("开启需管理员确认和 Windows Hello，关闭无需 Hello。仅用于解锁已登录的会话。",
+            "Enable with administrator approval and Windows Hello. Turning off does not need Hello. Only for signed-in sessions."), pal().text2),
+    });
+    row.show(ui, |ui| {
+        if switch(ui, &mut enabled, ready, title).changed() {
+            b.act(&format!("set\tremote-unlock\t{}", enabled as u8));
+        }
+    });
+}
+
 impl App {
     pub(super) fn settings(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         // The page spaces its parts itself (the demo's margins); put back at the end.
@@ -696,27 +729,7 @@ impl App {
             }
             #[cfg(windows)]
             {
-                let title = tr("允许远程关机/重启", "Allow Remote Shutdown and Restart");
-                let mut enabled = snap.allow_remote_power;
-                Item::new(Lead::Icon(ic::BOLT), title)
-                    .desc(tr("仅允许「我的设备」的主控端操作，需要 Windows 后台服务", "Only My Devices can use remote power. The Windows background service must be running."))
-                    .enabled(on)
-                    .show(ui, |ui| {
-                        if switch(ui, &mut enabled, on, title).changed() {
-                            b.act(&format!("set\tremote-power\t{}", enabled as u8));
-                        }
-                    });
-                let title = tr("允许远程解锁", "Allow Remote Unlock");
-                let mut enabled = snap.allow_remote_unlock;
-                let ready = !b.unlock_auth_busy();
-                Item::new(Lead::Icon(ic::SHIELD), title)
-                    .desc(tr("开启需在本机完成管理员确认与 Windows Hello；关闭无需 Hello，需要 Windows 后台服务与登录组件", "Enabling requires local administrator confirmation and Windows Hello; disabling does not require Hello. Requires the Windows background service and logon component."))
-                    .enabled(ready)
-                    .show(ui, |ui| {
-                        if switch(ui, &mut enabled, ready, title).changed() {
-                            b.act(&format!("set\tremote-unlock\t{}", enabled as u8));
-                        }
-                    });
+                remote_access_rows(ui, &b, snap);
                 let mut v = snap.privacy_overlay;
                 let title = tr(
                     "隐私屏兼容模式（黑屏遮罩）",
@@ -823,7 +836,7 @@ impl App {
             let online_pcs: Vec<_> = snap.devs.iter()
                 .filter(|d| d.listed && !d.phone && matches!(d.status, Status::Online { .. }))
                 .collect();
-            let windows: Vec<_> = online_pcs.iter().filter(|d| d.can_remote_update()).collect();
+            let windows: Vec<_> = online_pcs.iter().filter(|d| d.is_windows_plus()).collect();
             set_head(
                 ui,
                 if cfg!(windows) {

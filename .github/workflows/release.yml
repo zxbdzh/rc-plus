@@ -169,6 +169,7 @@ jobs:
           # 主机端的关机权限和回执测试在 host 模块，单靠 power:: 不会执行它们。
           $filters = @(
             'plus_manifest_sources_', 'plus_downloads_', 'plus_takeover_', 'windows_lobby_update_handoff', 'service_key_from_scm_command', 'remote_update_',
+            'remote_update_and_power_actions_', 'lobby_power_menu_clicks_', 'lobby_power_prompt_targets_', 'unlock_auth_failure_stays_',
             'viewer_unlock', 'host_unlock', 'unlock_auth::', 'power::', 'authorize_power', 'after_power_reply', 'more_menu_shows_power'
           )
           cargo test --locked -p remote-control --bin remote-control -- @filters --format pretty --color never | Tee-Object -Variable result

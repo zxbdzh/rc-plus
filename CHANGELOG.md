@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.6-2
+
+- Windows 大厅：已保存的 Windows RC Plus 设备可以从右键或卡片「···」选择关机、重启。先建立或复用可控会话，再显示目标电脑名并二次确认，默认选「否」。
+- Windows 设置：开启远程解锁前先检查本机 Windows Hello，在开关下方区分未配置、不可用、策略限制、用户取消和管理员确认失败等原因。
+
 ## 1.3.6-1
 
 - RC Plus 首版支持 Windows 10 / 11 x64 和 Android 10+ arm64。Windows 新装运行 remote-control.exe，Android 安装 remote-control.apk。

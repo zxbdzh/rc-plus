@@ -4,7 +4,7 @@ use std::{mem::size_of, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use windows::{
-    Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier},
+    Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability},
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, HLOCAL, LocalFree},
         Security::{
@@ -18,7 +18,7 @@ use windows::{
         System::{
             Registry::*,
             WinRT::{
-                IUserConsentVerifierInterop, RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize,
+                IUserConsentVerifierInterop, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize,
             },
         },
         UI::{
@@ -228,8 +228,96 @@ fn write(on: bool) -> Result<()> {
     Ok(())
 }
 
-fn verified(result: UserConsentVerificationResult) -> bool {
-    result == UserConsentVerificationResult::Verified
+// Both the local helper and its elevated child report only a status code. Never
+// treat a successful availability check as a substitute for local verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub(crate) enum Failure {
+    NoDevice = 20,
+    NotConfigured = 21,
+    Policy = 22,
+    Busy = 23,
+    RetryLimit = 24,
+    HelloCancelled = 25,
+    HelloFailed = 26,
+    AdminCancelled = 27,
+    AdminFailed = 28,
+    Logon = 29,
+    Save = 30,
+    Helper = 31,
+}
+
+impl Failure {
+    pub(crate) fn check_exit(code: Option<i32>) -> Result<(), Self> {
+        let Some(code) = code else { return Err(Self::Helper) };
+        if code == 0 { return Ok(()); }
+        let known = [Self::NoDevice, Self::NotConfigured, Self::Policy, Self::Busy,
+            Self::RetryLimit, Self::HelloCancelled, Self::HelloFailed, Self::AdminCancelled,
+            Self::AdminFailed, Self::Logon, Self::Save];
+        Err(known.into_iter().find(|failure| *failure as i32 == code).unwrap_or(Self::Helper))
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        use crate::i18n::tr;
+        match self {
+            Self::NoDevice => tr("本机没有可用的 Windows Hello 验证方式。请在 Windows 设置 → 账户 → 登录选项中检查 PIN。",
+                "No Windows Hello method is available on this PC. Check your PIN in Windows Settings → Accounts → Sign-in options."),
+            Self::NotConfigured => tr("当前账户尚未设置 Windows Hello。请在 Windows 设置 → 账户 → 登录选项中设置 PIN。",
+                "Windows Hello is not set up for this account. Set a PIN in Windows Settings → Accounts → Sign-in options."),
+            Self::Policy => tr("系统策略已禁用 Windows Hello，请联系管理员。", "Windows Hello is disabled by policy. Contact your administrator."),
+            Self::Busy => tr("Windows Hello 正忙，等其他验证结束后重试。", "Windows Hello is busy. Finish any other verification and try again."),
+            Self::RetryLimit => tr("Windows Hello 验证次数已达上限，请稍后重试。", "Windows Hello retry limit reached. Try again later."),
+            Self::HelloCancelled => tr("已取消 Windows Hello 验证。", "Windows Hello verification was cancelled."),
+            Self::HelloFailed => tr("Windows Hello 验证未完成，请检查本机登录选项后重试。", "Windows Hello did not complete. Check your sign-in options and try again."),
+            Self::AdminCancelled => tr("已取消管理员确认。", "Administrator approval was cancelled."),
+            Self::AdminFailed => tr("管理员确认未完成，请检查本机管理员权限。", "Administrator approval failed. Check administrator access on this PC."),
+            Self::Logon => tr("登录组件安装失败，请从后台服务使用的 RC Plus 程序重试。", "Sign-in component installation failed. Retry from the RC Plus app used by the service."),
+            Self::Save => tr("远程解锁设置保存失败，请检查本机权限。", "Could not save the remote unlock setting. Check local permissions."),
+            Self::Helper => tr("远程解锁授权程序未正常完成，请重试。", "The remote unlock helper did not finish successfully. Try again."),
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}: {}", self.message())
+    }
+}
+
+impl std::error::Error for Failure {}
+
+fn check_availability(status: UserConsentVerifierAvailability) -> Result<(), Failure> {
+    use UserConsentVerifierAvailability as A;
+    match status {
+        A::Available => Ok(()),
+        A::DeviceNotPresent => Err(Failure::NoDevice),
+        A::NotConfiguredForUser => Err(Failure::NotConfigured),
+        A::DisabledByPolicy => Err(Failure::Policy),
+        A::DeviceBusy => Err(Failure::Busy),
+        _ => Err(Failure::HelloFailed),
+    }
+}
+
+fn check_consent(result: UserConsentVerificationResult) -> Result<(), Failure> {
+    use UserConsentVerificationResult as V;
+    match result {
+        V::Verified => Ok(()),
+        V::DeviceNotPresent => Err(Failure::NoDevice),
+        V::NotConfiguredForUser => Err(Failure::NotConfigured),
+        V::DisabledByPolicy => Err(Failure::Policy),
+        V::DeviceBusy => Err(Failure::Busy),
+        V::RetriesExhausted => Err(Failure::RetryLimit),
+        V::Canceled => Err(Failure::HelloCancelled),
+        _ => Err(Failure::HelloFailed),
+    }
+}
+
+// Called on the lobby's worker, never on the UI thread. No prompt or grant here.
+pub(crate) fn preflight() -> Result<(), Failure> {
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| Failure::HelloFailed)?;
+    let status = UserConsentVerifier::CheckAvailabilityAsync().and_then(|op| op.join());
+    unsafe { RoUninitialize(); }
+    check_availability(status.map_err(|_| Failure::HelloFailed)?)
 }
 
 // Preserve the generated async return type without adding a dependency just to name it.
@@ -249,7 +337,7 @@ where
     }
 }
 
-fn hello() -> Result<()> {
+fn hello() -> Result<UserConsentVerificationResult> {
     unsafe {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
     }
@@ -312,12 +400,7 @@ fn hello() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let result = operation.GetResults()?;
-    ensure!(
-        verified(result),
-        "Windows Hello denied remote unlock: {result:?}"
-    );
-    Ok(())
+    Ok(operation.GetResults()?)
 }
 
 fn elevate(on: bool) -> Result<()> {
@@ -341,8 +424,14 @@ fn elevate(on: bool) -> Result<()> {
         ..Default::default()
     };
     unsafe {
-        ShellExecuteExW(&mut info)
-            .context("remote-unlock administrator confirmation failed or was cancelled")?;
+        if let Err(e) = ShellExecuteExW(&mut info) {
+            let failure = if e.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() {
+                Failure::AdminCancelled
+            } else {
+                Failure::AdminFailed
+            };
+            return Err(e).context(failure);
+        }
     }
     let result = (|| -> Result<()> {
         ensure!(
@@ -353,10 +442,7 @@ fn elevate(on: bool) -> Result<()> {
         unsafe {
             GetExitCodeProcess(info.hProcess, &mut code)?;
         }
-        ensure!(
-            code == 0,
-            "remote-unlock authorization failed (exit {code}); Windows Hello must succeed locally"
-        );
+        Failure::check_exit(Some(code as i32))?;
         Ok(())
     })();
     let _ = unsafe { CloseHandle(info.hProcess) };
@@ -396,21 +482,41 @@ fn audit(message: &str, failed: bool) {
     }
 }
 
-pub fn run(on: bool) -> Result<()> {
+fn exit_code(result: &Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => e.downcast_ref::<Failure>().copied().unwrap_or(Failure::Helper) as i32,
+    }
+}
+
+/// Only the lobby worker calls this. The elevated helper still verifies the user itself.
+pub(crate) fn request(on: bool) -> Result<(), Failure> {
+    if on { preflight()?; }
+    let status = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe).args(["unlock-auth", if on { "on" } else { "off" }]).status()
+    }).map_err(|e| {
+        crate::log!("unlock-auth: could not launch helper: {e}");
+        Failure::Helper
+    })?;
+    Failure::check_exit(status.code())
+}
+
+pub fn run(on: bool) -> i32 {
     let result = (|| {
         if !unsafe { IsUserAnAdmin() }.as_bool() {
             return elevate(on);
         }
         if on {
-            hello().context("local Windows Hello confirmation required")?;
+            check_consent(hello().context(Failure::HelloFailed)?)?;
             // 原地接管官方服务不改变登录组件；首次主动授权时才补装。
             #[cfg(all(win_mac_desktop, plus_bundled_logon))]
             if !crate::logon_install::installed() {
-                ensure!(crate::update::service_uses_current_exe(), "run unlock-auth from the installed RC Plus executable");
-                crate::logon_install::register(&crate::install::live_exe()?)?;
+                ensure!(crate::update::service_uses_current_exe(), Failure::Logon);
+                crate::logon_install::register(&crate::install::live_exe().context(Failure::Logon)?)
+                    .context(Failure::Logon)?;
             }
         }
-        write(on)
+        write(on).context(Failure::Save)
     })();
     match &result {
         Ok(()) => audit(
@@ -423,7 +529,7 @@ pub fn run(on: bool) -> Result<()> {
         ),
         Err(e) => audit(&format!("unlock-auth: denied: {e:#}"), true),
     }
-    result
+    exit_code(&result)
 }
 
 #[cfg(test)]
@@ -456,8 +562,52 @@ mod tests {
     #[test]
     fn unlock_hello_only_verified_passes() {
         for value in -1..=7 {
-            assert_eq!(verified(UserConsentVerificationResult(value)), value == 0);
+            assert_eq!(check_consent(UserConsentVerificationResult(value)).is_ok(), value == 0);
         }
+    }
+
+    #[test]
+    fn hello_outcomes_remain_distinct_through_both_helper_exits() {
+        use UserConsentVerificationResult as V;
+        use UserConsentVerifierAvailability as A;
+        assert_eq!(check_availability(A::Available), Ok(()));
+        for (status, expected) in [
+            (A::DeviceNotPresent, Failure::NoDevice),
+            (A::NotConfiguredForUser, Failure::NotConfigured),
+            (A::DisabledByPolicy, Failure::Policy),
+            (A::DeviceBusy, Failure::Busy),
+            (A(42), Failure::HelloFailed),
+        ] {
+            assert_eq!(check_availability(status), Err(expected));
+        }
+        for (status, expected) in [
+            (V::DeviceNotPresent, Failure::NoDevice),
+            (V::NotConfiguredForUser, Failure::NotConfigured),
+            (V::DisabledByPolicy, Failure::Policy),
+            (V::DeviceBusy, Failure::Busy),
+            (V::RetriesExhausted, Failure::RetryLimit),
+            (V::Canceled, Failure::HelloCancelled),
+            (V(42), Failure::HelloFailed),
+        ] {
+            let elevated = check_consent(status).map_err(anyhow::Error::from);
+            let helper = Failure::check_exit(Some(exit_code(&elevated))).map_err(anyhow::Error::from);
+            assert_eq!(Failure::check_exit(Some(exit_code(&helper))), Err(expected));
+        }
+        assert!(Failure::NoDevice.message().contains("PIN"));
+        assert_ne!(Failure::NoDevice.message(), Failure::HelloCancelled.message());
+        assert_ne!(Failure::AdminCancelled.message(), Failure::HelloCancelled.message());
+    }
+
+    #[test]
+    fn helper_exit_never_attributes_other_failures_to_hello() {
+        for failure in [Failure::AdminCancelled, Failure::AdminFailed, Failure::Logon, Failure::Save] {
+            let result = Err(anyhow::anyhow!("underlying error")).context(failure);
+            assert_eq!(Failure::check_exit(Some(exit_code(&result))), Err(failure));
+        }
+        for unknown in [None, Some(1), Some(-1), Some(255)] {
+            assert_eq!(Failure::check_exit(unknown), Err(Failure::Helper));
+        }
+        assert_eq!(Failure::check_exit(Some(exit_code(&Ok(())))), Ok(()));
     }
 
     #[test]

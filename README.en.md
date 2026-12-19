@@ -55,8 +55,10 @@ These layouts are shown in upstream screenshots. See the [Android guide](docs/gu
 
 On the host PC, go to **Settings → Background Service → Install** and approve the administrator prompt. Both options below are off by default. Switching to RC Plus does not turn them on.
 
-- **Allow Remote Unlock**: enable this on the host with administrator approval and Windows Hello. It unlocks an existing signed-in session, not the first sign-in after startup.
-- **Allow Remote Shutdown and Restart**: only controllers in **My Devices** with control permission can use these actions. A confirmation is required. RC Plus cannot turn the PC back on remotely.
+- **Allow Remote Shutdown and Restart**: enable this on the host and check that it lists the controller under **My Devices**. On Windows `1.3.6-2`, pick either action from the device's right-click or **···** menu; `1.3.6-1` only offered them under **··· More** in the remote desktop toolbar. Connect first, then verify the PC name before confirming. RC Plus cannot turn a PC back on remotely.
+- **Allow Remote Unlock**: enable this on the host with administrator approval and Windows Hello. A Windows controller also needs Windows Hello. This unlocks an existing signed-in session, not the first sign-in after startup.
+
+These permissions are independent. **Auto-accept** on the controller governs incoming connections, not outgoing ones. See [where to find these actions and check permissions](docs/guides/rc-plus.en.md#windows-remote-actions).
 
 ## Updates and compatibility
 

@@ -18,6 +18,7 @@ use anyhow::{Context, Result, anyhow};
 use iroh::{EndpointId, SecretKey};
 
 use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, host::HostArgs, install, log, net::{self, PathKind}, node};
+use crate::view::power::PowerAction;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snap {
@@ -167,7 +168,7 @@ pub struct Dev {
 
 impl Dev {
     // The controller's local auto-accept flag describes the opposite direction.
-    pub fn can_remote_update(&self) -> bool {
+    pub fn is_windows_plus(&self) -> bool {
         self.listed && !self.phone && self.platform == rc_proto::proto::PLATFORM_WINDOWS
             && crate::update::is_plus_version(&self.version)
     }
@@ -406,13 +407,32 @@ pub struct SessionInfo {
     pub route: Option<SessionRoute>,
 }
 
+// 只通过该设备的会话子进程私有管道请求弹窗，不在大厅发送电源指令。
+#[cfg(windows)]
+#[derive(Default)]
+struct PowerPrompt {
+    initial: Option<PowerAction>,
+    ready: Option<Arc<std::process::ChildStdin>>,
+}
+
 struct SessionEntry {
     name: String,
     state: SessionState,
     since: Instant,
     route: Option<SessionRoute>,
     child_pid: Option<u32>,
+    #[cfg(windows)]
+    power: PowerPrompt,
     cancelled: bool,
+}
+
+#[cfg(windows)]
+impl SessionEntry {
+    /// Leave the slot empty until the viewer finishes the dialog and signals again.
+    fn take_prompt_pipe(&mut self) -> Option<Arc<std::process::ChildStdin>> {
+        if self.cancelled || self.state != SessionState::Connected { return None; }
+        self.power.ready.take()
+    }
 }
 
 /// A deletion that waits for its toast to go (or for the window/app to close).
@@ -446,6 +466,15 @@ fn queue_file_event(events: &mut Vec<FileUiEvent>, mut event: FileUiEvent) {
     events.push(event);
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum UnlockAuth {
+    #[default]
+    Idle,
+    Busy,
+    Failed { requested: bool, reason: crate::unlock_auth::Failure },
+}
+
 struct Sh {
     key: PathBuf,
     lan: bool,
@@ -471,7 +500,7 @@ struct Sh {
     /// Creating, closing or installing virtual display / driver.
     vdisplay_busy: AtomicBool,
     #[cfg(windows)]
-    unlock_auth_busy: AtomicBool,
+    unlock_auth: Mutex<UnlockAuth>,
     vdisplay_recover_failed: AtomicBool,
     /// The lobby's own messages (sessions, install), not yet shown.
     notes: Mutex<Vec<Note>>,
@@ -544,6 +573,32 @@ impl Sh {
         }
     }
 
+    /// A ready notification is a single invitation to open a dialog, not a permission grant.
+    #[cfg(windows)]
+    fn power_ready(&self, id: EndpointId, pipe: &Arc<std::process::ChildStdin>) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(entry) = sessions.get_mut(&id) else { return };
+        if entry.cancelled { return; }
+        let initial = entry.power.initial.take();
+        if let Some(action) = initial && entry.state == SessionState::Connected {
+            drop(sessions);
+            self.send_power_prompt(pipe, action);
+        } else {
+            entry.power.ready = Some(pipe.clone());
+            drop(sessions);
+            if initial.is_some() {
+                self.note(Tone::Warn, crate::i18n::tr("会话未就绪，未发送电源操作。请在恢复连接后重试。", "Session not ready. Retry after reconnecting."));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn send_power_prompt(&self, mut pipe: &std::process::ChildStdin, action: PowerAction) {
+        if pipe.write_all(&[action.prompt_byte()]).is_err() {
+            self.note(Tone::Warn, crate::i18n::tr("会话已断开，未发送电源操作", "Disconnected. No power request was sent."));
+        }
+    }
+
     fn note(&self, tone: Tone, text: impl Into<String>) {
         let text = text.into();
         log!("lobby: {text}");
@@ -577,6 +632,9 @@ impl Sh {
         match &*self.mode.lock().unwrap() {
             Mode::Local(_, handle) => Some(handle.clone()),
             Mode::Remote(handle) if supported => Some(handle.clone()),
+            // Offline UI fixtures can render the full menu without connecting to a service.
+            #[cfg(all(test, windows))]
+            Mode::Off if supported && self.key.as_os_str().is_empty() => Some(FileTransferHandle::channel().0),
             _ => None,
         }
     }
@@ -881,7 +939,7 @@ impl Sh {
 }
 
 impl Backend {
-    pub fn start(key: PathBuf, view_args: Vec<String>, lan: bool, visible: bool, own_node: bool) -> Result<Backend> {
+    fn init(key: PathBuf, view_args: Vec<String>, lan: bool, visible: bool, own_node: bool) -> Result<Arc<Sh>> {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let sh = Arc::new(Sh {
             key,
@@ -902,7 +960,7 @@ impl Backend {
             busy: Mutex::default(),
             vdisplay_busy: AtomicBool::new(false),
             #[cfg(windows)]
-            unlock_auth_busy: AtomicBool::new(false),
+            unlock_auth: Mutex::default(),
             vdisplay_recover_failed: AtomicBool::new(false),
             notes: Mutex::default(),
             job: Mutex::default(),
@@ -914,6 +972,24 @@ impl Backend {
             visible: visible.into(),
             shown: Default::default(),
         });
+        Ok(sh)
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn for_device(dev: Dev) -> Backend {
+        // 只构造快照，不启动节点、会话或本机服务。
+        let sh = Self::init(PathBuf::new(), vec![], false, true, false).unwrap();
+        *sh.trouble.lock().unwrap() = None;
+        sh.service_installed.store(true, Ordering::Relaxed);
+        *sh.snap.lock().unwrap() = Snap {
+            devs: vec![dev], name: "RC-Local".into(), me: "test".into(),
+            service: true, files_supported: true, hide_trans_tip: true, ..Snap::default()
+        };
+        Backend { sh }
+    }
+
+    pub fn start(key: PathBuf, view_args: Vec<String>, lan: bool, visible: bool, own_node: bool) -> Result<Backend> {
+        let sh = Self::init(key, view_args, lan, visible, own_node)?;
         if PREVIEW {
             *sh.trouble.lock().unwrap() = None;
             let mut snap = parse_snap(&preview_snap()).0;
@@ -923,7 +999,11 @@ impl Backend {
                 // 笔记本 controlled, 台式机 waiting for its user; 无头服务器
                 // controlled, dropping into a reconnect after 3 s.
                 let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
-                let entry = |name: &str, state| SessionEntry { name: name.into(), state, since: Instant::now(), route: None, child_pid: None, cancelled: false };
+                let entry = |name: &str, state| SessionEntry {
+                    name: name.into(), state, since: Instant::now(), route: None, child_pid: None, cancelled: false,
+                    #[cfg(windows)]
+                    power: PowerPrompt::default(),
+                };
                 let mut s = sh.sessions.lock().unwrap();
                 s.insert(id(1), entry("笔记本", SessionState::Connected));
                 s.insert(id(3), entry("无头服务器", SessionState::Connected));
@@ -964,7 +1044,7 @@ impl Backend {
                 // `control <id>`: what the row's button does (for tests).
                 if let Some(id) = req.strip_prefix("control\t").and_then(|i| i.trim().parse::<EndpointId>().ok()) {
                     let name = b.snap().devs.iter().find(|d| d.id == id).map_or(String::new(), |d| d.name.clone());
-                    b.control(id, &name);
+                    b.control(id, &name, None);
                     return "ok\t".into();
                 }
                 match b.sh.request(req) {
@@ -1095,34 +1175,43 @@ impl Backend {
     }
 
     #[cfg(windows)]
-    pub fn unlock_auth_busy(&self) -> bool {
-        self.sh.unlock_auth_busy.load(Ordering::SeqCst)
+    pub(super) fn unlock_auth(&self) -> UnlockAuth {
+        *self.sh.unlock_auth.lock().unwrap()
     }
 
     #[cfg(windows)]
     fn set_remote_unlock(&self, on: bool) {
         if PREVIEW { return self.preview_only(); }
-        if self.sh.unlock_auth_busy.swap(true, Ordering::SeqCst) { return; }
+        {
+            let mut state = self.sh.unlock_auth.lock().unwrap();
+            if *state == UnlockAuth::Busy { return; }
+            *state = UnlockAuth::Busy;
+        }
         let b = self.clone();
         self.sh.changed();
         if let Err(e) = std::thread::Builder::new().name("unlock-auth".into()).spawn(move || {
-            if let Err(e) = std::env::current_exe().context("locate local remote-unlock authorization executable")
-                .and_then(|exe| std::process::Command::new(exe)
-                    .args(["unlock-auth", if on { "on" } else { "off" }])
-                    .status().context("start local remote-unlock authorization"))
-                .and_then(|status| {
-                    anyhow::ensure!(status.success(), "{}", crate::i18n::tr("远程解锁授权失败或已取消；请在本机完成管理员确认与 Windows Hello", "Remote unlock authorization failed or was cancelled; complete administrator confirmation and Windows Hello locally"));
-                    Ok(())
-                }) {
-                b.sh.note(Tone::Err, format!("{e:#}"));
-            }
-            b.sh.unlock_auth_busy.store(false, Ordering::SeqCst);
-            b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
-            b.refresh();
+            let result = crate::unlock_auth::request(on);
+            b.finish_unlock_auth(on, result);
         }) {
-            self.sh.unlock_auth_busy.store(false, Ordering::SeqCst);
-            self.sh.note(Tone::Err, format!("{e:#}"));
+            log!("unlock-auth: could not start worker: {e}");
+            self.finish_unlock_auth(on, Err(crate::unlock_auth::Failure::Helper));
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn finish_unlock_auth(&self, requested: bool, result: Result<(), crate::unlock_auth::Failure>) {
+        let next = match result {
+            Ok(()) => {
+                self.refresh();
+                UnlockAuth::Idle
+            }
+            Err(reason) => {
+                self.sh.note(Tone::Err, reason.message());
+                UnlockAuth::Failed { requested, reason }
+            }
+        };
+        *self.sh.unlock_auth.lock().unwrap() = next;
+        self.sh.changed();
     }
 
     pub(super) fn hotkeys(&self) -> Result<crate::hotkeys::Hotkeys> {
@@ -1316,8 +1405,9 @@ impl Backend {
     }
 
     /// Opens a session window to `id` (one per device).
-    pub fn control(&self, id: EndpointId, name: &str) {
+    pub fn control(&self, id: EndpointId, name: &str, prompt: Option<PowerAction>) {
         if PREVIEW {
+            if prompt.is_some() { return self.preview_only(); }
             let Ok(exe) = std::env::current_exe() else { return };
             let mut cmd = std::process::Command::new(exe);
             cmd.arg("preview-view").arg("--name").arg(name);
@@ -1333,7 +1423,24 @@ impl Backend {
         let click_at = Instant::now();
         {
             let mut s = self.sh.sessions.lock().unwrap();
-            if s.contains_key(&id) {
+            if let Some(entry) = s.get_mut(&id) {
+                #[cfg(not(windows))]
+                let _ = entry;
+                #[cfg(windows)]
+                if let Some(action) = prompt {
+                    let pipe = entry.take_prompt_pipe();
+                    let pid = entry.child_pid;
+                    drop(s);
+                    let Some(pipe) = pipe else {
+                        return self.sh.note(Tone::Warn, crate::i18n::tr("请等待远程桌面就绪或处理已有确认框", "Wait for the desktop or finish the current confirmation"));
+                    };
+                    if let Some(pid) = pid {
+                        unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid); }
+                    }
+                    // UI 线程不等待子进程读管道；确认框关闭后才能再次申请。
+                    let sh = self.sh.clone();
+                    self.sh.rt.spawn_blocking(move || sh.send_power_prompt(&pipe, action));
+                }
                 return;
             }
             s.insert(
@@ -1344,6 +1451,8 @@ impl Backend {
                     since: click_at,
                     route: None,
                     child_pid: None,
+                    #[cfg(windows)]
+                    power: PowerPrompt { initial: prompt, ..Default::default() },
                     cancelled: false,
                 },
             );
@@ -1867,10 +1976,12 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
     }
-    {
-        let mut stdin = child.stdin.take().expect("piped");
-        writeln!(stdin, "{}\n{proof}", hex(&session_key.to_bytes()))?;
-    }
+    let mut stdin = child.stdin.take().expect("piped");
+    writeln!(stdin, "{}\n{proof}", hex(&session_key.to_bytes()))?;
+    #[cfg(windows)]
+    let prompt_pipe = Arc::new(stdin);
+    #[cfg(not(windows))]
+    drop(stdin);
     let out = child.stdout.take().expect("piped");
     let t = Instant::now();
     let mut ending: Option<Result<(), String>> = None;
@@ -1882,6 +1993,16 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
         }
         let Some(st) = line.strip_prefix("@status ") else { continue };
         let (word, text) = st.split_once('\t').unwrap_or((st, ""));
+        #[cfg(windows)]
+        if word == "power_unavailable" {
+            sh.note(Tone::Warn, crate::i18n::tr("大厅无法请求确认，请在远程桌面的「更多」中操作", "Use More in the remote desktop to request a power action"));
+            continue;
+        }
+        #[cfg(windows)]
+        if word == "power_ready" {
+            sh.power_ready(id, &prompt_pipe);
+            continue;
+        }
         if word == "first_frame" {
             if !first_frame_logged {
                 first_frame_logged = true;
@@ -2121,6 +2242,60 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, not(feature = "preview")))]
+    #[test]
+    fn lobby_power_prompt_targets_one_session_once_per_ready() {
+        use std::process::{Command, Stdio};
+        use PowerAction::{Restart, Shutdown};
+        // A child that is already gone: every prompt write fails at once, so the test
+        // sees exactly which attempts were made — no reader, network or power call.
+        let mut child = Command::new("cmd")
+            .args(["/c", "exit"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pipe = Arc::new(child.stdin.take().unwrap());
+        child.wait().unwrap();
+        let attempted = crate::i18n::tr("会话已断开，未发送电源操作", "Disconnected. No power request was sent.");
+        let refused = crate::i18n::tr("请等待远程桌面就绪或处理已有确认框", "Wait for the desktop or finish the current confirmation");
+        let texts = |b: &Backend| b.take_notices().into_iter().map(|n| n.text).collect::<Vec<_>>();
+
+        let b = Backend { sh: Backend::init(PathBuf::new(), vec![], false, true, false).unwrap() };
+        let id = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        b.sh.sessions.lock().unwrap().insert(id, SessionEntry {
+            name: "RC-Test".into(), state: SessionState::Connected, since: Instant::now(),
+            route: None, child_pid: None, cancelled: false,
+            power: PowerPrompt { initial: Some(Shutdown), ready: None },
+        });
+
+        b.sh.power_ready(other, &pipe); // another device: nothing happens
+        assert!(texts(&b).is_empty());
+
+        b.sh.power_ready(id, &pipe); // the initial prompt is attempted once
+        assert_eq!(texts(&b), [attempted]);
+
+        b.control(id, "RC-Test", Some(Restart)); // a dialog is open: refused, nothing attempted
+        assert_eq!(texts(&b), [refused]);
+
+        b.sh.power_ready(id, &pipe); // the dialog closed: the session offers itself again
+        assert!(texts(&b).is_empty());
+
+        b.control(id, "RC-Test", Some(Restart)); // the prompt goes out on the background worker
+        let mut entry = b.sh.sessions.lock().unwrap().remove(&id).unwrap();
+        assert!(entry.power.initial.is_none() && entry.power.ready.is_none());
+
+        entry.power.ready = Some(pipe.clone());
+        entry.state = SessionState::Paused;
+        assert!(entry.take_prompt_pipe().is_none());
+        entry.state = SessionState::Connected;
+        entry.cancelled = true;
+        assert!(entry.take_prompt_pipe().is_none());
+        drop(entry);
+    }
 
     #[cfg(windows)]
     #[test]

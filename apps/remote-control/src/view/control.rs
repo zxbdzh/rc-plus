@@ -120,6 +120,7 @@ pub(super) fn spawn_ctrl_read(
                             true
                         });
                     }
+                    power.pause(on);
                     sh.paused.set(reader, on, |line| {
                         log!("picture {}", if on { "paused by the host: only a public relay between us" } else { "goes on" });
                         status(line);
