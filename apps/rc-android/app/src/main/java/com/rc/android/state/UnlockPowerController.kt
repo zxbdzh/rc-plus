@@ -100,8 +100,8 @@ internal class UnlockPowerController(
         _unlockPrompt.value = next
         handler.postDelayed({
             if (attempt === next && !next.submitted) cancel(next)
-        }, 30_000L)
         }, UNLOCK_WINDOW_MS)
+    }
 
     fun beginAuthentication(challenge: UnlockAttempt, secret: ByteArray?): Boolean {
         if (_unlockPrompt.value !== challenge || !isCurrent(challenge.token) || !isForeground()) {
