@@ -35,7 +35,7 @@ internal fun UnlockPowerDialogs(
     val unlock by controller.unlockPrompt.collectAsState()
     val power by controller.powerConfirmation.collectAsState()
     unlock?.let { attempt ->
-        if (attempt.saved) {
+        if (attempt.saved && attempt.retryHint == null) {
             LaunchedEffect(attempt) { authenticate(attempt, null) }
         } else {
             var entry by remember(attempt) { mutableStateOf("") }
@@ -51,14 +51,21 @@ internal fun UnlockPowerDialogs(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
+                        supportingText = {
+                            attempt.retryHint?.let { Text(it) }
+                            if (attempt.saved) Text(if (s.isEn) "Leave blank to use the saved password." else "留空可使用已保存的密码")
+                        },
                     )
                 },
                 confirmButton = {
-                    TextButton(onClick = {
-                        val bytes = entry.toByteArray(Charsets.UTF_8)
-                        authenticate(attempt, bytes)
-                        entry = ""
-                    }) { Text(s.confirm) }
+                    TextButton(
+                        enabled = entry.isNotEmpty() || attempt.saved,
+                        onClick = {
+                            val bytes = entry.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
+                            authenticate(attempt, bytes)
+                            entry = ""
+                        },
+                    ) { Text(if (s.isEn) "Verify on phone" else "验证手机身份") }
                 },
                 dismissButton = { TextButton(onClick = { controller.cancel(attempt) }) { Text(s.cancel) } },
                 properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),

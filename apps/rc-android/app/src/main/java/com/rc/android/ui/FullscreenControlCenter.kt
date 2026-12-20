@@ -180,6 +180,7 @@ internal fun FullscreenControlCenterPopover(
     onToggleAutoPrivacy: () -> Unit,
     onToggleLockOnDisconnect: () -> Unit,
     onSendCtrlAltDel: () -> Unit,
+    onReopenUnlock: (() -> Unit)?,
     onAskPower: (Int) -> Unit,
     onDisconnect: () -> Unit,
     edgeAutoHide: Boolean,
@@ -342,6 +343,7 @@ internal fun FullscreenControlCenterPopover(
                         onToggleAutoPrivacy = onToggleAutoPrivacy,
                         onToggleLockOnDisconnect = onToggleLockOnDisconnect,
                         onSendCtrlAltDel = onSendCtrlAltDel,
+                        onReopenUnlock = onReopenUnlock,
                         onAskPower = onAskPower,
                         onDisconnect = onDisconnect,
                         onShowToast = onShowToast,
@@ -1141,6 +1143,7 @@ private fun ControlCenterSecurityPage(
     onToggleAutoPrivacy: () -> Unit,
     onToggleLockOnDisconnect: () -> Unit,
     onSendCtrlAltDel: () -> Unit,
+    onReopenUnlock: (() -> Unit)?,
     onAskPower: (Int) -> Unit,
     onDisconnect: () -> Unit,
     onShowToast: (String) -> Unit,
@@ -1209,6 +1212,10 @@ private fun ControlCenterSecurityPage(
                 trailingText = s.fsSecurityScreenHint,
                 onClick = onSendCtrlAltDel,
             )
+        }
+        if (onReopenUnlock != null && state.sessionPhase == SessionPhase.Connected) {
+            Spacer(modifier = Modifier.height(6.dp))
+            P2ActionRow(title = if (s.isEn) "Unlock Windows" else "解锁 Windows", onClick = onReopenUnlock)
         }
         if (state.hostSupportsPower && state.sessionPhase == SessionPhase.Connected) {
             for (action in 0..1) {

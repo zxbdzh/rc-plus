@@ -139,6 +139,9 @@ class MainActivity : FragmentActivity() {
         if (!success) {
             unlockAuthentication = null
             vm.unlockPower.cancel(attempt)
+            vm.showToast(if (resolveRcStrings(vm.ui.value.appLanguage).isEn)
+                "Phone verification incomplete. Retry from Security & Privacy."
+                else "手机验证未完成，可在「安全与隐私」中重新解锁")
             return
         }
         lifecycleScope.launch {
@@ -235,6 +238,8 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val state by vm.ui.collectAsState()
+            val canReopenUnlock by vm.unlockPower.canReopen.collectAsState()
+            val waitingForWindows by vm.unlockPower.waiting.collectAsState()
             // Passed down as State and read only where shown, so 4 Hz updates skip this tree.
             val liveStats = vm.liveStats.collectAsState()
             val updater = remember { vm.updater(this@MainActivity) }
@@ -600,6 +605,10 @@ class MainActivity : FragmentActivity() {
                                     onToggleRememberMonitorDpi = vm::toggleRememberMonitorDpi,
                                     onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
                                     onTogglePrivacyScreen = { vm.togglePrivacyScreen() },
+                                    onReopenUnlock = if (canReopenUnlock) ({
+                                        fullscreenMenuOpen = false
+                                        vm.unlockPower.reopen()
+                                    }) else null,
                                     onAskPower = { action ->
                                         fullscreenMenuOpen = false
                                         vm.askPower(action)
@@ -810,7 +819,7 @@ class MainActivity : FragmentActivity() {
 
                     // Floating Liquid Glass Toast
                     AnimatedVisibility(
-                        visible = state.toastMessage != null,
+                        visible = state.toastMessage != null || waitingForWindows != null,
                         enter = fadeIn(tween(160)) + slideInVertically(
                             initialOffsetY = { it / 2 },
                             animationSpec = spring(
@@ -830,7 +839,7 @@ class MainActivity : FragmentActivity() {
                             elevation = 10.dp,
                         ) {
                             Text(
-                                text = state.toastMessage.orEmpty(),
+                                text = state.toastMessage ?: waitingForWindows.orEmpty(),
                                 color = if (isFullscreenOverlay) Color.White else c.label,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
