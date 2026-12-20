@@ -89,7 +89,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     #[cfg(all(windows, win_mac_desktop))]
-    /// Allow remote unlock after local Windows Hello, or revoke it without Hello.
+    /// Allow remote unlock after local Windows verification, or revoke it.
     UnlockAuth {
         #[arg(value_parser = ["on", "off"])]
         state: String,

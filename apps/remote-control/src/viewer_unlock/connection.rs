@@ -170,7 +170,10 @@ pub(crate) fn start() {
     let owner = window::this_window();
     // Local UI and verification return through a channel, never block the toolbar callback.
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || { let _ = tx.send(super::local::authorize(owner, &offer.validated).map(|secret| (offer, secret))); });
+    std::thread::spawn(move || {
+        let result = super::local::authorize(owner, &offer.validated);
+        let _ = tx.send((offer, result));
+    });
     std::thread::spawn(move || {
         let result = rx.recv();
         let active = ACTIVE.lock().unwrap();
@@ -179,7 +182,7 @@ pub(crate) fn start() {
         state.verifying = false;
         if !state.supported || !state.locked || state.generation != generation || connection.tx.is_closed() { return; }
         match result {
-            Ok(Ok((offer, Some((password, save))))) => {
+            Ok((offer, Ok(Some((password, save))))) => {
                 match offer.validated.clone().submit(password.clone()) {
                     Ok(message) => {
                         if connection.tx.send(message).is_ok() {
@@ -190,8 +193,12 @@ pub(crate) fn start() {
                     Err(error) => { *NOTICE.lock().unwrap() = Some(format!("{}{error}", tr("解锁失败：", "Unlock failed: "))); }
                 }
             }
-            Ok(Ok((offer, None))) => { state.offer = Some(offer); }
-            Ok(Err(error)) => { *NOTICE.lock().unwrap() = Some(format!("{}{error}", tr("本机验证失败：", "Local verification failed: "))); }
+            Ok((offer, Ok(None))) => { state.offer = Some(offer); }
+            Ok((offer, Err(error))) => {
+                // 本机验证失败没有发送请求，允许用户在仍有效的同一会话中手动重试。
+                state.offer = Some(offer);
+                *NOTICE.lock().unwrap() = Some(format!("{}{error}", tr("本机验证失败：", "Local verification failed: ")));
+            }
             Err(_) => { *NOTICE.lock().unwrap() = Some(tr("本机验证未完成", "Local verification did not complete").into()); }
         }
         drop(state);

@@ -2,13 +2,26 @@ use anyhow::Result;
 use zeroize::Zeroizing;
 
 use super::{credentials::SystemCredentials, flow::ValidatedOffer};
+use crate::unlock_auth::Failure;
+
+fn hello(owner: windows::Win32::Foundation::HWND) -> windows::core::Result<windows::Security::Credentials::UI::UserConsentVerificationResult> {
+    use windows::{
+        Security::Credentials::UI::UserConsentVerifier,
+        Win32::System::WinRT::{IUserConsentVerifierInterop, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+        core::HSTRING,
+    };
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
+    struct Apartment;
+    impl Drop for Apartment { fn drop(&mut self) { unsafe { RoUninitialize(); } } }
+    let _apartment = Apartment;
+    let interop: IUserConsentVerifierInterop = windows::core::factory::<UserConsentVerifier, _>()?;
+    let message = HSTRING::from(crate::i18n::tr("验证本机身份以解锁远程电脑", "Verify your identity to unlock the remote computer"));
+    let op = crate::unlock_auth::window_operation(|| UserConsentVerifier::RequestVerificationAsync(&message), &interop, owner, &message)?;
+    op.join()
+}
 
 pub(super) fn available() -> bool {
-    use windows::{Security::Credentials::UI::{UserConsentVerifier, UserConsentVerifierAvailability}, Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED}};
-    if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() { return false; }
-    let result = UserConsentVerifier::CheckAvailabilityAsync().and_then(|operation| operation.join());
-    unsafe { RoUninitialize(); }
-    result.is_ok_and(|availability| availability == UserConsentVerifierAvailability::Available)
+    crate::unlock_auth::local_ready().is_ok()
 }
 
 type AuthorizedSecret = Option<(Zeroizing<Vec<u8>>, bool)>;
@@ -16,17 +29,21 @@ type AuthorizedSecret = Option<(Zeroizing<Vec<u8>>, bool)>;
 #[cfg(windows)]
 pub(super) fn authorize(owner: isize, offer: &ValidatedOffer) -> Result<AuthorizedSecret> {
     use windows::{
-        Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability},
-        Win32::{Foundation::{ERROR_CANCELLED, ERROR_SUCCESS, HWND}, Security::Credentials::*, System::WinRT::{IUserConsentVerifierInterop, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED}},
+        Win32::{Foundation::{ERROR_CANCELLED, ERROR_SUCCESS, HWND}, Security::Credentials::*},
         core::{HSTRING, PCWSTR},
     };
     use crate::i18n::tr;
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
-    struct Apartment;
-    impl Drop for Apartment { fn drop(&mut self) { unsafe { RoUninitialize(); } } }
-    let _apartment = Apartment;
-    anyhow::ensure!(UserConsentVerifier::CheckAvailabilityAsync()?.join()? == UserConsentVerifierAvailability::Available,
-        "Windows Hello is not available; no unlock request was sent");
+    let hwnd = HWND(owner as *mut _);
+    anyhow::ensure!(!hwnd.is_invalid(), "Missing remote desktop window");
+    // 先确认本机身份，再访问已保存的远端密码或提示输入远端密码。
+    match crate::unlock_auth::verify_local(Some(hwnd), || {
+        let result = hello(hwnd).map_err(|_| Failure::HelloFailed)?;
+        crate::unlock_auth::check_consent(result)
+    }) {
+        Ok(()) => {}
+        Err(Failure::ChoiceCancelled | Failure::HelloCancelled | Failure::AccountCancelled) => return Ok(None),
+        Err(reason) => anyhow::bail!("{}", reason.message()),
+    }
     let stored = offer.has_stored_password(&SystemCredentials)?;
     let save = !stored;
     let entered = if save {
@@ -45,13 +62,6 @@ pub(super) fn authorize(owner: isize, offer: &ValidatedOffer) -> Result<Authoriz
         let end = secret.iter().position(|&c| c == 0).unwrap_or(secret.len());
         Some(Zeroizing::new(String::from_utf16(&secret[..end])?.into_bytes()))
     } else { None };
-    let interop: IUserConsentVerifierInterop = windows::core::factory::<UserConsentVerifier, _>()?;
-    // The desktop interop variant is RequestVerificationAsync with an explicit owner HWND.
-    fn request<T: windows::core::Interface>(_: fn(&HSTRING) -> windows::core::Result<T>, interop: &IUserConsentVerifierInterop, owner: isize, message: &HSTRING) -> windows::core::Result<T> {
-        unsafe { interop.RequestVerificationForWindowAsync(HWND(owner as *mut _), message) }
-    }
-    let operation = request(UserConsentVerifier::RequestVerificationAsync, &interop, owner, &HSTRING::from(tr("验证本机身份以解锁远程电脑", "Verify your identity to unlock the remote computer")))?;
-    if operation.join()? != UserConsentVerificationResult::Verified { return Ok(None); }
     let secret = if save { entered } else { offer.stored_password(&SystemCredentials)? };
     Ok(secret.map(|secret| (secret, save)))
 }

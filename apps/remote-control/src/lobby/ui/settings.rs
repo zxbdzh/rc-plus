@@ -272,8 +272,8 @@ pub(super) fn remote_access_rows(ui: &mut egui::Ui, b: &Backend, snap: &Snap) {
         backend::UnlockAuth::Idle if !on && !enabled => (tr("远程解锁需要后台服务和登录组件。请先启动后台服务。",
             "Remote unlock needs the background service and sign-in component. Start the service first."), pal().text2),
         backend::UnlockAuth::Failed { requested, reason } if requested != enabled => (reason.message(), pal().danger),
-        _ => (tr("开启需管理员确认和 Windows Hello，关闭无需 Hello。仅用于解锁已登录的会话。",
-            "Enable with administrator approval and Windows Hello. Turning off does not need Hello. Only for signed-in sessions."), pal().text2),
+        _ => (tr("开启需管理员确认，再用 Windows Hello 或本机账户密码验证。仅解锁已登录的会话。",
+            "Enable with admin approval, then Windows Hello or your Windows password. Signed-in sessions only."), pal().text2),
     });
     row.show(ui, |ui| {
         if switch(ui, &mut enabled, ready, title).changed() {

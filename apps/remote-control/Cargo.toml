@@ -28,6 +28,7 @@ desktop = [
     "dep:keyring",
     "dep:zeroize",
     "windows/Win32_Security_Credentials",
+    "windows/Win32_Security_Authentication_Identity",
     "dep:egui-wgpu",
     "dep:zbus",
     "dep:futures-util",

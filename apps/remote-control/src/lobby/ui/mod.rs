@@ -1139,6 +1139,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(432.0, 250.0));
         for reason in [Failure::NoDevice, Failure::NotConfigured, Failure::Policy, Failure::Busy, Failure::RetryLimit,
             Failure::HelloCancelled, Failure::HelloFailed, Failure::AdminCancelled, Failure::AdminFailed,
+            Failure::ChoiceCancelled, Failure::AccountCancelled, Failure::AccountFailed, Failure::WrongAccount,
             Failure::Logon, Failure::Save, Failure::Helper] {
             b.finish_unlock_auth(true, Err(reason));
             assert_eq!(b.take_notices()[0].text, reason.message());

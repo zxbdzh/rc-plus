@@ -1,5 +1,9 @@
 # Changelog
 
+## 未发布 / Unreleased
+
+- Windows 远程解锁：开启授权和发起解锁时可用 Windows Hello 或本机 Windows 账户密码，具体选项由系统策略决定。取消或失败不会自动切换方式。
+
 ## 1.3.6-2
 
 - Windows 大厅：已保存的 Windows RC Plus 设备可以从右键或卡片「···」选择关机、重启。先建立或复用可控会话，再显示目标电脑名并二次确认，默认选「否」。

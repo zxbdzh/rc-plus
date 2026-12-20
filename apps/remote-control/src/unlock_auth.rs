@@ -1,5 +1,7 @@
 //! Machine-wide remote-unlock consent. Never use the per-user settings store.
 
+mod account;
+
 use std::{mem::size_of, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -245,6 +247,10 @@ pub(crate) enum Failure {
     Logon = 29,
     Save = 30,
     Helper = 31,
+    ChoiceCancelled = 32,
+    AccountCancelled = 33,
+    AccountFailed = 34,
+    WrongAccount = 35,
 }
 
 impl Failure {
@@ -253,7 +259,8 @@ impl Failure {
         if code == 0 { return Ok(()); }
         let known = [Self::NoDevice, Self::NotConfigured, Self::Policy, Self::Busy,
             Self::RetryLimit, Self::HelloCancelled, Self::HelloFailed, Self::AdminCancelled,
-            Self::AdminFailed, Self::Logon, Self::Save];
+            Self::AdminFailed, Self::Logon, Self::Save, Self::ChoiceCancelled,
+            Self::AccountCancelled, Self::AccountFailed, Self::WrongAccount];
         Err(known.into_iter().find(|failure| *failure as i32 == code).unwrap_or(Self::Helper))
     }
 
@@ -273,6 +280,12 @@ impl Failure {
             Self::AdminFailed => tr("管理员确认未完成，请检查本机管理员权限。", "Administrator approval failed. Check administrator access on this PC."),
             Self::Logon => tr("登录组件安装失败，请从后台服务使用的 RC Plus 程序重试。", "Sign-in component installation failed. Retry from the RC Plus app used by the service."),
             Self::Save => tr("远程解锁设置保存失败，请检查本机权限。", "Could not save the remote unlock setting. Check local permissions."),
+            Self::ChoiceCancelled => tr("已取消本机身份验证。", "Local verification cancelled."),
+            Self::AccountCancelled => tr("已取消 Windows 账户验证。", "Windows account verification cancelled."),
+            Self::AccountFailed => tr("Windows 账户验证未通过，请检查本机密码或登录策略。",
+                "Windows could not verify this account. Check your local password or sign-in policy."),
+            Self::WrongAccount => tr("账户不匹配，请验证运行此程序的 Windows 账户。",
+                "Verify the Windows account running this program, not another account."),
             Self::Helper => tr("远程解锁授权程序未正常完成，请重试。", "The remote unlock helper did not finish successfully. Try again."),
         }
     }
@@ -298,7 +311,7 @@ fn check_availability(status: UserConsentVerifierAvailability) -> Result<(), Fai
     }
 }
 
-fn check_consent(result: UserConsentVerificationResult) -> Result<(), Failure> {
+pub(crate) fn check_consent(result: UserConsentVerificationResult) -> Result<(), Failure> {
     use UserConsentVerificationResult as V;
     match result {
         V::Verified => Ok(()),
@@ -312,28 +325,66 @@ fn check_consent(result: UserConsentVerificationResult) -> Result<(), Failure> {
     }
 }
 
-// Called on the lobby's worker, never on the UI thread. No prompt or grant here.
-pub(crate) fn preflight() -> Result<(), Failure> {
+// 预检不显示对话框，也不授予权限。
+fn preflight() -> Result<(), Failure> {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| Failure::HelloFailed)?;
     let status = UserConsentVerifier::CheckAvailabilityAsync().and_then(|op| op.join());
     unsafe { RoUninitialize(); }
     check_availability(status.map_err(|_| Failure::HelloFailed)?)
 }
 
+// 预检只用于入口可用性，不能当作授权。提权后仍由管理员进程重新验证。
+pub(crate) fn local_ready() -> Result<(), Failure> {
+    preflight().or_else(|reason| if account::ready() { Ok(()) } else { Err(reason) })
+}
+
+pub(crate) fn verify_local(
+    owner: Option<windows::Win32::Foundation::HWND>,
+    hello: impl FnOnce() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    use crate::i18n::tr;
+    let ready = preflight();
+    let account_ready = account::ready();
+    verify_with(ready, account_ready, || {
+        let question = HSTRING::from(tr(
+            "使用 Windows Hello 验证本机身份？\n\n是：Windows Hello\n否：Windows 账户密码（由系统提供）",
+            "Verify your identity on this PC with Windows Hello?\n\nYes: Windows Hello\nNo: Windows account password (if offered by Windows)",
+        ));
+        unsafe { MessageBoxW(owner, &question, w!("RC Plus"), MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3) }
+    }, hello, || account::verify(owner))
+}
+
+fn verify_with(
+    hello_ready: Result<(), Failure>, account_ready: bool,
+    choose: impl FnOnce() -> MESSAGEBOX_RESULT,
+    hello: impl FnOnce() -> Result<(), Failure>, account: impl FnOnce() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    // 取消、密码错误或 Hello 失败后不切换验证方式，也不自动重试。
+    match (hello_ready, account_ready) {
+        (Err(reason), false) => Err(reason),
+        (Ok(()), false) => hello(),
+        (Err(_), true) => account(),
+        (Ok(()), true) => match choose() {
+            IDYES => hello(),
+            IDNO => account(),
+            IDCANCEL => Err(Failure::ChoiceCancelled),
+            _ => Err(Failure::Helper),
+        },
+    }
+}
+
 // Preserve the generated async return type without adding a dependency just to name it.
-fn window_operation<T>(
+pub(crate) fn window_operation<T>(
     _: impl FnOnce() -> windows::core::Result<T>,
     interop: &IUserConsentVerifierInterop,
     hwnd: windows::Win32::Foundation::HWND,
+    message: &HSTRING,
 ) -> windows::core::Result<T>
 where
     T: windows::core::Interface,
 {
     unsafe {
-        interop.RequestVerificationForWindowAsync(
-            hwnd,
-            &HSTRING::from("允许此电脑远程解锁 / Allow remote unlock on this computer"),
-        )
+        interop.RequestVerificationForWindowAsync(hwnd, message)
     }
 }
 
@@ -382,6 +433,7 @@ fn hello() -> Result<UserConsentVerificationResult> {
         || UserConsentVerifier::RequestVerificationAsync(&HSTRING::new()),
         &interop,
         hwnd,
+        &HSTRING::from("允许此电脑远程解锁 / Allow remote unlock on this computer"),
     )?;
     while operation.Status()?.0 == 0 {
         ensure!(
@@ -491,7 +543,7 @@ fn exit_code(result: &Result<()>) -> i32 {
 
 /// Only the lobby worker calls this. The elevated helper still verifies the user itself.
 pub(crate) fn request(on: bool) -> Result<(), Failure> {
-    if on { preflight()?; }
+    if on { local_ready()?; }
     let status = std::env::current_exe().and_then(|exe| {
         std::process::Command::new(exe).args(["unlock-auth", if on { "on" } else { "off" }]).status()
     }).map_err(|e| {
@@ -507,7 +559,7 @@ pub fn run(on: bool) -> i32 {
             return elevate(on);
         }
         if on {
-            check_consent(hello().context(Failure::HelloFailed)?)?;
+            verify_local(None, || check_consent(hello().map_err(|_| Failure::HelloFailed)?))?;
             // 原地接管官方服务不改变登录组件；首次主动授权时才补装。
             #[cfg(all(win_mac_desktop, plus_bundled_logon))]
             if !crate::logon_install::installed() {
@@ -567,6 +619,32 @@ mod tests {
     }
 
     #[test]
+    fn local_sign_in_uses_only_the_chosen_method() {
+        let never = || -> Result<(), Failure> { panic!("unexpected validation") };
+        assert_eq!(verify_with(Ok(()), true, || IDYES, || Ok(()), never), Ok(()));
+        assert_eq!(verify_with(Ok(()), true, || IDNO, never, || Ok(())), Ok(()));
+        assert_eq!(verify_with(Ok(()), true, || IDCANCEL, never, never), Err(Failure::ChoiceCancelled));
+        assert_eq!(verify_with(Ok(()), true, || MESSAGEBOX_RESULT(0), never, never), Err(Failure::Helper));
+        for error in [Failure::AccountCancelled, Failure::WrongAccount, Failure::AccountFailed] {
+            assert_eq!(verify_with(Ok(()), true, || IDNO, never, || Err(error)), Err(error));
+        }
+        for error in [Failure::HelloFailed, Failure::HelloCancelled, Failure::RetryLimit] {
+            assert_eq!(verify_with(Ok(()), true, || IDYES, || Err(error), never), Err(error));
+        }
+    }
+
+    #[test]
+    fn missing_hello_still_requires_system_approval() {
+        let never = || -> Result<(), Failure> { panic!("unexpected validation") };
+        let no_choice = || panic!("only one method");
+        assert_eq!(verify_with(Ok(()), false, no_choice, || Ok(()), never), Ok(()));
+        for reason in [Failure::NoDevice, Failure::NotConfigured, Failure::Policy, Failure::Busy] {
+            assert_eq!(verify_with(Err(reason), true, no_choice, never, || Ok(())), Ok(()));
+            assert_eq!(verify_with(Err(reason), true, no_choice, never, || Err(Failure::AccountFailed)), Err(Failure::AccountFailed));
+            assert_eq!(verify_with(Err(reason), false, no_choice, never, never), Err(reason));
+        }
+    }
+    #[test]
     fn hello_outcomes_remain_distinct_through_both_helper_exits() {
         use UserConsentVerificationResult as V;
         use UserConsentVerifierAvailability as A;
@@ -600,7 +678,8 @@ mod tests {
 
     #[test]
     fn helper_exit_never_attributes_other_failures_to_hello() {
-        for failure in [Failure::AdminCancelled, Failure::AdminFailed, Failure::Logon, Failure::Save] {
+        for failure in [Failure::AdminCancelled, Failure::AdminFailed, Failure::Logon, Failure::Save,
+            Failure::ChoiceCancelled, Failure::AccountCancelled, Failure::AccountFailed, Failure::WrongAccount] {
             let result = Err(anyhow::anyhow!("underlying error")).context(failure);
             assert_eq!(Failure::check_exit(Some(exit_code(&result))), Err(failure));
         }
