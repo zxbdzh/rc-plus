@@ -627,7 +627,6 @@ jobs:
       contents: write
       actions: read
     concurrency: rc-plus-publish
-    environment: rc-plus-release
     env:
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
