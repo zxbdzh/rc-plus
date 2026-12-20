@@ -659,7 +659,7 @@ jobs:
           trap 'rm -f "$ks"' EXIT
           printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$ks"
           "$tools/apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$apk" unsigned/remote-control.apk
-          cert=$("$tools/apksigner" verify --print-certs "$apk" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}')
+          cert=$("$tools/apksigner" verify --print-certs "$apk" | sed -n 's/^.*certificate SHA-256 digest: //p')
           [[ "$cert" == "$EXPECT_CERT" ]]
           analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
           [[ "$("$analyzer" manifest application-id "$apk")" == com.rc.android.plus ]]
