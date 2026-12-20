@@ -14,6 +14,9 @@ import java.security.SecureRandom
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+
+// 电脑端邀请 5 分钟内有效（rc-unlock 的 OFFER_TTL），手机弹窗窗口与之对齐。
+private const val UNLOCK_WINDOW_MS = 300_000L
 internal class UnlockAttempt(
     val token: Long,
     val endpoint: String,
@@ -26,7 +29,7 @@ internal class UnlockAttempt(
     val credentialKey = unlockCredentialKey(endpoint, account)
     var secret: ByteArray? = null
     var submitted = false
-    val expiresAt = SystemClock.elapsedRealtime() + 30_000L
+    val expiresAt = SystemClock.elapsedRealtime() + UNLOCK_WINDOW_MS
 
     fun matches(token: Long, nonce: ByteArray): Boolean =
         submitted && this.token == token && this.nonce.contentEquals(nonce)
@@ -97,7 +100,7 @@ internal class UnlockPowerController(
         _unlockPrompt.value = next
         handler.postDelayed({
             if (attempt === next && !next.submitted) cancel(next)
-        }, 30_000L)
+        }, UNLOCK_WINDOW_MS)
     }
 
     fun beginAuthentication(challenge: UnlockAttempt, secret: ByteArray?): Boolean {

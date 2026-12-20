@@ -1,9 +1,14 @@
-//! One one-time unlock offer per locked account and desktop connection.
+//! One live unlock offer per locked account and desktop connection; a refused submit re-issues it.
 
-use std::time::Instant;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use iroh::endpoint::Connection;
+use rc_logon::handoff::TTL_MS;
 use rc_unlock::{OFFER_TTL, ReceiverKey, SESSION_BINDING_LABEL, transcript};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -58,6 +63,8 @@ pub(super) struct Session {
     viewer_power: bool,
     offered_account: Option<String>,
     offer: Option<Offer>,
+    /// 上一次提交被拒或过期：下一个 tick 给同一锁屏账号补发新邀请。
+    retry: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -68,6 +75,11 @@ impl Session {
 
     pub(super) fn viewer_unlock(&self) -> bool {
         self.viewer_unlock
+    }
+
+    /// 账号没变且没有待补发的失败提交时，不重复发邀请。
+    fn wants_offer(&self, account: &Option<String>) -> bool {
+        self.retry.swap(false, Ordering::Relaxed) || *account != self.offered_account
     }
 
     pub(super) async fn refresh(&mut self, conn: &Connection, out: &UnboundedSender<Msg>) {
@@ -81,7 +93,7 @@ impl Session {
         .await
         .ok()
         .flatten();
-        if account == self.offered_account {
+        if !self.wants_offer(&account) {
             return;
         }
         self.offer = None;
@@ -152,10 +164,18 @@ impl Session {
         let out = out.clone();
         match check {
             Ok(offer) => {
+                let retry = self.retry.clone();
                 tokio::task::spawn_blocking(move || {
                     let result = complete(offer, &conn, &enc, &ciphertext);
+                    if result != ACCEPTED {
+                        retry.store(true, Ordering::Relaxed);
+                    }
                     reply(&conn, &out, nonce, result);
                 });
+            }
+            Err(EXPIRED) => {
+                self.retry.store(true, Ordering::Relaxed);
+                reply(&conn, &out, nonce, EXPIRED);
             }
             Err(status) => reply(&conn, &out, nonce, status),
         }
@@ -184,10 +204,12 @@ fn complete(offer: Offer, conn: &Connection, enc: &[u8], ciphertext: &[u8]) -> u
     if conn.close_reason().is_some() || !authorized(conn) {
         return INVALID;
     }
-    let pending = logon_handoff::publish(&offer.account, offer.nonce, &secret, offer.expires);
+    // LogonUI 仍只有 10 秒应答窗口；邀请在手机上停留多久都不延长这一步。
+    let deadline = offer.expires.min(Instant::now() + Duration::from_millis(TTL_MS));
+    let pending = logon_handoff::publish(&offer.account, offer.nonce, &secret, deadline);
     drop(secret);
     match pending {
-        Ok(pending) => match logon_handoff::wait_result(pending, offer.expires, || {
+        Ok(pending) => match logon_handoff::wait_result(pending, deadline, || {
             conn.close_reason().is_some()
         }) {
             Some(true) => ACCEPTED,
@@ -290,5 +312,17 @@ mod tests {
             Some(INVALID)
         );
         assert!(session.offer.is_none());
+    }
+
+    #[test]
+    fn refused_submit_reopens_the_offer_for_the_same_account() {
+        let mut session = offered(Instant::now());
+        session.offered_account = Some("S-1-5-21-1-2-3-1001".into());
+        let account = Some("S-1-5-21-1-2-3-1001".to_owned());
+        assert!(!session.wants_offer(&account));
+        session.retry.store(true, Ordering::Relaxed);
+        assert!(session.wants_offer(&account));
+        assert!(!session.wants_offer(&account));
+        assert!(session.wants_offer(&None));
     }
 }

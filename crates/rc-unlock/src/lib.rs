@@ -12,7 +12,8 @@ use zeroize::Zeroizing;
 
 pub const SESSION_BINDING_LABEL: &[u8] = b"rc-unlock-v1";
 pub const MAX_PASSWORD_BYTES: usize = 1024;
-pub const OFFER_TTL: Duration = Duration::from_secs(10);
+// 远端邀请窗口：手机端输入密码加本机验证通常远超 10 秒，过短只会得到“已过期”。
+pub const OFFER_TTL: Duration = Duration::from_secs(300);
 
 type Kem = X25519HkdfSha256;
 
