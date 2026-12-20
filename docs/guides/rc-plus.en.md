@@ -44,7 +44,7 @@ If A controls B, **B decides what A can do**. The Auto-accept switch for B on A 
 - **Remote unlock:** B needs the background service and sign-in component. On B, enable **Allow Remote Unlock**, approve elevation and verify the administrator account. Turning it off does not require this identity check. Only signed-in sessions can be unlocked, not the first sign-in after boot.
 - **Choose a method (updated source):** Verify locally when enabling unlock on B and when requesting it on Windows controller A. Choose **Yes** for Windows Hello or **No** to select the account password in Windows Security. Without Hello, Windows account verification opens directly. If policy prevents password sign-in, contact your administrator. Cancellation or failure never switches methods automatically.
 - **Which password?** Verify A’s current account locally. RC Plus does not save or send this local password. Only enter B’s Windows account password (not its PIN) in the subsequent **Unlock remote computer** prompt. Storage of the remote password is unchanged. If the switch turns back off, check the reason underneath.
-- **Offer window (1.3.6-4 and later):** The unlock offer sent when the PC locks stays valid for 5 minutes, and the phone prompt stays open for the same time. After a wrong password or an expired offer the PC immediately sends a new one and the phone prompts again; cancelling by hand stops further prompts.
+- **Offer window (1.3.6-5 and later):** The unlock offer sent when the PC locks stays valid for 5 minutes, and the phone prompt stays open for the same time. After a wrong password or an expired offer the PC immediately sends a new one and the phone prompts again; cancelling by hand stops further prompts.
 
 ## Android: keep the old app and pair again
 
