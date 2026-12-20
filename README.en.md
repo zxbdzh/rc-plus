@@ -57,6 +57,7 @@ On the host PC, go to **Settings → Background Service → Install** and approv
 
 - **Allow Remote Shutdown and Restart**: enable this on the host and check that it lists the controller under **My Devices**. On Windows `1.3.6-2`, pick either action from the device's right-click or **···** menu; `1.3.6-1` only offered them under **··· More** in the remote desktop toolbar. Connect first, then verify the PC name before confirming. RC Plus cannot turn a PC back on remotely.
 - **Allow Remote Unlock**: enabling this on the host requires administrator approval. The updated Windows source supports Windows Hello or the local Windows account password both when enabling and requesting unlock, subject to system policy. Only signed-in, locked sessions can be unlocked.
+- **Android controller (unreleased)** In full screen, open **More → Security & Privacy** to reopen a cancelled unlock prompt while the invitation is valid. Check the PC name before confirming shutdown or restart. A receipt only indicates that the PC has started processing the request.
 
 These permissions are independent. **Auto-accept** on the controller governs incoming connections, not outgoing ones. See [where to find these actions and check permissions](docs/guides/rc-plus.en.md#windows-remote-actions).
 
