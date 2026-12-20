@@ -61,7 +61,7 @@ RC Plus 是非官方分支，只发布 Windows x64 和 Android arm64。首次安
 ### 首发前
 
 - 单独确认发布范围，审阅待公开提交、历史、说明与构建脚本。仅向 `zxbdzh/rc-plus` 发布，不向上游写入。先在隔离 Windows 环境验收原版切换、重连失败回退，在 Android 验收安装和更新。不要用生产设备试迁移。
-- 仅在获准后启用 Fork 的 GitHub Actions，保护 `main`、`plus-v*` 标签和 `rc-plus-release` 发布环境。仓库变量 `RC_PLUS_UPDATE_PUBLIC_KEY`、`RC_PLUS_APK_CERT_SHA256` 分别为自用 Ed25519 公钥和 APK 证书 SHA-256（均为 64 位小写十六进制）。在受保护环境单独配置 `RC_PLUS_UPDATE_SIGNING_KEY`、`RC_PLUS_ANDROID_KEYSTORE_B64`、`RC_PLUS_ANDROID_KEYSTORE_PASSWORD`、`RC_PLUS_ANDROID_KEY_ALIAS`、`RC_PLUS_ANDROID_KEY_PASSWORD`。签名材料由持有人保管、离线备份，不进仓库、聊天或日志。
+- 仅在获准后启用 Fork 的 GitHub Actions，保护 `main` 和 `plus-v*` 标签。GitHub 不支持在 Fork 仓库创建 environment，因此签名材料放**仓库级 Actions secrets**，不与受保护环境隔离；能修改工作流或推送标签的人即可读取。仓库变量 `RC_PLUS_UPDATE_PUBLIC_KEY`、`RC_PLUS_APK_CERT_SHA256` 分别为自用 Ed25519 公钥和 APK 证书 SHA-256（均为 64 位小写十六进制）。secrets 为 `RC_PLUS_UPDATE_SIGNING_KEY`、`RC_PLUS_ANDROID_KEYSTORE_B64`、`RC_PLUS_ANDROID_KEYSTORE_PASSWORD`、`RC_PLUS_ANDROID_KEY_ALIAS`、`RC_PLUS_ANDROID_KEY_PASSWORD`。签名材料由持有人保管、离线备份，不进仓库、聊天或日志。
 - `CHANGELOG.md` 必须有对应版本的非空小节，例如 `## 1.3.6-1`。只写用户可感知的变化和必要操作。仓库变量 `RC_PLUS_RELEASE_ENABLED=true` 允许自用发布；只有指向自用 `main` 最新提交的新 `plus-vX.Y.Z-N` 标签触发。先核实首发结果，再独立确认是否恢复定时任务。
 
 ### 每日检查（Herdr hcron，本机时间 04:30）
