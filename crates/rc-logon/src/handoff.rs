@@ -45,9 +45,16 @@ const SECRET_CAP: usize = 1032; // 1024 UTF-16 units + NUL, rounded to a DPAPI b
 pub const TTL_MS: u64 = 10_000;
 const READY: u32 = 1;
 const CLAIMED: u32 = 2;
-const ACCEPTED: u32 = 3;
-const REJECTED: u32 = 4;
 const CANCELLED: u32 = 5;
+
+// 共享内存中的旧状态码保持不变。凭据交接失败时 Windows 尚未校验密码。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum SignInResult {
+    Accepted = 3,
+    Rejected = 4,
+    Unavailable = 6,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -317,12 +324,12 @@ impl Pending {
         Ok(pending)
     }
 
-    pub fn result(&self) -> Option<bool> {
-        match self.view.state().load(Ordering::Acquire) {
-            ACCEPTED => Some(true),
-            REJECTED => Some(false),
-            _ => None,
-        }
+    pub fn result(&self) -> Option<SignInResult> {
+        let state = self.view.state().load(Ordering::Acquire);
+        use SignInResult::*;
+        [Accepted, Rejected, Unavailable]
+            .into_iter()
+            .find(|result| *result as u32 == state)
     }
 }
 
@@ -404,7 +411,7 @@ impl Incoming {
                 CRYPTPROTECTMEMORY_CROSS_PROCESS,
             )
         } {
-            self.report(false);
+            self.report(SignInResult::Unavailable);
             return Err(error);
         }
         Ok(secret)
@@ -414,14 +421,14 @@ impl Incoming {
         if let Ok(request) = Self::open_in_state(CLAIMED)
             && request.nonce() == nonce
         {
-            request.report(accepted);
+            request.report(if accepted { SignInResult::Accepted } else { SignInResult::Rejected });
         }
     }
 
-    pub(crate) fn report(&self, accepted: bool) {
+    pub(crate) fn report(&self, result: SignInResult) {
         let _ = self.view.state().compare_exchange(
             CLAIMED,
-            if accepted { ACCEPTED } else { REJECTED },
+            result as u32,
             Ordering::Release,
             Ordering::Relaxed,
         );

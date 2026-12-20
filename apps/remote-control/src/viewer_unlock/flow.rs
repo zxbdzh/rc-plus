@@ -82,22 +82,24 @@ impl ValidatedOffer {
     }
 }
 
-/// Accepted is 0. Every other response is a refusal, including an unknown future status.
+/// Only a rejected sign-in invalidates the stored password. Other failures do not establish that it was wrong.
 pub(super) fn handle_result(
     peer: EndpointId,
     account: &[u8],
     status: u8,
     credentials: &impl Credentials,
 ) -> Result<ResultMessage> {
-    if status == 0 {
-        return Ok(ResultMessage::Accepted);
-    }
-    credentials.delete(&entry_name(peer, account))?;
     match status {
-        1 => Ok(ResultMessage::Rejected),
+        0 => Ok(ResultMessage::Accepted),
+        1 => {
+            credentials.delete(&entry_name(peer, account))?;
+            Ok(ResultMessage::Rejected)
+        }
         2 => Ok(ResultMessage::Expired),
         3 => Ok(ResultMessage::Invalid),
-        _ => bail!("unknown unlock result status {status}; saved password removed"),
+        4 => Ok(ResultMessage::WindowsTimeout),
+        5 => Ok(ResultMessage::WindowsUnavailable),
+        _ => bail!("unknown unlock result status {status}"),
     }
 }
 
@@ -107,6 +109,8 @@ pub(super) enum ResultMessage {
     Rejected,
     Expired,
     Invalid,
+    WindowsTimeout,
+    WindowsUnavailable,
 }
 
 #[cfg(test)]
@@ -177,6 +181,19 @@ mod tests {
         assert_eq!(store.reads.get(), 0);
     }
 
+    #[test]
+    fn only_explicit_sign_in_rejection_invalidates_a_saved_password() {
+        let peer = SecretKey::generate().public();
+        let store = MemoryCredentials::default();
+        for (status, expected) in [
+            (2, ResultMessage::Expired), (3, ResultMessage::Invalid),
+            (4, ResultMessage::WindowsTimeout), (5, ResultMessage::WindowsUnavailable),
+        ] {
+            assert_eq!(handle_result(peer, &[0, 5], status, &store).unwrap(), expected);
+        }
+        assert!(handle_result(peer, &[0, 5], 255, &store).is_err());
+        assert_eq!(store.deletes.get(), 0);
+    }
     #[test]
     fn refusal_status_deletes_only_the_matching_saved_password() {
         let peer = SecretKey::generate().public();

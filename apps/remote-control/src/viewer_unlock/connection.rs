@@ -126,8 +126,10 @@ impl UnlockConnection {
                 tr("远端已接受解锁请求", "Remote unlock accepted").to_owned()
             }
             Ok(flow::ResultMessage::Rejected) => tr("密码被拒绝，已删除保存的密码；远程会话仍可使用", "Password rejected; saved password removed. Remote session remains open.").to_owned(),
-            Ok(flow::ResultMessage::Expired) => tr("解锁请求已过期，已删除保存的密码", "Unlock offer expired; saved password removed").to_owned(),
-            Ok(flow::ResultMessage::Invalid) => tr("解锁请求无效，已删除保存的密码", "Invalid unlock request; saved password removed").to_owned(),
+            Ok(flow::ResultMessage::Expired) => tr("解锁邀请已过期，请使用新邀请", "Unlock invitation expired. Use a new invitation.").to_owned(),
+            Ok(flow::ResultMessage::Invalid) => tr("解锁请求无效，请重新连接", "Invalid unlock request. Reconnect and try again.").to_owned(),
+            Ok(flow::ResultMessage::WindowsTimeout) => tr("Windows 未确认解锁，请检查远程画面", "Windows did not confirm unlock. Check the remote screen.").to_owned(),
+            Ok(flow::ResultMessage::WindowsUnavailable) => tr("Windows 登录组件未就绪，请在远端显示登录界面后重试", "Windows sign-in is unavailable. Show the remote sign-in screen and retry.").to_owned(),
             Err(error) => format!("{}{error}", tr("解锁失败：", "Unlock failed: ")),
         };
         self.notice(message);

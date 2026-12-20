@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use rc_logon::handoff::{self, Pending, TTL_MS};
+use rc_logon::handoff::{self, Pending, SignInResult, TTL_MS};
 use windows::{
     Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -69,11 +69,15 @@ pub fn publish(sid: &str, nonce: [u8; 32], secret: &[u8], deadline: Instant) -> 
 
 pub fn wait_result(
     pending: Pending,
+    account: &str,
     deadline: Instant,
     cancelled: impl Fn() -> bool,
-) -> Option<bool> {
-    while !cancelled() {
-        if let Some(result) = pending.result() {
+) -> Option<SignInResult> {
+    while !cancelled() && Instant::now() < deadline {
+        if let Some(result) = confirmed_result(pending.result(), || {
+            crate::desktop::session_locked(true) == Some(false)
+                && handoff::account_sid().ok().as_deref() == Some(account)
+        }) {
             return Some(result);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -83,4 +87,27 @@ pub fn wait_result(
         std::thread::sleep(remaining.min(Duration::from_millis(25)));
     }
     None
+}
+
+// 登录回调可能早于桌面切换。只有原控制台账号解除锁定后才允许主控端保存密码。
+fn confirmed_result(
+    result: Option<SignInResult>,
+    unlocked: impl FnOnce() -> bool,
+) -> Option<SignInResult> {
+    result.filter(|status| *status != SignInResult::Accepted || unlocked())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SignInResult::*, confirmed_result};
+
+    #[test]
+    fn only_accept_after_both_sign_in_and_console_unlock() {
+        assert_eq!(confirmed_result(None, || true), None);
+        assert_eq!(confirmed_result(Some(Accepted), || false), None);
+        assert_eq!(confirmed_result(Some(Accepted), || true), Some(Accepted));
+        for status in [Unavailable, Rejected] {
+            assert_eq!(confirmed_result(Some(status), || panic!()), Some(status));
+        }
+    }
 }

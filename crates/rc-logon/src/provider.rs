@@ -40,7 +40,7 @@ use windows::{
 };
 use zeroize::Zeroizing;
 
-use crate::handoff::{Incoming, request_signaled, verify_logonui};
+use crate::handoff::{Incoming, SignInResult, request_signaled, verify_logonui};
 
 const CLSID: GUID = GUID::from_u128(0x33cb3cf4_be30_42ae_8541_44a68c7c57cb);
 const LABEL: PCWSTR = w!("Remote Control");
@@ -371,7 +371,7 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
                     response.write(CPGSR_RETURN_CREDENTIAL_FINISHED);
                 }
             }
-            Err(_) => request.report(false),
+            Err(_) => request.report(SignInResult::Unavailable),
         }
         Ok(())
     }

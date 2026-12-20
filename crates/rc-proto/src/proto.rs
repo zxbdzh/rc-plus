@@ -596,7 +596,7 @@ pub enum Msg {
     ViewerCaps { unlock: bool, power: bool },
     UnlockOffer { nonce: Vec<u8>, recipient: Vec<u8>, account: Vec<u8>, binding: Vec<u8> },
     UnlockSubmit { nonce: Vec<u8>, enc: Vec<u8>, ciphertext: Vec<u8> },
-    /// status：0 accepted、1 rejected、2 expired、3 invalid。
+    /// status：0 已解锁，1 登录被拒，2 邀请过期，3 无效，4 Windows 未确认，5 登录组件未就绪。
     UnlockResult { nonce: Vec<u8>, status: u8 },
     /// action：0 关机、1 重启。
     PowerRequest { action: u8, request_id: u32 },
@@ -1657,7 +1657,7 @@ mod tests {
         for unlock in [false, true] {
             for power in [false, true] { messages.push((52, Msg::ViewerCaps { unlock, power })); }
         }
-        for status in 0..=3 { messages.push((55, Msg::UnlockResult { nonce: nonce.clone(), status })); }
+        for status in 0..=5 { messages.push((55, Msg::UnlockResult { nonce: nonce.clone(), status })); }
         for action in 0..=1 { messages.push((56, Msg::PowerRequest { action, request_id: 0x8123_4567 })); }
         for accepted in [false, true] {
             messages.push((57, Msg::PowerReply { request_id: u32::MAX, accepted, reason: "电源授权已关闭".into() }));

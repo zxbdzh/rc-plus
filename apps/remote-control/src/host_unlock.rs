@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use iroh::endpoint::Connection;
-use rc_logon::handoff::TTL_MS;
+use rc_logon::handoff::{SignInResult, TTL_MS};
 use rc_unlock::{OFFER_TTL, ReceiverKey, SESSION_BINDING_LABEL, transcript};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -18,6 +18,8 @@ const ACCEPTED: u8 = 0;
 const REJECTED: u8 = 1;
 const EXPIRED: u8 = 2;
 const INVALID: u8 = 3;
+const WINDOWS_TIMEOUT: u8 = 4;
+const WINDOWS_UNAVAILABLE: u8 = 5;
 
 pub(super) fn supported(service: bool, read_only: bool, conn: &Connection) -> bool {
     service && !read_only && authorized(conn)
@@ -79,7 +81,7 @@ impl Session {
 
     /// 账号没变且没有待补发的失败提交时，不重复发邀请。
     fn wants_offer(&self, account: &Option<String>) -> bool {
-        self.retry.swap(false, Ordering::Relaxed) || *account != self.offered_account
+        self.retry.swap(false, Ordering::Acquire) || *account != self.offered_account
     }
 
     pub(super) async fn refresh(&mut self, conn: &Connection, out: &UnboundedSender<Msg>) {
@@ -167,15 +169,16 @@ impl Session {
                 let retry = self.retry.clone();
                 tokio::task::spawn_blocking(move || {
                     let result = complete(offer, &conn, &enc, &ciphertext);
-                    if result != ACCEPTED {
-                        retry.store(true, Ordering::Relaxed);
-                    }
+                    // 先排入本次结果，避免下一次邀请被仍在等待的主控端丢弃。
                     reply(&conn, &out, nonce, result);
+                    if result != ACCEPTED {
+                        retry.store(true, Ordering::Release);
+                    }
                 });
             }
             Err(EXPIRED) => {
-                self.retry.store(true, Ordering::Relaxed);
                 reply(&conn, &out, nonce, EXPIRED);
+                self.retry.store(true, Ordering::Release);
             }
             Err(status) => reply(&conn, &out, nonce, status),
         }
@@ -209,17 +212,18 @@ fn complete(offer: Offer, conn: &Connection, enc: &[u8], ciphertext: &[u8]) -> u
     let pending = logon_handoff::publish(&offer.account, offer.nonce, &secret, deadline);
     drop(secret);
     match pending {
-        Ok(pending) => match logon_handoff::wait_result(pending, deadline, || {
+        Ok(pending) => match logon_handoff::wait_result(pending, &offer.account, deadline, || {
             conn.close_reason().is_some()
         }) {
-            Some(true) => ACCEPTED,
-            Some(false) => REJECTED,
-            None => EXPIRED,
+            Some(SignInResult::Accepted) => ACCEPTED,
+            Some(SignInResult::Rejected) => REJECTED,
+            Some(SignInResult::Unavailable) => WINDOWS_UNAVAILABLE,
+            None => WINDOWS_TIMEOUT,
         },
         Err(_) if Instant::now() >= offer.expires => EXPIRED,
         Err(e) => {
             log!("Windows credential handoff unavailable: {e:#}");
-            REJECTED
+            WINDOWS_UNAVAILABLE
         }
     }
 }
