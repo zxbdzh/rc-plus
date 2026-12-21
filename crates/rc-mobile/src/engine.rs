@@ -15,6 +15,7 @@ use std::{
 use anyhow::{Result, anyhow};
 use iroh::{Endpoint, EndpointId, RelayUrl, SecretKey, endpoint::Connection};
 use rc_ident::{
+    batch_code::BatchCode,
     conn_code::{ConnCode, Find},
     relay_code::RelayCode,
 };
@@ -408,6 +409,13 @@ fn paste_input_error_for(empty: bool, en: bool) -> PasteResult {
         ))
     };
     PasteResult { ok: false, kind: kind.into(), message: message.into(), device_id: None }
+}
+fn batch_code_hint(en: bool) -> &'static str {
+    tr_for(
+        en,
+        "这是批量装机码（rcb1...），在待入组的电脑上执行 remote-control.exe set allow <码> 后它会自动报到；手机配对请用电脑上的 rc1... 连接码",
+        "That is a batch deployment code (rcb1...). Run remote-control.exe set allow <code> on the host you want to enroll; phones pair with the rc1... code instead.",
+    )
 }
 
 fn relay_timeout_for(en: bool) -> &'static str {
@@ -1292,6 +1300,16 @@ impl Engine {
                     message: e.to_string(),
                     device_id: None,
                 },
+            };
+        }
+
+        // 批量装机码只能喂给被控电脑的 `set allow`，手机上贴它必定失败；单独说清楚，别让用户以为是码坏了
+        if BatchCode::find(trimmed).is_some() {
+            return PasteResult {
+                ok: false,
+                kind: "batch".into(),
+                message: batch_code_hint(is_english()).into(),
+                device_id: None,
             };
         }
 
@@ -4375,6 +4393,8 @@ mod keep_tests {
                 }
             }
             assert_eq!(relay_timeout_for(en), timeout);
+            assert!(batch_code_hint(en).contains("rcb1"));
+            assert!(batch_code_hint(en).contains(if en { "batch deployment" } else { "批量装机码" }));
             assert!(remembered_text_for("Test", en).contains(if en { "“Test”" } else { "「Test」" }));
             assert!(forgotten_text_for("Test", en).contains(if en { "removed" } else { "删除" }));
         }
