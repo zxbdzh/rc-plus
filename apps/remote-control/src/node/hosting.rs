@@ -154,8 +154,6 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     let paired;
     #[cfg(win_mac_desktop)]
     let peer_id = device.to_string();
-    #[cfg(win_mac_desktop)]
-    let allow_remote_unlock;
     {
         // Approval can race a local downgrade or removal. Either revocation
         // already cut this slot, or it must see our registered connection.
@@ -176,10 +174,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             crate::sessions::track_slot(&conn, slot);
         }
         #[cfg(win_mac_desktop)]
-        {
-            allow_remote_unlock = st.settings.allow_remote_unlock;
-            host::register_desktop(&conn, &hello, &peer_id, slot);
-        }
+        host::register_desktop(&conn, &hello, &peer_id, slot);
     }
     #[cfg(windows)]
     let startup = crate::pipeline::StartupTiming::new(conn.stable_id(), hello_at, Instant::now());
@@ -230,7 +225,6 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
                 host::PowerGrant { enabled, my_device, same_peer }
             }
         }),
-        allow_remote_unlock,
         floor,
         #[cfg(windows)] startup,
     )

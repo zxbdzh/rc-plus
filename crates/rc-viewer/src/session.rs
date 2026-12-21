@@ -87,7 +87,7 @@ pub trait Callback: Send + Sync + 'static {
     fn on_audio_state(&self, session_token: u64, audio_json: &str);
     fn on_audio_pcm(&self, session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
     fn on_route_changed(&self, session_token: u64, relay_only: bool);
-    fn on_privacy_screen_state(&self, _token: u64, _on: bool, _error: &str, _allowed: bool) {}
+    fn on_privacy_screen_state(&self, _token: u64, _on: bool, _error: &str, _allowed: bool, _physical: bool) {}
     fn on_lock_state(&self, _token: u64, _locked: bool, _can_unlock: bool) {}
     fn on_unlock_reply(&self, _token: u64, _ok: bool, _reason: u8) {}
     fn on_gamepad_rumble(&self, _session_token: u64, _slot: i32, _large_motor: i32, _small_motor: i32) {}
@@ -2154,8 +2154,8 @@ async fn run_session(
                 Msg::PowerReply { request_id, accepted, reason } if caps.lock().unwrap().negotiated().1 => {
                     cb.on_power_reply(token, request_id, accepted, &reason);
                 }
-                Msg::PrivacyScreenState { on, error, allowed, .. } => {
-                    cb.on_privacy_screen_state(token, on, &error, allowed);
+                Msg::PrivacyScreenState { on, error, allowed, physical } => {
+                    cb.on_privacy_screen_state(token, on, &error, allowed, physical);
                 }
                 Msg::LockState { locked, can_unlock } => {
                     cb.on_lock_state(token, locked, can_unlock);

@@ -394,7 +394,6 @@ pub async fn session(
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
     power_grant: Arc<dyn Fn() -> PowerGrant + Send + Sync>,
-    allow_remote_unlock: bool,
     floor: crate::cc::Floor,
     #[cfg(windows)] startup: pipeline::StartupTiming,
 ) -> Result<()> {
@@ -415,7 +414,6 @@ pub async fn session(
         privacy.clone(),
         allow_privacy,
         power_grant,
-        allow_remote_unlock,
         floor,
         &mut disconnect_grace,
         &mut cancelled_prepare,
@@ -617,7 +615,6 @@ async fn stream(
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
     power_grant: Arc<dyn Fn() -> PowerGrant + Send + Sync>,
-    allow_remote_unlock: bool,
     floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
     cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
@@ -635,7 +632,7 @@ async fn stream(
     let allow_privacy = shared_services && allow_privacy && !read_only;
     #[cfg(windows)]
     let unlock_supported = crate::host_unlock::supported(service && shared_services, read_only, conn);
-    let can_unlock = cfg!(windows) && service && allow_privacy && allow_remote_unlock;
+    let can_unlock = cfg!(windows) && service && allow_privacy;
     let sh = Arc::new(PipeShared {
         #[cfg(windows)]
         read_only,

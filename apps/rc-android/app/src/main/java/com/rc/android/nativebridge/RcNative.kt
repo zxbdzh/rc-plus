@@ -41,7 +41,7 @@ interface NativeCallback {
     fun onVdisplayError(sessionToken: Long, message: String)
     fun onGamepadRumble(sessionToken: Long, slot: Int, largeMotor: Int, smallMotor: Int)
     fun onGamepadDriverStatus(sessionToken: Long, status: Int, error: String)
-    fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean)
+    fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean, physical: Boolean)
     fun onLockState(sessionToken: Long, locked: Boolean, canUnlock: Boolean) {}
     fun onUnlockResult(sessionToken: Long, ok: Boolean, reason: Int) {}
     fun onVdisplayPref(sessionToken: Long, prefJson: String)
@@ -122,6 +122,7 @@ object RcNative {
     external fun nativeSubmitUnlock(sessionToken: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray, secret: ByteArray): Boolean
     external fun nativeRequestPower(sessionToken: Long, binding: ByteArray, action: Int, requestId: Int): Boolean
     external fun nativeSetAutoPrivacy(idHex: String, sessionToken: Long, on: Boolean)
+    external fun nativeSetPrivacyOverlay(idHex: String, sessionToken: Long, overlay: Boolean)
     external fun nativeSetLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean)
     external fun nativeSendLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean)
     const val WIN_WATCH_OFF = 0
