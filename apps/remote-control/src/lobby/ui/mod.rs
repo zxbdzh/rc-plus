@@ -54,6 +54,8 @@ mod palette;
 mod remote_admin;
 mod settings;
 mod widgets;
+#[cfg(windows)]
+mod windows_unlock;
 
 use self::{
     card_files::TextSendModal,
@@ -272,6 +274,8 @@ pub struct App {
     pub(super) why: Option<EndpointId>,
     confirm: Option<Confirm>,
     text_send: Option<TextSendModal>,
+    #[cfg(windows)]
+    unlock_settings: Option<windows_unlock::Settings>,
     incoming_text: Option<(String, String)>,
     /// The name in the settings while it is edited.
     pub(super) name: String,
@@ -351,6 +355,8 @@ impl App {
             why: None,
             confirm: None,
             text_send: None,
+            #[cfg(windows)]
+            unlock_settings: None,
             incoming_text: None,
             name: String::new(),
             saved: None,
@@ -465,7 +471,11 @@ impl host::LobbyApp for App {
         self.hide_to_tray(ctx);
     }
 
-    fn on_focus_lost(&mut self) { self.cancel_hotkey_recording(); }
+    fn on_focus_lost(&mut self) {
+        self.cancel_hotkey_recording();
+        #[cfg(windows)]
+        self.b.lobby_lost_focus();
+    }
 
     fn on_exit(&mut self) {
         self.cancel_hotkey_recording();
@@ -623,10 +633,14 @@ impl host::LobbyApp for App {
                 }
             }
         }
-        if self.confirm.is_none() && self.text_send.is_none() {
+        #[cfg(windows)]
+        let unlock_open = self.unlock_settings.is_some();
+        #[cfg(not(windows))]
+        let unlock_open = false;
+        if !unlock_open && self.confirm.is_none() && self.text_send.is_none() {
             self.paste_anywhere(&ctx);
         }
-        let esc = ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let esc = !unlock_open && ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if esc && self.remote_cfg.is_some() {
             self.remote_cfg = None;
         } else if esc && self.confirm.is_some() {
@@ -714,12 +728,14 @@ impl host::LobbyApp for App {
             .rect;
         self.qr_popover(&ctx, &snap);
         self.toasts(&ctx, content);
-        if self.text_send.is_none() && self.confirm.is_none() && self.remote_cfg.is_none() && self.qr.is_none() {
+        if !unlock_open && self.text_send.is_none() && self.confirm.is_none() && self.remote_cfg.is_none() && self.qr.is_none() {
             card_files::text_card(&ctx, &mut self.incoming_text);
         }
         self.confirm_dialog(&ctx);
         self.text_send_dialog(&ctx);
         self.remote_config_dialog(&ctx, &snap);
+        #[cfg(windows)]
+        self.unlock_dialog(&ctx, &snap);
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 }
@@ -748,6 +764,8 @@ impl App {
         self.toasts.clear();
         self.renaming = None;
         self.confirm = None;
+        #[cfg(windows)]
+        { self.unlock_settings = None; }
         if self.text_send.take().is_some() {
             card_files::clear_text_input(ctx);
         }
@@ -1078,7 +1096,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn remote_update_and_power_actions_appear_in_both_device_menus() {
+    fn remote_update_unlock_and_power_actions_appear_in_both_device_menus() {
         use super::host::LobbyApp;
         use egui::{Event, PointerButton};
         // A trusted device does not need permission to control us for us to control it.
@@ -1120,7 +1138,8 @@ mod tests {
                 let egui::Shape::Text(t) = &s.shape else { return None };
                 Some((t.galley.text(), t.visual_bounding_rect(), s.clip_rect))
             }).collect();
-            for label in [tr("文件", "Files"), tr("远程升级", "Remote Update"), tr("关机", "Shut down"),
+            for label in [tr("文件", "Files"), tr("Windows 解锁", "Windows unlock"),
+                tr("远程升级", "Remote Update"), tr("关机", "Shut down"),
                 tr("重启", "Restart"), tr("连入后确认", "After connecting"), tr("删除", "Remove")] {
                 assert!(labels.iter().any(|(s, rect, clip)| *s == label && screen.intersect(*clip).contains_rect(*rect)),
                     "{button:?}: {label} missing or clipped: {labels:?}");

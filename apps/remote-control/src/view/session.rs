@@ -370,6 +370,8 @@ pub(super) fn run_connected(
     let init_screen = crate::quality::screen();
     crate::quality::connect(plain_tx.clone());
     let primary = a.display.is_none();
+    #[cfg(windows)]
+    let viewer_key = a.key.clone();
     if primary {
         crate::audio::config::start(&id);
         crate::audio::config::connect(plain_tx.clone());
@@ -453,6 +455,11 @@ pub(super) fn run_connected(
                 .abort_handle();
             let (power, power_rx) = power::PowerConnection::new();
             let (unlock, unlock_rx) = crate::viewer_unlock::UnlockConnection::new(&conn, a.view_only);
+            #[cfg(windows)]
+            let manual_start = primary && a.proof_stdin && !a.popout_pipe && !a.view_only
+                && a.script.is_none() && !a.probe && handoff_deadline.is_none();
+            #[cfg(windows)]
+            unlock.configure(a.key.as_deref(), manual_start.then_some(sh.startup.initial.t_start));
             let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn), !a.view_only, power.clone(), unlock.clone());
             if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
                 rt.spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));
@@ -907,6 +914,8 @@ pub(super) fn run_connected(
                     .abort_handle();
                     let (power, power_rx) = power::PowerConnection::new();
                     let (unlock, unlock_rx) = crate::viewer_unlock::UnlockConnection::new(&new_conn, view_only);
+                    #[cfg(windows)]
+                    unlock.configure(viewer_key.as_deref(), None);
                     let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn), !view_only, power.clone(), unlock.clone());
                     if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&new_conn) {
                         tokio::spawn(connection::watch_lan_upgrade(lan_ep, lan_conn));

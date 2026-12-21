@@ -275,6 +275,7 @@ pub fn gamepad_focus_state(self_focused: &AtomicBool) -> (bool, bool, u64) {
 }
 
 pub(super) fn set_focused(on: bool) {
+    if !on { crate::viewer_unlock::disarm(); }
     if let Some(s) = STATE.get() {
         s.focused.store(on && s.input, Ordering::Release);
     }

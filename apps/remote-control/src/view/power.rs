@@ -122,6 +122,10 @@ pub(super) fn listen_to_lobby() -> std::io::Result<()> {
         status("power_ready");
         let mut byte = [0];
         while input.read_exact(&mut byte).is_ok() {
+            if byte[0] == b'U' {
+                crate::viewer_unlock::arm();
+                continue;
+            }
             let Some(action) = PowerAction::from_prompt_byte(byte[0]) else { break };
             let mut slot = LOBBY_PROMPT.lock().unwrap();
             if slot.is_none() {
