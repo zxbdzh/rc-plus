@@ -20,6 +20,7 @@ Control a Windows, macOS, or Linux computer from an Android phone or tablet (aut
 - **Self-hosted relay**: tap **+** and paste or scan an `rcr1…` relay code to join the relay group; connecting to a new PC still requires a connection code or LAN discovery plus approval. With multiple relays configured, the app automatically picks the best one by RTT and loss; you can also choose an optional **Primary Relay** in Settings (automatically fails over if the primary degrades and switches back after 30 s stable; combining a primary relay with **Relay only** pins traffic to that relay for testing).
 - **Cancel while waiting**: pressing Back once while waiting for approval on the PC cancels immediately and dismisses the prompt on the PC.
 - **Remember**: tap **Remember** on a device card; once the PC agrees, both sides keep each other. From then on, tap to connect whenever the PC is online (also with the lobby window closed, if the background service is installed). The `···` button on a card re-checks the connection or forgets the device.
+- **Windows unlock (updated source)** Remembering a PC does not save its password. Use **··· → Windows unlock** on a saved PC to preset, replace or forget its password even while offline. [First unlock and automatic unlock conditions](rc-plus.en.md#windows-auto-unlock)
 - **Device name**: gear → **Device Name**. This is the name the PC shows for this phone; leave it empty to use the phone model.
 
 ## 2. After connecting
