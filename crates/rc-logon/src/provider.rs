@@ -84,7 +84,9 @@ unsafe extern "system" fn DllGetClassObject(
     if unsafe { *clsid } != CLSID {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
+    crate::trace!("DllGetClassObject pid={}", std::process::id());
     if let Err(error) = verify_logonui(std::process::id()) {
+        crate::trace!("logonui check failed: {:#x}", error.code().0);
         return error.code();
     }
     let factory: IClassFactory = Factory.into();
@@ -136,6 +138,7 @@ impl Drop for Provider {
 impl ICredentialProvider_Impl for Provider_Impl {
     fn SetUsageScenario(&self, scenario: CREDENTIAL_PROVIDER_USAGE_SCENARIO, _: u32) -> Result<()> {
         self.scenario.store(scenario.0, Ordering::Release);
+        crate::trace!("usage scenario {}", scenario.0);
         self.message_type()?;
         Ok(())
     }
@@ -148,6 +151,7 @@ impl ICredentialProvider_Impl for Provider_Impl {
     }
 
     fn Advise(&self, events: Ref<ICredentialProviderEvents>, context: usize) -> Result<()> {
+        crate::trace!("advise");
         self.stop_notifier()?;
         let events = AgileReference::new(events.as_ref().ok_or(E_POINTER)?)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -166,6 +170,7 @@ impl ICredentialProvider_Impl for Provider_Impl {
                         None
                     };
                     if nonce.is_some() && nonce != last {
+                        crate::trace!("notifier: request signaled");
                         if let Ok(proxy) = events.resolve() {
                             let _ = unsafe { proxy.CredentialsChanged(context) };
                         }
@@ -228,11 +233,20 @@ impl ICredentialProvider_Impl for Provider_Impl {
         if count.is_null() || default.is_null() || automatic.is_null() {
             return Err(E_POINTER.into());
         }
-        let nonce = self
-            .message_type()
-            .ok()
-            .and_then(|_| Incoming::open().ok())
-            .map(|request| request.nonce());
+        let nonce = match self.message_type() {
+            Ok(_) => match Incoming::open() {
+                Ok(request) => Some(request.nonce()),
+                Err(error) => {
+                    crate::trace!("count: open failed {:#x}", error.code().0);
+                    None
+                }
+            },
+            Err(error) => {
+                crate::trace!("count: scenario rejected {:#x}", error.code().0);
+                None
+            }
+        };
+        crate::trace!("count={}", u32::from(nonce.is_some()));
         *self
             .enumerated
             .lock()
@@ -354,24 +368,38 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
             text.write(PWSTR::null());
             icon.write(CPSI_NONE);
         }
-        let Ok(request) = Incoming::open() else {
-            return Ok(());
+        crate::trace!("GetSerialization");
+        let request = match Incoming::open() {
+            Ok(request) => request,
+            Err(error) => {
+                crate::trace!("serialize: open failed {:#x}", error.code().0);
+                return Ok(());
+            }
         };
         if request.nonce() != self.nonce {
+            crate::trace!("serialize: stale nonce");
             return Ok(());
         }
-        let Ok(secret) = request.claim() else {
-            return Ok(());
+        let secret = match request.claim() {
+            Ok(secret) => secret,
+            Err(error) => {
+                crate::trace!("serialize: claim failed {:#x}", error.code().0);
+                return Ok(());
+            }
         };
         match serialize(&request, &secret[..], self.message) {
             Ok(serialization) => {
+                crate::trace!("serialize: ok");
                 self.in_flight.store(true, Ordering::Release);
                 unsafe {
                     out.write(serialization);
                     response.write(CPGSR_RETURN_CREDENTIAL_FINISHED);
                 }
             }
-            Err(_) => request.report(SignInResult::Unavailable),
+            Err(_) => {
+                crate::trace!("serialize: failed");
+                request.report(SignInResult::Unavailable)
+            }
         }
         Ok(())
     }
@@ -391,6 +419,7 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
             icon.write(CPSI_NONE);
         }
         if self.in_flight.swap(false, Ordering::AcqRel) {
+            crate::trace!("report status={:#x}", status.0);
             Incoming::report_for(self.nonce, status.0 == 0 && substatus.0 == 0);
         }
         Ok(())

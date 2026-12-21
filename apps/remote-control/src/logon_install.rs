@@ -346,11 +346,19 @@ pub(crate) fn installed() -> bool {
 #[cfg(plus_bundled_logon)]
 pub(crate) fn refresh_installed() -> Result<()> {
     // 仅刷新已注册的自用组件；升级不代替用户安装或授权解锁。
-    if installed() {
-        let dest = installed_path()?;
-        let bytes = fs::read(&dest)?;
+    // installed() 会验证 DLL 存在，文件丢失时它恒为 false，等于永不修复，所以
+    // 这里改看安装记录：记录在、CLSID 仍指向我们的路径，就说明用户装过、只是文件没了。
+    let (_, clsid) = registration_keys();
+    let dest = installed_path()?;
+    let ours = Key::open(HKEY_LOCAL_MACHINE, INSTALL_RECORD).is_ok()
+        && Key::open(HKEY_LOCAL_MACHINE, &format!(r"{clsid}\InprocServer32"))
+            .and_then(|k| k.text(""))
+            .is_ok_and(|v| dest.to_str() == Some(&v));
+    if ours {
+        let bytes = fs::read(&dest).unwrap_or_default();
         if bytes.as_slice() != &include_bytes!(env!("RC_PLUS_LOGON_DLL"))[..] {
             stage_dll(&std::env::current_exe()?, &dest)?;
+            crate::log!("restored the Windows unlock credential provider");
         }
     }
     Ok(())
