@@ -38,8 +38,8 @@ use windows::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const MAPPING: windows::core::PCWSTR = w!("Local\\RemoteControlUnlockV1");
-const EVENT: windows::core::PCWSTR = w!("Local\\RemoteControlUnlockRequestV1");
+const MAPPING: windows::core::PCWSTR = w!("Global\\RemoteControlUnlockV1");
+const EVENT: windows::core::PCWSTR = w!("Global\\RemoteControlUnlockRequestV1");
 const SID_CAP: usize = 184;
 const SECRET_CAP: usize = 1032; // 1024 UTF-16 units + NUL, rounded to a DPAPI block.
 pub const TTL_MS: u64 = 10_000;

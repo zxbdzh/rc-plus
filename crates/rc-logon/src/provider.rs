@@ -3,7 +3,7 @@ use std::{
     mem::{size_of, size_of_val},
     ptr::{self, NonNull},
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicBool, AtomicI32, Ordering},
     },
     thread,
@@ -39,7 +39,11 @@ use windows::{
     },
 };
 use zeroize::Zeroizing;
-
+use windows::Win32::{
+    Foundation::LUID,
+    Security::{GetTokenInformation, TOKEN_STATISTICS, TokenStatistics},
+    System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
+};
 use crate::handoff::{Incoming, SignInResult, request_signaled, verify_logonui};
 
 const CLSID: GUID = GUID::from_u128(0x33cb3cf4_be30_42ae_8541_44a68c7c57cb);
@@ -99,31 +103,101 @@ extern "system" fn DllCanUnloadNow() -> HRESULT {
     S_FALSE
 }
 
+/// 进程级通知线程：LogonUI 会在枚举后立刻 UnAdvise 并释放 Provider 对象，
+/// 线程若跟着对象结束，就再也没人把新邀请变成锁屏上的磁贴。
+struct Notifier {
+    slot: Mutex<Option<(AgileReference<ICredentialProviderEvents>, usize)>>,
+    started: AtomicBool,
+}
+
+static NOTIFIER: Notifier = Notifier {
+    slot: Mutex::new(None),
+    started: AtomicBool::new(false),
+};
+
+fn ensure_notifier() {
+    if NOTIFIER.started.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("rc-logon-notify".into())
+        .spawn(|| {
+            if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.is_err() {
+                crate::trace!("notifier: COM init failed");
+                return;
+            }
+            crate::trace!("notifier started");
+            let mut last = None;
+            let mut beat = 0u32;
+            loop {
+                beat = beat.wrapping_add(1);
+                if beat % 300 == 0 {
+                    crate::trace!("notifier alive");
+                }
+                let nonce = if request_signaled() {
+                    Incoming::open().ok().map(|r| r.nonce())
+                } else {
+                    None
+                };
+                if nonce.is_some() && nonce != last {
+                    crate::trace!("notifier: request signaled");
+                    let target = NOTIFIER.slot.lock().ok().and_then(|slot| {
+                        slot.as_ref()
+                            .map(|(events, context)| (events.resolve().ok(), *context))
+                    });
+                    match target {
+                        Some((Some(proxy), context)) => {
+                            let _ = unsafe { proxy.CredentialsChanged(context) };
+                        }
+                        _ => crate::trace!("notifier: no registered events"),
+                    }
+                }
+                last = nonce;
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+    if spawned.is_err() {
+        NOTIFIER.started.store(false, Ordering::Release);
+        crate::trace!("notifier: spawn failed");
+    }
+}
+
+/// 控制台会话已有登录用户时，这次是解锁而不是新登录。
+fn console_logon_id() -> Option<LUID> {
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    let mut token = HANDLE::default();
+    unsafe { WTSQueryUserToken(session, &mut token).ok()? };
+    let token = unsafe { Owned::new(token) };
+    let mut stats = TOKEN_STATISTICS::default();
+    unsafe {
+        GetTokenInformation(
+            *token,
+            TokenStatistics,
+            Some((&mut stats as *mut TOKEN_STATISTICS).cast()),
+            size_of::<TOKEN_STATISTICS>() as u32,
+            ptr::null_mut(),
+        )
+        .ok()?;
+    }
+    Some(stats.AuthenticationId)
+}
+
 #[derive(Default)]
 #[implement(ICredentialProvider)]
 struct Provider {
     scenario: AtomicI32,
-    notifier: Mutex<Option<Arc<AtomicBool>>>,
     enumerated: Mutex<Option<[u8; 32]>>,
 }
 
 impl Provider {
-    fn stop_notifier(&self) -> Result<()> {
-        if let Some(stop) = self
-            .notifier
-            .lock()
-            .map_err(|_| Error::from_hresult(E_FAIL))?
-            .take()
-        {
-            stop.store(true, Ordering::Release);
-        }
-        Ok(())
-    }
-
     fn message_type(&self) -> Result<KERB_LOGON_SUBMIT_TYPE> {
+        // Windows 10 起 CPUS_LOGON 同时覆盖登录与解锁，只能靠控制台会话是否已有用户判断。
         match CREDENTIAL_PROVIDER_USAGE_SCENARIO(self.scenario.load(Ordering::Acquire)) {
-            CPUS_LOGON => Ok(KerbInteractiveLogon),
-            CPUS_UNLOCK_WORKSTATION => Ok(KerbWorkstationUnlockLogon),
+            CPUS_LOGON | CPUS_UNLOCK_WORKSTATION => Ok(if console_logon_id().is_some() {
+                KerbWorkstationUnlockLogon
+            } else {
+                KerbInteractiveLogon
+            }),
             _ => Err(E_NOTIMPL.into()),
         }
     }
@@ -131,10 +205,9 @@ impl Provider {
 
 impl Drop for Provider {
     fn drop(&mut self) {
-        let _ = self.stop_notifier();
+        crate::trace!("provider dropped (notifier kept)");
     }
 }
-
 impl ICredentialProvider_Impl for Provider_Impl {
     fn SetUsageScenario(&self, scenario: CREDENTIAL_PROVIDER_USAGE_SCENARIO, _: u32) -> Result<()> {
         self.scenario.store(scenario.0, Ordering::Release);
@@ -152,50 +225,17 @@ impl ICredentialProvider_Impl for Provider_Impl {
 
     fn Advise(&self, events: Ref<ICredentialProviderEvents>, context: usize) -> Result<()> {
         crate::trace!("advise");
-        self.stop_notifier()?;
         let events = AgileReference::new(events.as_ref().ok_or(E_POINTER)?)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        thread::Builder::new()
-            .name("rc-logon-notify".into())
-            .spawn(move || {
-                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.is_err() {
-                    return;
-                }
-                let mut last = None;
-                let mut beat = 0u32;
-                while !worker_stop.load(Ordering::Acquire) {
-                    beat = beat.wrapping_add(1);
-                    if beat % 300 == 0 {
-                        crate::trace!("notifier alive");
-                    }
-                    let nonce = if request_signaled() {
-                        Incoming::open().ok().map(|r| r.nonce())
-                    } else {
-                        None
-                    };
-                    if nonce.is_some() && nonce != last {
-                        crate::trace!("notifier: request signaled");
-                        if let Ok(proxy) = events.resolve() {
-                            let _ = unsafe { proxy.CredentialsChanged(context) };
-                        }
-                    }
-                    last = nonce;
-                    thread::sleep(Duration::from_millis(100));
-                }
-                drop(events);
-                unsafe { CoUninitialize() };
-            })
-            .map_err(|_| Error::from_hresult(E_FAIL))?;
-        *self
-            .notifier
+        *NOTIFIER
+            .slot
             .lock()
-            .map_err(|_| Error::from_hresult(E_FAIL))? = Some(stop);
+            .map_err(|_| Error::from_hresult(E_FAIL))? = Some((events, context));
+        ensure_notifier();
         Ok(())
     }
 
     fn UnAdvise(&self) -> Result<()> {
-        // 不停通知线程：LogonUI 常在枚举后立刻 UnAdvise，停掉它就再也收不到新邀请。
+        // 保留订阅与线程：LogonUI 常在枚举后立刻 UnAdvise 并释放对象。
         crate::trace!("unadvise (notifier kept)");
         Ok(())
     }
@@ -299,7 +339,8 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
         Ok(())
     }
     fn SetSelected(&self) -> Result<BOOL> {
-        Ok(false.into())
+        // 有待处理请求时让 LogonUI 立刻序列化，不等用户点击。
+        Ok(true.into())
     }
     fn SetDeselected(&self) -> Result<()> {
         Ok(())
@@ -528,6 +569,9 @@ fn serialize(
 
     let mut logon = KERB_INTERACTIVE_UNLOCK_LOGON::default();
     logon.Logon.MessageType = message;
+    if let Some(id) = console_logon_id() {
+        logon.LogonId = id;
+    }
     let mut offset = size_of::<KERB_INTERACTIVE_UNLOCK_LOGON>();
     let total = offset
         + size_of_val(&domain[..])
