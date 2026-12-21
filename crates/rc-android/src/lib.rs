@@ -454,15 +454,23 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_unlock_offer(&self, token: u64, nonce: &[u8], recipient: &[u8], account: &[u8], binding: &[u8]) {
+    fn on_unlock_offer(&self, token: u64, nonce: &[u8], recipient: &[u8], account: &[u8], binding: &[u8], access: &rc_proto::proto::UnlockAccess) {
         self.with_env(|env, obj| {
             if let (Ok(nonce), Ok(recipient), Ok(account), Ok(binding)) = (
                 env.byte_array_from_slice(nonce), env.byte_array_from_slice(recipient),
                 env.byte_array_from_slice(account), env.byte_array_from_slice(binding),
             ) {
-                let _ = env.call_method(obj, "onUnlockOffer", "(J[B[B[B[B)V", &[
+                use rc_proto::proto::UnlockAccess;
+                let (name, initial, denied) = match access {
+                    UnlockAccess::Trusted { name, initial } => (name.as_str(), *initial, false),
+                    UnlockAccess::NotGranted => ("", false, true),
+                    UnlockAccess::Unknown => ("", false, false),
+                };
+                let Ok(name) = env.new_string(name) else { return };
+                let _ = env.call_method(obj, "onUnlockOffer", "(J[B[B[B[BLjava/lang/String;ZZ)V", &[
                     JValue::Long(token as jlong), JValue::Object(&nonce), JValue::Object(&recipient),
-                    JValue::Object(&account), JValue::Object(&binding),
+                    JValue::Object(&account), JValue::Object(&binding), JValue::Object(&name),
+                    JValue::Bool(initial.into()), JValue::Bool(denied.into()),
                 ]);
             }
         });

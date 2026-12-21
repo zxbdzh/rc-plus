@@ -99,7 +99,7 @@ pub(super) fn spawn_ctrl_read(
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
                 Msg::PowerReply { request_id, accepted, reason } => power.reply(request_id, accepted, reason),
-                Msg::UnlockOffer { nonce, recipient, account, binding } => unlock.offer(crate::viewer_unlock::Offer { nonce, recipient, account, binding }),
+                Msg::UnlockOffer { nonce, recipient, account, binding, access } => unlock.offer(crate::viewer_unlock::Offer { nonce, recipient, account, binding, access }),
                 Msg::UnlockResult { nonce, status } => unlock.result(nonce, status),
                 Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),
                 Msg::Waiting => {

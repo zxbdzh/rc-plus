@@ -27,6 +27,9 @@ internal class UnlockAttempt(
     val account: ByteArray,
     val binding: ByteArray,
     val expiresAt: Long = SystemClock.elapsedRealtime() + UNLOCK_WINDOW_MS,
+    val accountName: String = "",
+    val initial: Boolean = false,
+    val denied: Boolean = false,
 ) {
     val credentialKey = unlockCredentialKey(endpoint, account)
     var secret: ByteArray? = null
@@ -121,12 +124,13 @@ internal class UnlockPowerController(
         return next
     }
 
-    fun offer(token: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray) {
+    fun offer(token: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray, accountName: String, initial: Boolean, denied: Boolean) {
         if (store == null || !isCurrent(token) ||
             nonce.size != 32 || recipient.size != 32 || binding.size != 32 || account.isEmpty()
         ) return
         val endpoint = RcNative.nativeUnlockEndpoint(token, binding).takeIf { it.isNotEmpty() } ?: return
-        val next = UnlockAttempt(token, endpoint, nonce, recipient, account, binding)
+        val next = UnlockAttempt(token, endpoint, nonce, recipient, account, binding,
+            accountName = accountName, initial = initial, denied = denied)
         if (!pending.defer(next)) showOffer(next)
     }
 

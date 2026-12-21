@@ -11,6 +11,7 @@ pub(crate) struct Offer {
     pub recipient: Vec<u8>,
     pub account: Vec<u8>,
     pub binding: Vec<u8>,
+    pub access: rc_proto::proto::UnlockAccess,
 }
 
 #[derive(Clone)]
@@ -156,6 +157,7 @@ mod tests {
             recipient: vec![2; 32],
             account: vec![0, 5],
             binding: binding.to_vec(),
+            access: rc_proto::proto::UnlockAccess::Unknown,
         }
     }
 

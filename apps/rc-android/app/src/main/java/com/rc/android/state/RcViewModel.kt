@@ -2368,8 +2368,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onUnlockOffer(sessionToken: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray) {
-        mainHandler.post { unlockPower.offer(sessionToken, nonce, recipient, account, binding) }
+    override fun onUnlockOffer(sessionToken: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray, accountName: String, initial: Boolean, denied: Boolean) {
+        mainHandler.post { unlockPower.offer(sessionToken, nonce, recipient, account, binding, accountName, initial, denied) }
     }
 
     override fun onUnlockResult(sessionToken: Long, nonce: ByteArray, status: Int) {

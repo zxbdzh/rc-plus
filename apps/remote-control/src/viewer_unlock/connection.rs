@@ -235,7 +235,7 @@ mod tests {
     fn connection(read_only: bool) -> (Arc<UnlockConnection>, mpsc::UnboundedReceiver<Msg>) {
         UnlockConnection::with_binding(iroh::SecretKey::generate().public(), Some([3; 32]), read_only, true)
     }
-    fn offer(binding: u8) -> Offer { Offer { nonce: vec![1; 32], recipient: vec![2; 32], account: vec![5], binding: vec![binding; 32] } }
+    fn offer(binding: u8) -> Offer { Offer { nonce: vec![1; 32], recipient: vec![2; 32], account: vec![5], binding: vec![binding; 32], access: crate::proto::UnlockAccess::Unknown } }
 
     #[test]
     fn unlock_caps_sent_once_per_control_stream() {

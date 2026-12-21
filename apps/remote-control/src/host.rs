@@ -896,6 +896,9 @@ async fn stream(
     let allow_privacy = shared_services && allow_privacy && !read_only;
     #[cfg(windows)]
     let unlock_supported = crate::host_unlock::supported(service && shared_services, read_only, conn);
+    #[cfg(windows)]
+    let initial_account = (unlock_supported && !vdisp_hello.rejoin)
+        .then(|| crate::logon_handoff::active_account().ok()).flatten();
     let sh = Arc::new(PipeShared {
         #[cfg(windows)]
         read_only,
@@ -1564,7 +1567,7 @@ async fn stream(
         eligible_parent,
         conn,
         allow_privacy,
-        &*power_grant,
+        power_grant,
         &power_tx,
         service,
         read_only,
@@ -1575,6 +1578,8 @@ async fn stream(
         &gamepad_install_seen,
         #[cfg(windows)]
         unlock_supported,
+        #[cfg(windows)]
+        initial_account,
     )
     .await;
     drop(parent); // revoke and close children before cleanup or any topology restore
@@ -1974,6 +1979,8 @@ fn touch_wait(now: Instant, poll_at: Instant, flush_at: Option<Instant>, peer_de
 pub(crate) struct PowerGrant {
     pub enabled: bool,
     pub my_device: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub denied: bool,
     pub same_peer: bool,
 }
 
@@ -2034,7 +2041,7 @@ async fn control_loop(
     eligible_parent: Option<&Connection>,
     conn: &Connection,
     allow_privacy: bool,
-    power_grant: &(dyn Fn() -> PowerGrant + Send + Sync),
+    power_grant: Arc<dyn Fn() -> PowerGrant + Send + Sync>,
     power_tx: &mpsc::Sender<(u32, tokio::sync::oneshot::Sender<()>)>,
     service: bool,
     read_only: bool,
@@ -2044,6 +2051,7 @@ async fn control_loop(
     restore_task: &mut Option<tokio::task::JoinHandle<()>>,
     gamepad_install_seen: &Arc<AtomicBool>,
     #[cfg(windows)] unlock_supported: bool,
+    #[cfg(windows)] initial_account: Option<String>,
 ) -> Result<()> {
     let session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
@@ -2243,7 +2251,7 @@ async fn control_loop(
     let mut viewer_power = false;
     const MIN_CLIENT_KEYFRAME_GAP: Duration = Duration::from_millis(450);
     #[cfg(windows)]
-    let mut unlock = crate::host_unlock::Session::default();
+    let mut unlock = crate::host_unlock::Session::new(initial_account);
     #[cfg(windows)]
     let mut unlock_tick = tokio::time::interval(Duration::from_millis(500));
     #[cfg(windows)]
@@ -2257,7 +2265,7 @@ async fn control_loop(
             loop {
                 tokio::select! {
                     biased;
-                    _ = unlock_tick.tick() => unlock.refresh(conn, wtx).await,
+                    _ = unlock_tick.tick() => unlock.refresh(conn, wtx, &*power_grant).await,
                     msg = &mut read => break msg,
                 }
             }
@@ -2380,7 +2388,7 @@ async fn control_loop(
             }
             #[cfg(windows)]
             Msg::UnlockSubmit { nonce, enc, ciphertext } if unlock_supported => {
-                unlock.submit(conn, wtx, nonce, enc, ciphertext);
+                unlock.submit(conn, wtx, nonce, enc, ciphertext, power_grant.clone());
             }
             Msg::InputTick { ms } => {
                 let recv_ms = guard_epoch.elapsed().as_millis() as u64;
@@ -3047,7 +3055,7 @@ mod tests {
         for action in [0, 1, 2] {
             for flags in 0u8..64 {
                 let on = |bit: u8| flags & (1 << bit) != 0;
-                let grant = PowerGrant { enabled: on(0), my_device: on(1), same_peer: on(2) };
+                let grant = PowerGrant { enabled: on(0), my_device: on(1), denied: false, same_peer: on(2) };
                 let authorize = authorize_power(action, on(3), !on(4), on(5), grant);
                 assert_eq!(authorize.is_ok(), action < 2 && flags == 63, "action {action}, flags {flags:06b}");
                 assert!(!host_message_allowed(&Msg::PowerRequest { action, request_id: 0 }, !on(4), on(1)));
@@ -3067,7 +3075,7 @@ mod tests {
         let check = || {
             rechecked.store(true, Ordering::Relaxed);
             authorize_power(1, true, false, true, PowerGrant {
-                enabled: enabled.load(Ordering::Relaxed), my_device: true, same_peer: true,
+                enabled: enabled.load(Ordering::Relaxed), my_device: true, denied: false, same_peer: true,
             })
         };
         assert!(check().is_ok());
