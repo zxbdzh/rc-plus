@@ -49,7 +49,6 @@ pub struct DeployConfig {
     pub boot_online: Option<bool>,
     pub lock_control: Option<bool>,
     pub stay_awake: Option<bool>,
-    pub privacy_overlay: Option<bool>,
     pub host_only: Option<bool>,
     pub ai_admin: Option<bool>,
     pub install_service: bool,
@@ -68,7 +67,6 @@ impl Default for DeployConfig {
             boot_online: Some(true),
             lock_control: Some(true),
             stay_awake: Some(true),
-            privacy_overlay: None,
             host_only: None,
             ai_admin: None,
             install_service: true,
@@ -221,7 +219,6 @@ pub fn parse_deploy_toml(text: &str) -> Result<DeployConfig> {
             "boot_online" => cfg.boot_online = Some(parse_bool(&val, key)?),
             "lock_control" => cfg.lock_control = Some(parse_bool(&val, key)?),
             "stay_awake" => cfg.stay_awake = Some(parse_bool(&val, key)?),
-            "privacy_overlay" => cfg.privacy_overlay = Some(parse_bool(&val, key)?),
             "host_only" => cfg.host_only = Some(parse_bool(&val, key)?),
             "ai_admin" => cfg.ai_admin = Some(parse_bool(&val, key)?),
             "install_service" => cfg.install_service = parse_bool(&val, key)?,
@@ -268,9 +265,6 @@ pub fn render_deploy_toml(cfg: &DeployConfig) -> String {
     }
     if let Some(v) = cfg.stay_awake {
         out.push_str(&format!("stay_awake = {v}\n"));
-    }
-    if let Some(v) = cfg.privacy_overlay {
-        out.push_str(&format!("privacy_overlay = {v}\n"));
     }
     if let Some(v) = cfg.host_only {
         out.push_str(&format!("host_only = {v}\n"));
@@ -352,6 +346,17 @@ fn parse_relay_entry(raw: &str) -> Result<Vec<RelayUrl>> {
     Ok(urls)
 }
 
+const ACTIVE_NODE_HINT: &str = "close the active lobby/host before file deployment, or use online set allow";
+
+/// Only the service holding this identity may be paused, and only if its local protocol matches.
+fn check_deploy_service(id: EndpointId, mut request: impl FnMut(&str) -> Result<String>) -> Result<()> {
+    let reply = request("peek").context(ACTIVE_NODE_HINT)?;
+    if !reply.starts_with(&format!("ok\tme\t{id}\t1\t")) {
+        bail!(ACTIVE_NODE_HINT);
+    }
+    crate::node::Node::check_local_ipc_version(request)
+}
+
 /// Applies `cfg` to `settings.txt` and `devices.txt` next to `key_path`.
 pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary> {
     // Validate every entry before creating the identity or changing any local settings.
@@ -379,23 +384,15 @@ pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary>
         Err(lock_error) => {
             // Never interrupt an active lobby or an unrelated service. Only
             // pause the service pipe that advertises this exact device ID.
-            let service_owns_key = std::fs::read(key_path).ok()
+            let key_id = std::fs::read(key_path).ok()
                 .and_then(|v| <[u8; 32]>::try_from(v).ok())
-                .and_then(|bytes| {
-                    let id = iroh::SecretKey::from_bytes(&bytes).public();
-                    if modes.contains_key(&id) { return None; }
-                    let reply = crate::pipe::call(crate::node::PIPE, "peek", Duration::from_secs(1)).ok()?;
-                    let prefix = format!("ok\tme\t{id}\t1\t");
-                    Some(reply.starts_with(&prefix))
-                }).unwrap_or(false);
-            if !service_owns_key || !crate::install::can_control_service() {
-                return Err(lock_error.context("close the active lobby/host before file deployment, or use online set allow"));
-            }
-            if !cfg.install_service && modes.values().any(Option::is_some)
-                && !crate::pipe::call(crate::node::PIPE, "batch-capable", Duration::from_secs(1)).is_ok_and(|s| s.trim() == "ok")
-            {
-                bail!("the running service does not support batch enrollment; update it first");
-            }
+                .map(|bytes| iroh::SecretKey::from_bytes(&bytes).public())
+                .filter(|id| !modes.contains_key(id));
+            let Some(id) = key_id.filter(|_| crate::install::can_control_service()) else {
+                return Err(lock_error.context(ACTIVE_NODE_HINT));
+            };
+            check_deploy_service(id, |cmd| crate::pipe::call(crate::node::PIPE, cmd, Duration::from_secs(1)))
+                .map_err(|e| lock_error.context(e))?;
         }
     }
     // Even a failed stop may already have signaled the service. Always
@@ -455,9 +452,6 @@ fn persist_config(cfg: &DeployConfig, key_path: &Path, device_id: EndpointId, en
     }
     if let Some(v) = cfg.stay_awake {
         settings.stay_awake = v;
-    }
-    if let Some(v) = cfg.privacy_overlay {
-        settings.privacy_overlay = v;
     }
     if let Some(v) = cfg.host_only {
         settings.host_only = v;
@@ -647,6 +641,34 @@ mod tests {
     use iroh::SecretKey;
 
     #[test]
+    fn running_service_requires_matching_identity_and_ipc_version() {
+        let id = SecretKey::from_bytes(&[7; 32]).public();
+        let other = SecretKey::from_bytes(&[8; 32]).public();
+        let expected = crate::node::Node::LOCAL_IPC_VERSION;
+        for (owner, service, version, should_probe, success) in [
+            (other, 1, expected, false, false),
+            (id, 0, expected, false, false),
+            (id, 1, expected + 1, true, false),
+            (id, 1, expected, true, true),
+        ] {
+            let mut calls = Vec::new();
+            let result = check_deploy_service(id, |cmd| {
+                calls.push(cmd.to_owned());
+                match cmd {
+                    "peek" => Ok(format!("ok\tme\t{owner}\t{service}\tpc\n")),
+                    "ipc-version" => Ok(format!("ok\t{version}")),
+                    _ => panic!("unexpected request: {cmd}"),
+                }
+            });
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(calls, if should_probe { vec!["peek", "ipc-version"] } else { vec!["peek"] });
+            if should_probe && !success {
+                assert!(result.unwrap_err().to_string().contains("local IPC version mismatch"));
+            }
+        }
+    }
+
+    #[test]
     fn deploy_toml_round_trips() {
         let ctrl = SecretKey::from_bytes(&[7u8; 32]).public().to_string();
         let cfg = DeployConfig {
@@ -659,7 +681,6 @@ mod tests {
             boot_online: Some(true),
             lock_control: Some(true),
             stay_awake: Some(false),
-            privacy_overlay: Some(true),
             host_only: Some(true),
             ai_admin: Some(false),
             install_service: true,
@@ -688,7 +709,6 @@ mod tests {
             boot_online: Some(true),
             lock_control: Some(false),
             stay_awake: Some(true),
-            privacy_overlay: Some(true),
             host_only: Some(true),
             ai_admin: Some(false),
             install_service: false,
@@ -704,7 +724,6 @@ mod tests {
         assert!(settings.host_only);
         assert!(!settings.ai_admin);
         assert!(!settings.lock_control);
-        assert!(settings.privacy_overlay);
         assert!(settings.primary);
 
         let store = Store::load(&store::devices_path(&key_path)).unwrap();

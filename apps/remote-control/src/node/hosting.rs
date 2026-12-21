@@ -21,7 +21,7 @@ impl Shared {
         host::close_sessions(net::CLOSE_DISCONNECTED);
         self.files.disconnect(peer);
         #[cfg(all(windows, win_mac_desktop))]
-        let generation = self.privacy.session_generation();
+        let lease_id = self.privacy.active_lease_id();
         #[cfg(all(not(windows), win_mac_desktop))]
         let mac_token = if peer.is_none() { self.privacy.prepare_host_disconnect() } else { None };
         drop(st);
@@ -32,7 +32,9 @@ impl Shared {
             let name = if peer.is_some() { "privacy-revoke" } else { "privacy-disconnect" };
             if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(move || {
                 #[cfg(windows)]
-                if let Err(e) = privacy.disconnect_generation(generation, peer.map(|id| id.to_string()).as_deref()) {
+                if let Some(id) = lease_id
+                    && let Err(e) = privacy.disconnect_lease(id, peer.map(|p| p.to_string()).as_deref())
+                {
                     log!("privacy: disconnect restore failed: {e:#}");
                 }
                 #[cfg(not(windows))]
@@ -124,6 +126,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             return;
         }
     };
+    #[cfg(windows)]
+    let hello_at = Instant::now();
     let device = match ident::identify(remote, &hello.1) {
         Ok(d) => d,
         Err(e) => {
@@ -150,6 +154,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     let paired;
     #[cfg(win_mac_desktop)]
     let peer_id = device.to_string();
+    #[cfg(win_mac_desktop)]
+    let allow_remote_unlock;
     {
         // Approval can race a local downgrade or removal. Either revocation
         // already cut this slot, or it must see our registered connection.
@@ -158,7 +164,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             end_use(&mut st, &token, false);
             drop(st);
             conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
-            #[cfg(win_mac_desktop)]
+            #[cfg(all(win_mac_desktop, not(windows)))]
             sh.privacy.restore_dpi_if_idle();
             sh.changed();
             return;
@@ -170,8 +176,13 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             crate::sessions::track_slot(&conn, slot);
         }
         #[cfg(win_mac_desktop)]
-        host::register_desktop(&conn, &hello, &peer_id, slot);
+        {
+            allow_remote_unlock = st.settings.allow_remote_unlock;
+            host::register_desktop(&conn, &hello, &peer_id, slot);
+        }
     }
+    #[cfg(windows)]
+    let startup = crate::pipeline::StartupTiming::new(conn.stable_id(), hello_at, Instant::now());
     // New and reused slots meet here after the final revocation check.
     // The timed wake is desktop-only and runs outside the node lock.
     #[cfg(win_mac_desktop)]
@@ -219,7 +230,9 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
                 host::PowerGrant { enabled, my_device, same_peer }
             }
         }),
+        allow_remote_unlock,
         floor,
+        #[cfg(windows)] startup,
     )
     .await;
     #[cfg(linux_desktop)]
@@ -704,9 +717,12 @@ async fn text_available(_sh: &Shared) -> Result<(), u32> {
 
 #[cfg(feature = "desktop")]
 fn publish_text(sh: &Shared, from: String, text: String) -> Result<(), u16> {
-    let mut inbox = sh.files.inbox.lock().unwrap();
-    if inbox.len() >= rc_proto::files::MAX_OFFERS { return Err(429); }
-    inbox.push_back((from, text));
+    {
+        let mut inbox = sh.files.inbox.lock().unwrap();
+        if inbox.len() >= rc_proto::files::MAX_OFFERS { return Err(429); }
+        inbox.push_back((from, text));
+    }
+    sh.changed();
     Ok(())
 }
 
@@ -885,10 +901,12 @@ async fn file_identity_keeps_direct_peers_and_checks_service_delegation() -> Res
 }
 
 /// Dial over this node's already-warm, authenticated endpoint.
-async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]) -> Result<Connection> {
-    let ((addrs, relays), redial) = {
+pub(super) async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]) -> Result<Connection> {
+    let ((addrs, relays), redial, file_lease) = {
         let st = sh.st.lock().unwrap();
-        (sh.session_plan(&st, &target), st.peers.get(&target).map(|p| p.redial))
+        // Same admission fence as the final renewal check, before taking an endpoint handle.
+        let lease = (alpn == rc_proto::files::FILES_ALPN).then(|| sh.outbound_files.clone());
+        (sh.session_plan(&st, &target), st.peers.get(&target).map(|p| p.redial), lease)
     };
     rc_relay::tls::learn_all(&relays);
     let ep = sh.ep();
@@ -906,7 +924,13 @@ async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]) -> Result
         }
     }
     match outcome.result {
-        net::DialResult::Connected(c) => Ok(c),
+        net::DialResult::Connected(c) => {
+            if let Some(lease) = file_lease {
+                let closed = c.weak_handle().closed();
+                sh.rt.spawn(async move { closed.await; drop(lease); });
+            }
+            Ok(c)
+        }
         net::DialResult::Failed(e) if alpn == rc_proto::files::FILES_ALPN => Err(e.into()),
         net::DialResult::Failed(e) if format!("{e:#}").contains("no application protocol") || format!("{e:#}").contains("ALPN") => {
             bail!(
@@ -930,42 +954,52 @@ async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]) -> Result
     }
 }
 
-async fn evict_term(sh: &Shared, target: EndpointId, failed: &Connection) {
-    let mut pool = sh.term_pool.lock().await;
-    if pool.get(&target).is_some_and(|(c, _)| c.stable_id() == failed.stable_id()) {
-        pool.remove(&target);
+impl Shared {
+    pub(super) fn reap_idle_terms(&self, now: Instant) {
+        self.term_pool.lock().unwrap().retain(|_, entry| {
+            let usage = entry.usage.lock().unwrap();
+            if usage.active_streams != 0 { return true; }
+            let Ok(conn) = entry.conn.try_lock() else { return true };
+            if let Some(c) = conn.as_ref() && c.close_reason().is_none() {
+                if now.saturating_duration_since(usage.last_idle) < Duration::from_secs(180) { return true; }
+                c.close(0u32.into(), b"idle");
+            }
+            false
+        });
     }
 }
 
-/// Acquires a pooled `term::ALPN` connection to `target` and opens a bi-stream; if the
-/// cached connection was closed (e.g. older v1 host that closes after 1 stream), redials once.
-async fn open_pooled_term_stream(
-    sh: &Arc<Shared>,
-    target: EndpointId,
-) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
-    let cached = {
-        let mut pool = sh.term_pool.lock().await;
-        pool.get_mut(&target).and_then(|(c, last)| {
-            if c.close_reason().is_none() {
-                *last = Instant::now();
-                Some(c.clone())
-            } else {
-                None
-            }
-        })
-    };
-    if let Some(conn) = cached {
-        if let Ok((send, recv)) = conn.open_bi().await {
-            return Ok((conn, send, recv));
-        }
-        evict_term(sh, target, &conn).await;
+pub(super) fn term_lease(sh: &Shared, target: EndpointId) -> TermLease {
+    let _admission = sh.st.lock().unwrap();
+    let mut pool = sh.term_pool.lock().unwrap();
+    let entry = pool.entry(target).or_insert_with(|| Arc::new(TermEntry {
+        conn: Default::default(),
+        usage: Mutex::new(TermUsage { active_streams: 0, last_idle: Instant::now() }),
+    }));
+    entry.usage.lock().unwrap().active_streams += 1;
+    TermLease(entry.clone())
+}
+
+async fn evict_term(lease: &TermLease, failed: &Connection) {
+    let mut cached = lease.0.conn.lock().await;
+    if cached.as_ref().is_some_and(|c| c.stable_id() == failed.stable_id()) {
+        *cached = None;
     }
+}
+
+pub(super) async fn open_pooled_term_stream(
+    sh: &Arc<Shared>, target: EndpointId, lease: &TermLease,
+) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+    let mut cached = lease.0.conn.lock().await;
+    if let Some(conn) = cached.as_ref().filter(|c| c.close_reason().is_none())
+        && let Ok((send, recv)) = conn.open_bi().await
+    {
+        return Ok((conn.clone(), send, recv));
+    }
+    *cached = None;
     let conn = dial_fresh(sh, target, term::ALPN).await?;
     let (send, recv) = conn.open_bi().await.context("open pooled term stream")?;
-    {
-        let mut pool = sh.term_pool.lock().await;
-        pool.insert(target, (conn.clone(), Instant::now()));
-    }
+    *cached = Some(conn.clone());
     Ok((conn, send, recv))
 }
 
@@ -994,7 +1028,8 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     // Connected from this node's own device key: empty proof authenticates directly as `sh.me`.
     open.proof.clear();
 
-    let (mut conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target).await {
+    let lease = term_lease(&sh, target);
+    let (conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target, &lease).await {
         Ok(x) => x,
         Err(e) => {
             let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
@@ -1003,17 +1038,16 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     };
     if term::write_frame(&mut q_send, term::OPEN, &open.encode()).await.is_err() {
         // Stale pooled connection: evict and retry once on a fresh connection.
-        evict_term(&sh, target, &conn).await;
-        match open_pooled_term_stream(&sh, target).await {
+        evict_term(&lease, &conn).await;
+        match open_pooled_term_stream(&sh, target, &lease).await {
             Ok((c2, mut s2, r2)) => {
                 if let Err(e2) = term::write_frame(&mut s2, term::OPEN, &open.encode()).await {
-                    evict_term(&sh, target, &c2).await;
+                    evict_term(&lease, &c2).await;
                     let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e2:#}").as_bytes()).await;
                     return Ok(());
                 }
                 q_send = s2;
                 q_recv = r2;
-                conn = c2;
             }
             Err(e) => {
                 let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
@@ -1023,33 +1057,25 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     }
 
     // Pump frames bidirectionally between local CLI TCP and remote QUIC bi-stream.
-    let up = tokio::spawn(async move {
+    let up = async move {
         while let Ok(Some((k, p))) = term::read_frame_io(&mut tcp_r).await {
             if term::write_frame(&mut q_send, k, &p).await.is_err() {
                 break;
             }
         }
         let _ = q_send.finish();
-    });
-    let down = tokio::spawn(async move {
+    };
+    let down = async move {
         while let Ok(Some((k, p))) = term::read_frame(&mut q_recv).await {
             if term::write_frame_io(&mut tcp_w, k, &p).await.is_err() {
                 break;
             }
         }
-    });
-    let _ = down.await;
-    up.abort();
-    // Refresh last-used timestamp if still alive.
-    let mut pool = sh.term_pool.lock().await;
-    if let Some((current, last)) = pool.get_mut(&target)
-        && current.stable_id() == conn.stable_id()
-    {
-        if conn.close_reason().is_none() {
-            *last = Instant::now();
-        } else {
-            pool.remove(&target);
-        }
+    };
+    tokio::pin!(down);
+    tokio::select! {
+        () = up => down.await,
+        () = &mut down => {}
     }
     Ok(())
 }
@@ -1398,14 +1424,16 @@ async fn admit_inner(
                 // sees the new owner. Honor that revoke against the transferred owner.
                 if token.load(std::sync::atomic::Ordering::SeqCst) {
                     #[cfg(all(win_mac_desktop, windows))]
-                    if let Err(e) = sh.privacy.disconnect_generation(sh.privacy.session_generation(), Some(&device.to_string())) {
+                    if let Some(id) = sh.privacy.active_lease_id()
+                        && let Err(e) = sh.privacy.disconnect_lease(id, Some(&device.to_string()))
+                    {
                         log!("privacy: revoked takeover cleanup failed: {e:#}");
                     }
                     #[cfg(all(win_mac_desktop, not(windows)))]
                     if let Err(e) = sh.privacy.disable_from_peer(&device.to_string(), true) {
                         log!("privacy: revoked takeover cleanup failed: {e:#}");
                     }
-                    #[cfg(win_mac_desktop)]
+                    #[cfg(all(win_mac_desktop, not(windows)))]
                     sh.privacy.restore_dpi_if_idle();
                     return Err(net::CLOSE_DISCONNECTED);
                 }
@@ -1432,10 +1460,15 @@ async fn admit_inner(
             let met = st.peers.get(&device).and_then(|p| p.met).filter(|m| match m {
                 Met::Lan => sh.lan_open(&st),
                 Met::Code => sh.lobby_open(&st),
+                Met::Room => sh.easytier_has_peer(device),
             });
-            // A device asking from the LAN is met on the LAN, as its hello would
-            // be (`on_hi`), even if its lobby connection just went away.
+            // A device asking from the EasyTier room or LAN is met there, as its hello
+            // would be (`on_hi`), even if its lobby connection just went away.
             let met = met.or_else(|| {
+                if sh.easytier_has_peer(device) && !st.store.is_forgotten(&device) {
+                    st.peers.entry(device).or_insert_with(Peer::new).met = Some(Met::Room);
+                    return Some(Met::Room);
+                }
                 let on_lan = st.peers.get(&device).is_some_and(|p| p.on_lan()) || net::lan_addr(conn).is_some();
                 (on_lan && st.settings.lan_visible && !st.store.is_forgotten(&device)).then(|| {
                     st.peers.entry(device).or_insert_with(Peer::new).met = Some(Met::Lan);

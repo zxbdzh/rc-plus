@@ -4,7 +4,11 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.PointerIcon as AndroidPointerIcon
 import android.view.Surface
 import android.view.ViewTreeObserver
@@ -14,6 +18,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -56,6 +61,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -82,6 +88,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -96,6 +103,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
@@ -152,10 +160,10 @@ import com.rc.android.model.StreamMeta
 import com.rc.android.model.TouchMode
 import com.rc.android.state.ImeTargetEvent
 import com.rc.android.state.RcViewModel
-import kotlinx.coroutines.flow.SharedFlow
+import com.rc.android.video.GlVideoSurfaceView
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -256,11 +264,13 @@ fun FullscreenScreen(
     onAskPower: (Int) -> Unit = {},
     onToggleAutoPrivacy: () -> Unit = {},
     onToggleLockOnDisconnect: () -> Unit = {},
+    onUnlockNow: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
-    onImeTapUp: () -> Long?,
-    imeTargets: SharedFlow<ImeTargetEvent>,
-    onRegisterImeInvalidation: ((() -> Unit)?) -> Unit,
+    onImeTapUp: () -> Long? = { null },
+    onImeProbe: (Float, Float) -> Long? = { _, _ -> null },
+    imeTargets: SharedFlow<ImeTargetEvent>? = null,
+    onRegisterImeInvalidation: ((() -> Unit)?) -> Unit = {},
     onMouseDelta: (Int, Int) -> Unit = { _, _ -> },
     onReleaseAllInput: () -> Unit = {},
     externalMouseState: ExternalMouseState = remember { ExternalMouseState() },
@@ -306,15 +316,37 @@ fun FullscreenScreen(
     val config = LocalConfiguration.current
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val vm = viewModel<RcViewModel>()
-    val visual by vm.cursorVisual.collectAsState()
+    val cursorVisibility by remember(vm) {
+        vm.cursorVisual.map { it.cursorVisible to it.cursorHiddenSeq }.distinctUntilChanged()
+    }.collectAsState(initial = vm.cursorVisual.value.let { it.cursorVisible to it.cursorHiddenSeq })
+    val cursorVisible = cursorVisibility.first
+    val cursorHiddenSeq = cursorVisibility.second
+    val arrowGlyph by remember(vm) {
+        vm.cursorVisual.map { it.arrowGlyph }.distinctUntilChanged()
+    }.collectAsState(initial = vm.cursorVisual.value.arrowGlyph)
     val imeInsets = WindowInsets.ime
     val imeTargetInsets = WindowInsets.imeAnimationTarget
     // Floating keyboards take no bottom inset, so their visibility has to come from the
-    // insets' visible state rather than their height.
+    // insets' visible state rather than their height. Track whether the current IME session
+    // ever had a docked bottom inset so the 1-frame tail of a docked hide animation (where
+    // imeBottom reaches 0 before isImeVisible flips false) does not bounce imeTargetVisible.
     val imeShown = WindowInsets.isImeVisible
+    val imeHasBottom by remember(imeInsets, density) {
+        derivedStateOf { imeInsets.getBottom(density) > 0 }
+    }
+    var hadDockedImeHeight by remember { mutableStateOf(false) }
+    if (imeHasBottom) {
+        hadDockedImeHeight = true
+    } else if (!imeShown) {
+        hadDockedImeHeight = false
+    }
     val imeTargetVisible by remember(imeInsets, imeTargetInsets, density, imeShown) {
-        derivedStateOf { imeTargetInsets.getBottom(density) > 0 || (imeShown && imeInsets.getBottom(density) == 0) }
+        derivedStateOf {
+            imeTargetInsets.getBottom(density) > 0 ||
+                (imeShown && !imeHasBottom && !hadDockedImeHeight)
+        }
     }
 
     val hasHardwareKeyboard = config.keyboard == Configuration.KEYBOARD_QWERTY &&
@@ -342,36 +374,63 @@ fun FullscreenScreen(
     var morphImeMode by remember { mutableStateOf(MorphImeMode.None) }
     var pcKeyboardOpen by remember { mutableStateOf(false) }
     var directImeView by remember { mutableStateOf<RemoteDirectImeView?>(null) }
+    var directImeShowToken by remember { mutableIntStateOf(0) }
     val autoIme = remember { AutoIme() }
-    DisposableEffect(autoIme) {
-        onRegisterImeInvalidation(autoIme::invalidate)
+    fun discardBeforeRemoteClick() {
+        if (morphImeMode == MorphImeMode.Direct) {
+            directImeView?.discardComposing(restartIme = autoIme.owner == null)
+        }
+    }
+    var morphPosResetTick by remember { mutableIntStateOf(0) }
+    var draftTapNonce by remember { mutableIntStateOf(0) }
+    var imeEverShownForBar by remember { mutableStateOf(false) }
+    var imeSwitchSuppressUntilMs by remember { mutableLongStateOf(0L) }
+    var kbDraftField by remember { mutableStateOf(TextFieldValue(MORPH_DRAFT_SENTINEL, TextRange(1))) }
+    val morphCtx = LocalContext.current
+    val hostComposeView = LocalView.current
+    val tapTextAutoImeEnabled = state.feedbackPrefs.tapTextAutoIme
+    DisposableEffect(autoIme, tapTextAutoImeEnabled) {
+        onRegisterImeInvalidation(if (tapTextAutoImeEnabled) autoIme::invalidate else null)
         onDispose { onRegisterImeInvalidation(null) }
     }
     var barOpenedManually by remember { mutableStateOf(initialInputBarOpen) }
+    var draftShowRunnable by remember { mutableStateOf<Runnable?>(null) }
+
+    fun cancelPendingDraftShow() {
+        draftShowRunnable?.let { hostComposeView.removeCallbacks(it) }
+        draftShowRunnable = null
+    }
+
     fun closeAutoIme(previous: AutoIme.Owner?) {
         if (previous == null) return
+        cancelPendingDraftShow()
         morphImeMode = MorphImeMode.None
         if (previous.openedBar) inputBarOpen = false
+        directImeView?.discardComposing(restartIme = false)
         directImeView?.hideKeyboard()
+        focusManager.clearFocus()
+        keyboardController?.hide()
     }
+
     fun resetAutoIme(clearDismissed: Boolean = true) {
         val previous = autoIme.owner
         autoIme.reset(clearDismissed)
         closeAutoIme(previous)
     }
 
-    var morphPosResetTick by remember { mutableIntStateOf(0) }
-    var draftTapNonce by remember { mutableIntStateOf(0) }
-    var directImeShowNonce by remember { mutableIntStateOf(0) }
-    var kbDraftField by remember { mutableStateOf(TextFieldValue(MORPH_DRAFT_SENTINEL, TextRange(1))) }
-    val morphCtx = LocalContext.current
-    val hostComposeView = LocalView.current
     val sendNativeFrame by rememberUpdatedState(onTouchFrame)
     val currentFeedbackPrefs by rememberUpdatedState(state.feedbackPrefs)
+    val viewConfiguration = LocalViewConfiguration.current
+    val nativeTapTracker = remember(viewConfiguration.touchSlop) {
+        NativeTapTracker(touchSlopPx = viewConfiguration.touchSlop)
+    }
     val nativeInput = remember(hostComposeView) {
         NativeTouchInput(
             schedule = { hostComposeView.postOnAnimation(it) },
-            send = { sendNativeFrame(it) },
+            send = { frame ->
+                if ((1 until frame.size step 4).any { frame[it] == 1 }) discardBeforeRemoteClick()
+                sendNativeFrame(frame)
+            },
             scheduleDelayed = { r, ms -> hostComposeView.postDelayed(r, ms) },
             cancelDelayed = { r -> hostComposeView.removeCallbacks(r) },
             onHoldHaptic = { playTouchHaptic(morphCtx, currentFeedbackPrefs.nativeTouchHaptic) },
@@ -553,12 +612,49 @@ fun FullscreenScreen(
         }
     }
     var externalMouseActive by remember { mutableStateOf(false) }
-    val gameMouseAvailable = gameMouse != null && state.sessionPhase == SessionPhase.Connected &&
+    var gameMouseHost by remember { mutableStateOf<GlVideoSurfaceView?>(null) }
+    val gameMouseHostAttached = gameMouseHost != null
+    var pendingManualMouseCapture by remember(gameMouse, state.activeDevice?.id, state.currentMonitorIndex) {
+        mutableStateOf(false)
+    }
+    val menuTransitionState = remember { MutableTransitionState(menuExpanded) }
+    menuTransitionState.targetState = menuExpanded
+    // If enter is reversed before it settles, both states may already be false during exit.
+    val menuHiddenIdle = !menuExpanded && !menuTransitionState.currentState &&
+        !menuTransitionState.targetState && menuTransitionState.isIdle
+    val gameMouseAvailable = gameMouse != null && state.layer == AppLayer.Fullscreen &&
+        state.sessionPhase == SessionPhase.Connected && LocalWindowInfo.current.isWindowFocused &&
         state.hasFirstFrame && !inputBarOpen && !imeShown && !state.createDisplayOpen &&
         !state.virtualGamepadOpen && !state.virtualKbmOpen && !kbmEditing &&
-        !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
-    LaunchedEffect(gameMouseAvailable, menuExpanded) {
-        if (!gameMouseAvailable || menuExpanded) gameMouse?.release()
+        !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible && !transferScrimVisible(vm)
+    LaunchedEffect(
+        gameMouse, gameMouseAvailable, menuExpanded, menuHiddenIdle, gameMouseHostAttached,
+        state.remoteRelativeMouse, externalMouseActive,
+    ) {
+        if (!gameMouseAvailable || menuExpanded) {
+            pendingManualMouseCapture = false
+            gameMouse?.releaseTransient()
+        } else if (menuHiddenIdle && gameMouseHostAttached) {
+            if (pendingManualMouseCapture) {
+                pendingManualMouseCapture = false
+                gameMouse?.start {
+                    onShowToast(
+                        if (s.isEn) "Mouse capture unavailable in this window; switch to fullscreen and retry"
+                        else "当前窗口未获鼠标捕获，请切回全屏重试"
+                    )
+                }
+            } else {
+                gameMouse?.syncRemote(state.remoteRelativeMouse, externalMouseActive, available = true)
+            }
+        }
+    }
+    LaunchedEffect(gameMouse?.granted, gameMouse?.isManualCapture) {
+        if (gameMouse?.granted == true && gameMouse.isManualCapture) {
+            onShowToast(
+                if (s.isEn) "Mouse captured · Ctrl+Alt+Shift+G or Back to release"
+                else "已捕获鼠标 · Ctrl+Alt+Shift+G 或返回释放",
+            )
+        }
     }
     LaunchedEffect(state.sessionPhase) {
         if (state.sessionPhase != SessionPhase.Connected) {
@@ -570,10 +666,13 @@ fun FullscreenScreen(
     DisposableEffect(gameMouse, state.activeDevice?.id, state.currentMonitorIndex) {
         onDispose {
             externalMouseActive = false
-            gameMouse?.releaseByUser()
+            gameMouse?.releaseTransient()
         }
     }
-    BackHandler(enabled = gameMouse?.armed == true) { gameMouse?.releaseByUser() }
+    BackHandler(enabled = pendingManualMouseCapture || gameMouse?.armed == true) {
+        pendingManualMouseCapture = false
+        gameMouse?.releaseByUser()
+    }
 
     var everConnected by remember { mutableStateOf(false) }
     var wasReconnect by remember { mutableStateOf(false) }
@@ -613,79 +712,85 @@ fun FullscreenScreen(
         }
     }
     val morphFocusRequester = remember { FocusRequester() }
-    val keyboardController = LocalSoftwareKeyboardController.current
 
     fun forceShowDraftIme() {
+        cancelPendingDraftShow()
         runCatching { morphFocusRequester.requestFocus() }
         keyboardController?.show()
-        hostComposeView.post {
-            runCatching { morphFocusRequester.requestFocus() }
-            keyboardController?.show()
-            val imm = morphCtx.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.showSoftInput(hostComposeView, InputMethodManager.SHOW_IMPLICIT)
-        }
-        hostComposeView.postDelayed({
-            if (morphImeMode == MorphImeMode.Draft) {
+        val delayed = Runnable {
+            draftShowRunnable = null
+            if (inputBarOpen && morphImeMode == MorphImeMode.Draft) {
                 runCatching { morphFocusRequester.requestFocus() }
                 keyboardController?.show()
-                val imm = morphCtx.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                val imm = morphCtx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                 imm?.showSoftInput(hostComposeView, InputMethodManager.SHOW_IMPLICIT)
             }
-        }, 120L)
+        }
+        val immediate = Runnable {
+            if (inputBarOpen && morphImeMode == MorphImeMode.Draft) {
+                runCatching { morphFocusRequester.requestFocus() }
+                keyboardController?.show()
+                val imm = morphCtx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(hostComposeView, InputMethodManager.SHOW_IMPLICIT)
+                draftShowRunnable = delayed
+                hostComposeView.postDelayed(delayed, 120L)
+            } else {
+                draftShowRunnable = null
+            }
+        }
+        draftShowRunnable = immediate
+        hostComposeView.post(immediate)
     }
 
-    /** P3 Morphing Capsule: tapping ⌨ morphs main capsule in-place and pops the System IME for direct typing. */
-    fun toggleKeyboard() {
+    fun closeInputBar() {
         autoIme.manual()
+        cancelPendingDraftShow()
         onMenuExpandedChange(false)
-        if (inputBarOpen) {
-            inputBarOpen = false
-            morphImeMode = MorphImeMode.None
-            pcKeyboardOpen = false
-            directImeView?.hideKeyboard()
-            focusManager.clearFocus()
-            keyboardController?.hide()
-        } else {
-            if (state.virtualGamepadOpen) onToggleVirtualGamepad(false)
-            if (state.virtualKbmOpen) {
-                kbmTimers.cancelAll()
-                kbmEngine.releaseAll(true)
-                onToggleVirtualKbm(false)
-            }
-            barOpenedManually = true
-            inputBarOpen = true
+        inputBarOpen = false
+        morphImeMode = MorphImeMode.None
+        pcKeyboardOpen = false
+        directImeView?.discardComposing(restartIme = false)
+        directImeView?.hideKeyboard()
+        focusManager.clearFocus()
+        keyboardController?.hide()
+    }
+
+    fun openInputBar(withDirectIme: Boolean) {
+        autoIme.manual()
+        cancelPendingDraftShow()
+        onMenuExpandedChange(false)
+        if (state.virtualGamepadOpen) onToggleVirtualGamepad(false)
+        if (state.virtualKbmOpen) {
+            kbmTimers.cancelAll()
+            kbmEngine.releaseAll(true)
+            onToggleVirtualKbm(false)
+        }
+        barOpenedManually = true
+        inputBarOpen = true
+        pcKeyboardOpen = false
+        if (withDirectIme) {
             // 打开键盘条即直输上屏，不再先落到草稿框；只有首次引导还没看过时先停在快捷键栏
             morphImeMode = openModeForToggle(OnboardingStore.shouldShow(morphCtx, OnboardingModule.MorphKeyboard))
-            pcKeyboardOpen = false
-            if (morphImeMode == MorphImeMode.Direct) directImeShowNonce++
+            imeEverShownForBar = false
+            directImeShowToken++
+        } else {
+            morphImeMode = MorphImeMode.None
         }
+    }
+
+    /** Tapping ⌨ opens Level-2 bar + Direct system IME in one step, or closes both back to Level-1. */
+    fun toggleKeyboard() {
+        if (inputBarOpen) closeInputBar() else openInputBar(withDirectIme = true)
     }
 
     fun handleThreeFingerKeyboard() {
-        when (resolveThreeFingerKeyboardAction(
-            state.feedbackPrefs.threeFingerAutoIme, inputBarOpen, morphImeMode, imeShown, imeTargetVisible,
-        )) {
-            ThreeFingerKeyboardAction.ToggleBar -> toggleKeyboard()
-            ThreeFingerKeyboardAction.OpenBarAndDirectIme -> {
-                autoIme.manual()
-                onMenuExpandedChange(false)
-                if (state.virtualGamepadOpen) onToggleVirtualGamepad(false)
-                if (state.virtualKbmOpen) {
-                    kbmTimers.cancelAll()
-                    kbmEngine.releaseAll(true)
-                    onToggleVirtualKbm(false)
-                }
-                barOpenedManually = true
-                inputBarOpen = true
-                pcKeyboardOpen = false
-                morphImeMode = MorphImeMode.Direct
-                directImeShowNonce++
-            }
-            ThreeFingerKeyboardAction.NoOp -> Unit
+        when (resolveThreeFingerKeyboardAction(state.feedbackPrefs.threeFingerAutoIme, inputBarOpen)) {
+            ThreeFingerKeyboardAction.CloseBar -> closeInputBar()
+            ThreeFingerKeyboardAction.OpenBarAndDirectIme -> openInputBar(withDirectIme = true)
+            ThreeFingerKeyboardAction.OpenBarOnly -> openInputBar(withDirectIme = false)
         }
     }
 
-    var imeEverShownForBar by remember { mutableStateOf(false) }
     // Where the user last tapped in direct-touch mode (stream coords), so the picture can be
     // pushed up to keep that spot above the keyboard.
     var lastTapNormX by remember { mutableFloatStateOf(0.5f) }
@@ -739,6 +844,7 @@ fun FullscreenScreen(
                 cancelPendingTapAction.value?.invoke()
                 cancelScrollFling()
                 externalMouseActive = false
+                nativeTapTracker.cancel()
                 nativeInput.cancel()
                 modMachine.resetAfterGlobalRelease()
             }
@@ -750,6 +856,7 @@ fun FullscreenScreen(
             // A floating observer may be merged into the window observer during attach.
             val current = if (observer.isAlive) observer else hostComposeView.viewTreeObserver
             current.removeOnWindowFocusChangeListener(listener)
+            cancelPendingDraftShow()
             releaseAllModifiers()
         }
     }
@@ -939,7 +1046,7 @@ fun FullscreenScreen(
         state.sessionPhase == SessionPhase.Connected
     LaunchedEffect(
         menuExpanded, state.touchMode, nativeMode, state.currentMonitorIndex, state.virtualGamepadOpen,
-        state.virtualKbmOpen, state.createDisplayOpen, state.sessionPhase, modStates.toMap(),
+        state.virtualKbmOpen, state.createDisplayOpen, state.sessionPhase,
         state.activeWindow?.hwnd, videoContainerSize,
     ) {
         cancelScrollFling()
@@ -948,8 +1055,9 @@ fun FullscreenScreen(
     val nativeInteractive = nativeMode && !menuExpanded && !state.createDisplayOpen &&
         !state.virtualKbmOpen && !kbmEditing &&
         !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
-    val probeContext = state.layer == AppLayer.Fullscreen && state.sessionPhase == SessionPhase.Connected &&
-        state.hasFirstFrame && !nativeMode && !hasHardwareKeyboard && !externalMouseActive &&
+    val probeContext = state.feedbackPrefs.tapTextAutoIme && !state.hostMac &&
+        state.layer == AppLayer.Fullscreen && state.sessionPhase == SessionPhase.Connected &&
+        state.hasFirstFrame && !hasHardwareKeyboard && !externalMouseActive &&
         !state.remoteRelativeMouse && gameMouse?.armed != true && !state.virtualGamepadOpen &&
         !state.virtualKbmOpen && !menuExpanded && !state.createDisplayOpen && pendingKbmEnableAction == null &&
         !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible && !transferScrimVisible(vm) &&
@@ -960,39 +1068,63 @@ fun FullscreenScreen(
             !modMachine.hasActiveModifier() && !pcKeyboardOpen &&
             (morphImeMode == MorphImeMode.None || autoIme.owner != null)
     }
-    DisposableEffect(state.activeDevice?.id, state.currentMonitorIndex,
-        state.monitors.getOrNull(state.currentMonitorIndex)?.id, state.activeWindow?.hwnd,
-        state.touchMode, nativeMode, state.sessionPhase, state.layer, state.virtualGamepadOpen,
-        state.virtualKbmOpen, state.remoteRelativeMouse, hasHardwareKeyboard) {
+    DisposableEffect(
+        state.activeDevice?.id,
+        state.currentMonitorIndex,
+        state.monitors.getOrNull(state.currentMonitorIndex)?.id,
+        state.activeWindow?.hwnd,
+        state.touchMode,
+        nativeMode,
+        state.sessionPhase,
+        state.layer,
+        state.virtualGamepadOpen,
+        state.virtualKbmOpen,
+        state.remoteRelativeMouse,
+        hasHardwareKeyboard,
+    ) {
         onDispose { resetAutoIme() }
+    }
+    LaunchedEffect(state.feedbackPrefs.tapTextAutoIme) {
+        if (!state.feedbackPrefs.tapTextAutoIme) resetAutoIme(clearDismissed = true)
     }
     LaunchedEffect(probeContext) {
         // A transient menu or tutorial is not evidence that the user left a dismissed field.
         if (!probeContext) resetAutoIme(clearDismissed = false)
     }
     LaunchedEffect(imeTargets) {
-        imeTargets.collect { event ->
+        imeTargets?.collect { event ->
             if (event.seq == 0L) {
                 resetAutoIme()
             } else if (canProbe()) {
                 val previous = autoIme.owner
-                autoIme.receive(event.seq, event.field, SystemClock.uptimeMillis(), inputBarOpen)
+                val acceptedInput = autoIme.receive(event.seq, event.field, SystemClock.uptimeMillis(), inputBarOpen)
                 val owner = autoIme.owner
                 if (owner != null && previous == null) {
+                    cancelPendingDraftShow()
                     if (owner.openedBar) barOpenedManually = false
                     inputBarOpen = true
                     pcKeyboardOpen = false
                     morphImeMode = MorphImeMode.Direct
-                } else if (owner == null) closeAutoIme(previous)
+                    imeEverShownForBar = false
+                    directImeShowToken++
+                } else if (acceptedInput && owner != null) {
+                    directImeShowToken++
+                } else if (owner == null) {
+                    closeAutoIme(previous)
+                }
             }
         }
     }
+    val currentImeTargetVisible by rememberUpdatedState(imeTargetVisible)
 
     val touchStreamAspect = if (state.streamMeta.width > 0 && state.streamMeta.height > 0) {
         state.streamMeta.width.toDouble() / state.streamMeta.height
     } else null
-    DisposableEffect(nativeInput, nativeInteractive, state.currentMonitorIndex, touchStreamAspect, videoContainerSize) {
-        onDispose { nativeInput.cancel() }
+    DisposableEffect(nativeInput, nativeTapTracker, nativeInteractive, state.currentMonitorIndex, touchStreamAspect, videoContainerSize) {
+        onDispose {
+            nativeTapTracker.cancel()
+            nativeInput.cancel()
+        }
     }
     var userAdjustedViewport by remember { mutableStateOf(false) }
     LaunchedEffect(nativeMode, state.activeWindow?.hwnd, state.currentMonitorIndex) {
@@ -1075,53 +1207,39 @@ fun FullscreenScreen(
             imeEverShownForBar = false
         }
         if (!inputBarOpen) {
+            val hadIme = morphImeMode != MorphImeMode.None || directImeView?.hasFocus() == true
             pcKeyboardOpen = false
             morphImeMode = MorphImeMode.None
-            directImeView?.hideKeyboard()
-            focusManager.clearFocus()
-            keyboardController?.hide()
+            if (hadIme) {
+                directImeView?.hideKeyboard()
+                focusManager.clearFocus()
+                keyboardController?.hide()
+            }
             releaseAllModifiers()
         }
     }
 
-    // If the user dismisses the Android System IME using its own hide key while in Direct or Draft mode,
-    // reset morphImeMode cleanly while keeping the Morph Bar open.
-    LaunchedEffect(imeShown, imeTargetVisible, inputBarOpen, morphImeMode, hasHardwareKeyboard, draftTapNonce) {
+    // Synchronized 1-step dismiss: when the user hides the Android System IME (Back key or IME hide button)
+    // while in Direct or Draft mode, collapse both the IME and Level-2/3 capsule immediately on frame 0.
+    // Only apply a brief grace window during intentional Direct <-> Draft focus handoffs.
+    LaunchedEffect(imeTargetVisible, inputBarOpen, morphImeMode, hasHardwareKeyboard, draftTapNonce) {
         if (!inputBarOpen || morphImeMode == MorphImeMode.None || hasHardwareKeyboard) return@LaunchedEffect
-        if (imeShown || imeTargetVisible) {
+        if (imeTargetVisible) {
             imeEverShownForBar = true
-        }
-        if (imeEverShownForBar && !imeTargetVisible) {
-            delay(320L)
-            if (inputBarOpen && morphImeMode != MorphImeMode.None && !imeTargetVisible) {
-                if (autoIme.owner?.openedBar == true) inputBarOpen = false
-                autoIme.manual()
-                morphImeMode = MorphImeMode.None
-                directImeView?.hideKeyboard()
-                focusManager.clearFocus()
+        } else if (imeEverShownForBar) {
+            val waitMs = imeDismissDelayMs(SystemClock.uptimeMillis(), imeSwitchSuppressUntilMs)
+            if (waitMs > 0L) {
+                delay(waitMs)
+            }
+            if (inputBarOpen && morphImeMode != MorphImeMode.None && !currentImeTargetVisible) {
+                closeInputBar()
             }
         }
     }
 
-    // Back closes one layer at a time: Direct/Draft IME -> PC Full Keyboard -> morph back to capsule.
+    // Back dismisses the input bar and system IME / PC keyboard in one step back to Level-1 capsule.
     BackHandler(enabled = inputBarOpen && !menuExpanded) {
-        if (autoIme.owner?.openedBar == true) inputBarOpen = false
-        autoIme.manual()
-        when {
-            morphImeMode != MorphImeMode.None -> {
-                morphImeMode = MorphImeMode.None
-                directImeView?.hideKeyboard()
-                focusManager.clearFocus()
-                keyboardController?.hide()
-            }
-            pcKeyboardOpen -> pcKeyboardOpen = false
-            else -> {
-                inputBarOpen = false
-                directImeView?.hideKeyboard()
-                focusManager.clearFocus()
-                keyboardController?.hide()
-            }
-        }
+        closeInputBar()
     }
 
     LaunchedEffect(lastCapsuleTouchMs, menuExpanded, inputBarOpen) {
@@ -1135,7 +1253,7 @@ fun FullscreenScreen(
         }
     }
 
-    val capsuleAlpha by animateFloatAsState(
+    val capsuleAlphaState = animateFloatAsState(
         targetValue = if (capsuleDimmed && !menuExpanded && !inputBarOpen) 0.62f else 1f,
         animationSpec = tween(220),
         label = "capsuleAlpha",
@@ -1145,13 +1263,27 @@ fun FullscreenScreen(
     fun grow(small: Float, big: Float) = small + (big - small) * capsuleGrow
 
     var pcKbHeightPx by remember { mutableIntStateOf(0) }
-    var morphBarHeightPx by remember { mutableIntStateOf(0) }
+    var videoCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var barInVideo by remember { mutableStateOf<Rect?>(null) }
 
     // Unified viewport lift for both System IME (Direct mode) and built-in PC Full Keyboard:
     // - Draft box typing does not violently jump the remote desktop.
     // - Only lifts when the focused cursor is actually covered by the bottom keyboard.
     // - Move only as far as needed, accounting for the top MorphKeyBar.
     val liftMarginPx = with(density) { 20.dp.toPx() }
+    var lastDirectLiftAnchor by remember { mutableStateOf<Offset?>(null) }
+    LaunchedEffect(morphImeMode, imeHasBottom) {
+        if (morphImeMode == MorphImeMode.Direct) {
+            snapshotFlow {
+                autoIme.owner?.anchor ?: Offset(
+                    if (state.touchMode == TouchMode.Direct) lastTapNormX else cursorNormX,
+                    if (state.touchMode == TouchMode.Direct) lastTapNormY else cursorNormY,
+                )
+            }.collect { lastDirectLiftAnchor = it }
+        } else if (!imeHasBottom) {
+            lastDirectLiftAnchor = null
+        }
+    }
     val rawImeLiftY = remember(
         imeInsets, density,
         liftMarginPx,
@@ -1160,15 +1292,18 @@ fun FullscreenScreen(
         state.streamMeta.height,
     ) {
         derivedStateOf {
+            val imeCovered = if (morphImeMode == MorphImeMode.Direct ||
+                (morphImeMode == MorphImeMode.None && lastDirectLiftAnchor != null)
+            ) imeInsets.getBottom(density) else 0
             val coveredPx = maxOf(
-                if (morphImeMode == MorphImeMode.Direct) imeInsets.getBottom(density) else 0,
+                imeCovered,
                 if (pcKeyboardOpen) pcKbHeightPx else 0,
             )
-            val topCoveredPx = if (inputBarOpen) morphBarHeightPx else 0
-            if ((coveredPx <= 0 && topCoveredPx <= 0) || videoContainerSize.height <= 0) {
+            val bar = barInVideo.takeIf { inputBarOpen }
+            if ((coveredPx <= 0 && bar == null) || videoContainerSize.height <= 0) {
                 0f
             } else {
-                val anchor = autoIme.owner?.anchor
+                val anchor = lastDirectLiftAnchor
                 val focusNormX = anchor?.x ?: if (state.touchMode == TouchMode.Direct) lastTapNormX else cursorNormX
                 val focusNormY = anchor?.y ?: if (state.touchMode == TouchMode.Direct) lastTapNormY else cursorNormY
                 val ch = videoContainerSize.height.toFloat()
@@ -1183,26 +1318,20 @@ fun FullscreenScreen(
                     px = panX,
                     py = panY,
                 )
-                curScreen?.let { imeViewportShift(it.y, ch, topCoveredPx, coveredPx, liftMarginPx) } ?: 0f
+                curScreen?.let { imeViewportShift(it, ch, bar, coveredPx, liftMarginPx) } ?: 0f
             }
         }
     }
-    val imeLift = remember { Animatable(0f) }
-    LaunchedEffect(rawImeLiftY) {
-        snapshotFlow { rawImeLiftY.value }.collectLatest { target ->
-            imeLift.animateTo(target, spring(stiffness = Spring.StiffnessMediumLow))
-        }
-    }
+    // Insets already animate. Sample their current position during placement and input mapping.
+    val imeLift by rememberUpdatedState(rawImeLiftY)
 
     val currentState by rememberUpdatedState(state)
-    // Only a show/hide change recomposes; the position is read at placement / draw time.
-    val hostCursorVisible by remember(hostCursor) { derivedStateOf { hostCursor.value.visible } }
     val currentMenuExpanded by rememberUpdatedState(menuExpanded)
     val currentOnMenuExpandedChange by rememberUpdatedState(onMenuExpandedChange)
     val touchTrackpad = state.touchMode == TouchMode.Trackpad && !externalMouseActive
     // Absolute moves also come from hardware mice, so only override Hidden on genuine touch trackpad motion.
     var trackpadMoved by remember { mutableStateOf(false) }
-    LaunchedEffect(visual.cursorVisible, visual.cursorHiddenSeq, touchTrackpad, gameMouse?.armed) {
+    LaunchedEffect(cursorVisible, cursorHiddenSeq, touchTrackpad, gameMouse?.armed) {
         trackpadMoved = false
     }
     var heldMouseButtons by remember { mutableStateOf(0) }
@@ -1210,10 +1339,14 @@ fun FullscreenScreen(
     val currentOnMouseButton by rememberUpdatedState { btn: Int, down: Boolean ->
         val bit = 1 shl (btn.coerceIn(0, 4))
         heldMouseButtons = if (down) heldMouseButtons or bit else heldMouseButtons and bit.inv()
-        if (down) modMachine.promoteHeldModifiersForChord()
+        if (down) {
+            discardBeforeRemoteClick()
+            modMachine.promoteHeldModifiersForChord()
+        }
         onMouseButton(btn, down)
     }
     val sendImeUp by rememberUpdatedState(onImeTapUp)
+    val sendImeProbe by rememberUpdatedState(onImeProbe)
     val currentOnPen by rememberUpdatedState(onPen)
     val currentOnWheel by rememberUpdatedState { delta: Int, horizontal: Boolean ->
         modMachine.promoteHeldModifiersForChord()
@@ -1301,7 +1434,8 @@ fun FullscreenScreen(
             else -> (1.45f + (speedDpPerMs - 0.55f) * 1.15f).coerceAtMost(2.45f)
         }
         // Hover Assist: gentle magnetic damping over interactive links, resize handles & text fields
-        if (visual.cursorMetaKind != 0 && speedDpPerMs < 0.28f) {
+        val curVisual = vm.cursorVisual.value
+        if ((curVisual.cursorMetaKind == 1 || curVisual.cursorMetaKind == 2) && speedDpPerMs < 0.28f) {
             curveGain *= 0.78f
         }
 
@@ -1312,7 +1446,7 @@ fun FullscreenScreen(
         val nextY = (cursorNormY + dy * step / sh).coerceIn(0f, 1f)
         cursorNormX = nextX
         cursorNormY = nextY
-        if (st.touchMode == TouchMode.Trackpad && !externalMouseActive && !visual.cursorVisible && gameMouse?.armed != true) {
+        if (st.touchMode == TouchMode.Trackpad && !externalMouseActive && !curVisual.cursorVisible && gameMouse?.armed != true) {
             vm.trackpadRevealedCursor()
             trackpadMoved = true
         }
@@ -1434,13 +1568,6 @@ fun FullscreenScreen(
             onMenuExpandedChange = { currentOnMenuExpandedChange(it) },
             onExternalMouseActiveChange = { externalMouseActive = it },
             onCapsuleDimmed = { capsuleDimmed = true },
-            onDismissDraftIme = {
-                if (morphImeMode == MorphImeMode.Draft) {
-                    morphImeMode = MorphImeMode.None
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
-                }
-            },
             onUserAdjustedViewport = { userAdjustedViewport = true },
             cursorNormX = { cursorNormX },
             cursorNormY = { cursorNormY },
@@ -1469,6 +1596,7 @@ fun FullscreenScreen(
             onMouseMove = { nx, ny -> currentOnMouseMove(nx, ny) },
             onMouseButton = { btn, down -> currentOnMouseButton(btn, down) },
             onPen = { kind, nx, ny, pressure, tiltX, tiltY, flags ->
+                if (kind == 1) discardBeforeRemoteClick()
                 currentOnPen(kind, nx, ny, pressure, tiltX, tiltY, flags)
             },
             onWheel = { delta, horiz -> currentOnWheel(delta, horiz) },
@@ -1477,19 +1605,11 @@ fun FullscreenScreen(
         )
     }
 
-    LaunchedEffect(state.remoteRelativeMouse, externalMouseActive, gameMouseAvailable, menuExpanded, gameMouse?.granted) {
-        gameMouse?.syncRemote(
-            root = hostComposeView,
-            remoteActive = state.remoteRelativeMouse,
-            externalMouseActive = externalMouseActive,
-            available = gameMouseAvailable && !menuExpanded,
-        )
-    }
     val mouseCursor = gameMouseCursor(
         gameMouse?.armed == true,
         state.remoteRelativeMouse,
         gameMouse?.absoluteFallback == true,
-        visual.cursorVisible,
+        cursorVisible,
         touchTrackpad,
         trackpadMoved,
     )
@@ -1502,6 +1622,67 @@ fun FullscreenScreen(
         }
         PointerIcon(nativeIcon)
     }
+    val hostArrowPointerIcon = remember(
+        arrowGlyph,
+        videoContainerSize,
+        state.streamMeta.width,
+        state.streamMeta.height,
+        state.monitors,
+        state.currentMonitorIndex,
+        density.density,
+    ) {
+        val glyph = arrowGlyph ?: return@remember PointerIcon.Default
+        val cw = videoContainerSize.width.toFloat()
+        val ch = videoContainerSize.height.toFloat()
+        if (cw <= 0f || ch <= 0f) return@remember PointerIcon.Default
+        val hostToScreen = hostDesktopToScreenScale(
+            cw = cw,
+            ch = ch,
+            sw = state.streamMeta.width,
+            sh = state.streamMeta.height,
+            monitor = state.monitors.getOrNull(state.currentMonitorIndex),
+            zoom = 1f,
+        )
+        val minCursorSidePx = with(density) { MIN_CURSOR_BOX_DP.dp.toPx() }
+        val rect = computeCursorOverlayRect(
+            cursorX = 0f,
+            cursorY = 0f,
+            rawW = glyph.width,
+            rawH = glyph.height,
+            dispW = glyph.displayWidth,
+            dispH = glyph.displayHeight,
+            hotX = glyph.hotX,
+            hotY = glyph.hotY,
+            hostToScreen = hostToScreen,
+            minCursorSidePx = minCursorSidePx,
+        )
+        val targetW = rect.drawW.coerceIn(1, 256)
+        val targetH = rect.drawH.coerceIn(1, 256)
+        runCatching {
+            val src = glyph.bitmap.asAndroidBitmap()
+            val bmp = if (src.width == targetW && src.height == targetH) {
+                src
+            } else {
+                Bitmap.createScaledBitmap(src, targetW, targetH, true)
+            }
+            val hotX = (glyph.hotX * (targetW.toFloat() / glyph.width.coerceAtLeast(1)))
+                .coerceIn(0f, (targetW - 1).toFloat())
+            val hotY = (glyph.hotY * (targetH.toFloat() / glyph.height.coerceAtLeast(1)))
+                .coerceIn(0f, (targetH - 1).toFloat())
+            PointerIcon(AndroidPointerIcon.create(bmp, hotX, hotY))
+        }.getOrDefault(PointerIcon.Default)
+    }
+
+    val mouseToRemote = state.hintCode != HINT_NO_DISPLAY &&
+        state.hintCode != HINT_RDP &&
+        state.hintCode != HINT_MAC_PERMISSION &&
+        !menuExpanded && !kbmEditing && !gamepadEditing && !inputBarOpen &&
+        !state.createDisplayOpen && !touchTutorialVisible && !kbTutorialVisible &&
+        !gamepadTutorialVisible && gameMouse?.armed != true
+    val currentMouseToRemote by rememberUpdatedState(mouseToRemote)
+    LaunchedEffect(mouseToRemote) {
+        if (!mouseToRemote) externalMouseState.releaseAll(currentOnMouseButton)
+    }
 
     DisposableEffect(externalMouseState) {
         onDispose {
@@ -1509,53 +1690,113 @@ fun FullscreenScreen(
         }
     }
 
+    var lastCancelTapSignal by remember { mutableIntStateOf(cancelTapSignal) }
+    LaunchedEffect(cancelTapSignal) {
+        if (cancelTapSignal != lastCancelTapSignal) {
+            lastCancelTapSignal = cancelTapSignal
+            cancelPendingTapAction.value?.invoke()
+        }
+    }
+
     var rootSizePx by remember { mutableStateOf(IntSize.Zero) }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .pointerHoverIcon(
+                if (!mouseToRemote || mouseCursor == GameMouseCursor.NATIVE) hostArrowPointerIcon else hiddenMousePointerIcon,
+                overrideDescendants = mouseToRemote,
+            )
+            .externalMousePointerInput(externalMouseState, gameMouse, gestureBridge) { currentMouseToRemote }
             .onSizeChanged { rootSizePx = it },
     ) {
         // Fullscreen Edge-to-Edge Canvas (unified across portrait, landscape, and tablet)
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .onGloballyPositioned { videoCoords = it }
                 .onSizeChanged { newSize ->
                     videoContainerSize = newSize
                     applyInitialWindowFocus(newSize)
                 },
         ) {
             ViewportVideoSurface(
-                fps = state.streamMeta.fps.toFloat(),
                 streamWidth = state.streamMeta.width,
                 streamHeight = state.streamMeta.height,
                 onSurfaceReady = onSurfaceReady,
                 onSurfaceDestroyed = onSurfaceDestroyed,
+                onVideoViewChanged = { view ->
+                    if (view == null) gameMouseHost?.let { gameMouse?.detachHost(it) }
+                    else gameMouse?.attachHost(view)
+                    gameMouseHost = view
+                },
                 readViewport = { AutoFocusViewport(zoomScale, panX, liveEffectivePanY()) },
                 cornerRadius = 0.dp,
-                hideSystemPointer = true,
                 modifier = Modifier.fillMaxSize(),
             )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerHoverIcon(
-                        if (mouseCursor == GameMouseCursor.NATIVE) PointerIcon.Default else hiddenMousePointerIcon,
-                        overrideDescendants = true,
-                    )
-                    .externalMousePointerInput(externalMouseState, gameMouse, gestureBridge)
                     .then(
                         if (nativeInteractive) {
                             Modifier.pointerInteropFilter { ev ->
-                                nativeInput.motion(ev, ::liveMapToStream).also { handled ->
-                                    // Same as the trackpad path: touching the picture blurs the Draft box at once.
-                                    if (handled && ev.actionMasked == android.view.MotionEvent.ACTION_DOWN &&
-                                        liveMapToStream(Offset(ev.x, ev.y), false) != null
-                                    ) {
-                                        gestureBridge.onCapsuleDimmed()
-                                        gestureBridge.onDismissDraftIme()
-                                    }
+                                val action = ev.actionMasked
+                                val downNorm = if (action == MotionEvent.ACTION_DOWN) {
+                                    liveMapToStream(Offset(ev.x, ev.y), false)
+                                } else {
+                                    null
                                 }
+                                when (action) {
+                                    MotionEvent.ACTION_DOWN -> {
+                                        val modMask = KeyEvent.META_ALT_MASK or KeyEvent.META_CTRL_MASK or
+                                            KeyEvent.META_META_MASK or KeyEvent.META_SHIFT_MASK
+                                        nativeTapTracker.onDown(
+                                            x = ev.x,
+                                            y = ev.y,
+                                            timeMs = ev.eventTime,
+                                            pointerCount = ev.pointerCount,
+                                            isFinger = ev.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
+                                                ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER,
+                                            hasModifiers = (ev.metaState and modMask) != 0,
+                                            norm = downNorm,
+                                            gesture = gestureBridge.imeGesture(),
+                                        )
+                                    }
+                                    MotionEvent.ACTION_MOVE -> nativeTapTracker.onMove(ev.x, ev.y, ev.pointerCount)
+                                    MotionEvent.ACTION_UP -> Unit
+                                    else -> nativeTapTracker.cancel()
+                                }
+                                val handled = nativeInput.motion(ev, ::liveMapToStream)
+                                if (handled) {
+                                    if (action == MotionEvent.ACTION_DOWN && downNorm != null) {
+                                        gestureBridge.onCapsuleDimmed()
+                                    } else if (action == MotionEvent.ACTION_UP) {
+                                        val canceled = Build.VERSION.SDK_INT >= 33 &&
+                                            (ev.flags and MotionEvent.FLAG_CANCELED) != 0
+                                        if (canceled) {
+                                            nativeTapTracker.cancel()
+                                        } else {
+                                            val tap = nativeTapTracker.onUp(
+                                                x = ev.x,
+                                                y = ev.y,
+                                                timeMs = ev.eventTime,
+                                                pointerCount = ev.pointerCount,
+                                                norm = liveMapToStream(Offset(ev.x, ev.y), true),
+                                            )
+                                            if (tap != null) {
+                                                lastTapNormX = tap.norm.x
+                                                lastTapNormY = tap.norm.y
+                                                if (canProbe()) {
+                                                    autoIme.confirm(tap.gesture, tap.norm, SystemClock.uptimeMillis()) {
+                                                        sendImeProbe(tap.norm.x, tap.norm.y)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    nativeTapTracker.cancel()
+                                }
+                                handled
                             }
                         } else {
                             Modifier
@@ -1566,7 +1807,6 @@ fun FullscreenScreen(
                         nativeInteractive = nativeInteractive,
                         bridge = gestureBridge,
                         cancelPendingTapAction = cancelPendingTapAction,
-                        cancelTapSignal = cancelTapSignal,
                     ),
             ) {
                 // Virtual KBM overlay lives inside the gesture Box so externalMousePointerInput
@@ -1592,10 +1832,9 @@ fun FullscreenScreen(
                 FullscreenCursorOverlay(
                     mouseCursor = mouseCursor,
                     state = state,
-                    glyph = visual.cursorGlyphs[visual.currentCursorId],
+                    cursorVisualFlow = vm.cursorVisual,
                     externalMouseActive = externalMouseActive,
                     hostCursor = hostCursor,
-                    hostCursorVisible = hostCursorVisible,
                     videoContainerSize = videoContainerSize,
                     zoomScale = scale,
                     cursorNormX = { cursorNormX },
@@ -1705,18 +1944,6 @@ fun FullscreenScreen(
             )
         }
 
-        if (gameMouse?.armed == true && !kbmEditing) {
-            Text(
-                text = if (gameMouse.granted) {
-                    if (s.isEn) "Release mouse · Esc" else "释放鼠标 · Esc"
-                } else if (s.isEn) "Cancel capture" else "取消捕获",
-                color = Color.White,
-                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(8.dp)
-                    .clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = 0.65f))
-                    .clickable { gameMouse.releaseByUser() }.padding(horizontal = 16.dp, vertical = 10.dp),
-            )
-        }
-
         // Tap-outside scrim for floating menu
         if (menuExpanded) {
             Box(
@@ -1769,7 +1996,7 @@ fun FullscreenScreen(
                     edgePadPx = edgePadPx,
                     topSafePx = topSafePx,
                     bottomSafePx = bottomSafePx,
-                    capsuleAlpha = capsuleAlpha,
+                    capsuleAlphaState = capsuleAlphaState,
                     capsuleGrow = capsuleGrow,
                     capsuleDimmed = capsuleDimmed,
                     edgeAutoHide = edgeAutoHide,
@@ -1844,7 +2071,7 @@ fun FullscreenScreen(
 
         // Apple Control Center 1+4 Unified Popover Menu (dynamically clears the top capsule or live keyboard preview)
         AnimatedVisibility(
-            visible = menuExpanded,
+            visibleState = menuTransitionState,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.92f,
                 transformOrigin = TransformOrigin(0.5f, 0f),
@@ -1867,16 +2094,9 @@ fun FullscreenScreen(
                 state = state,
                 liveStats = liveStats,
                 menuPage = menuPage,
-                gameMouseArmed = gameMouse?.armed == true,
-                onCaptureMouse = if (!gameMouseAvailable) null else ({ enabled ->
-                    if (enabled) {
-                        onMenuExpandedChange(false)
-                        gameMouse?.start(hostComposeView) {
-                            onShowToast(if (s.isEn) "Mouse capture unavailable" else "当前无法捕获鼠标")
-                        }
-                    } else {
-                        gameMouse?.releaseByUser()
-                    }
+                onCaptureMouse = if (!gameMouseAvailable) null else ({
+                    pendingManualMouseCapture = true
+                    onMenuExpandedChange(false)
                 }),
                 onNavigate = { menuPage = it },
                 gamepadLayout = gamepadLayout,
@@ -1972,6 +2192,7 @@ fun FullscreenScreen(
                 onAskPower = onAskPower,
                 onToggleAutoPrivacy = onToggleAutoPrivacy,
                 onToggleLockOnDisconnect = onToggleLockOnDisconnect,
+                onUnlockNow = onUnlockNow,
                 onSendCtrlAltDel = if (state.hostMac) {
                     {
                         // A Mac has no Ctrl+Alt+Del: its counterpart is Force Quit, ⌥⌘Esc (Alt+Ctrl+Esc).
@@ -2237,9 +2458,6 @@ fun FullscreenScreen(
         var morphKeysRect by remember { mutableStateOf<Rect?>(null) }
         var morphDragging by remember { mutableStateOf(false) }
         var morphDragPos by remember { mutableStateOf(Offset.Zero) }
-        LaunchedEffect(morphMeasured) {
-            if (morphMeasured.height > 0) morphBarHeightPx = morphMeasured.height
-        }
 
         val morphPadPx = with(density) { 8.dp.toPx() }
         val morphW = morphMeasured.width.toFloat().coerceAtLeast(1f)
@@ -2291,11 +2509,10 @@ fun FullscreenScreen(
         }
         AnimatedVisibility(
             visible = (inputBarOpen && !menuExpanded) || previewMorphBar,
-            enter = fadeIn(tween(150)) + scaleIn(
-                initialScale = 0.88f,
-                animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
-            ),
-            exit = fadeOut(tween(100)) + scaleOut(targetScale = 0.90f, animationSpec = tween(100)),
+            enter = fadeIn(tween(180, easing = FastOutSlowInEasing)) +
+                scaleIn(initialScale = 0.92f, animationSpec = tween(180, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(140, easing = FastOutSlowInEasing)) +
+                scaleOut(targetScale = 0.92f, animationSpec = tween(140, easing = FastOutSlowInEasing)),
             modifier = Modifier
                 .offset {
                     IntOffset(
@@ -2306,7 +2523,10 @@ fun FullscreenScreen(
                 .alpha(if (previewMorphBar) 0.72f else 1f)
                 .widthIn(max = morphMaxWidthDp)
                 .onSizeChanged { morphMeasured = it }
-                .onGloballyPositioned { morphCoords = it }
+                .onGloballyPositioned {
+                    morphCoords = it
+                    barInVideo = videoCoords?.takeIf { coords -> coords.isAttached }?.localBoundingBoxOf(it)
+                }
                 .pointerInput(previewMorphBar) {
                     if (previewMorphBar) {
                         awaitEachGesture {
@@ -2366,7 +2586,11 @@ fun FullscreenScreen(
                             if (aborted) return@awaitEachGesture
                         }
                         val start = latestCurMorphPos()
+                        cancelPendingDraftShow()
                         morphDragging = true
+                        if (morphImeMode == MorphImeMode.Direct) {
+                            directImeView?.discardComposing(restartIme = false)
+                        }
                         morphImeMode = MorphImeMode.None
                         directImeView?.hideKeyboard()
                         focusManager.clearFocus()
@@ -2413,16 +2637,11 @@ fun FullscreenScreen(
                 focusRequester = morphFocusRequester,
                 onBackToCapsule = {
                     if (previewMorphBar) return@MorphKeyboardBar
-                    autoIme.manual()
-                    inputBarOpen = false
-                    morphImeMode = MorphImeMode.None
-                    pcKeyboardOpen = false
-                    directImeView?.hideKeyboard()
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
+                    closeInputBar()
                 },
                 onBackToShortcuts = {
                     autoIme.manual()
+                    cancelPendingDraftShow()
                     // Wide takeover [⚡]: collapse back to shortcut single-row, hide IME, keep draft!
                     morphImeMode = MorphImeMode.None
                     directImeView?.hideKeyboard()
@@ -2431,32 +2650,45 @@ fun FullscreenScreen(
                 },
                 onFocusDraftInput = {
                     autoIme.manual()
+                    if (morphImeMode != MorphImeMode.Draft) {
+                        imeSwitchSuppressUntilMs = SystemClock.uptimeMillis() + 450L
+                        draftTapNonce++
+                    }
                     pcKeyboardOpen = false
-                    directImeView?.clearFocus()
+                    directImeView?.releaseFocus()
                     morphImeMode = MorphImeMode.Draft
-                    draftTapNonce++
                     forceShowDraftIme()
                 },
                 onDraftFocusChanged = { focused ->
                     if (focused) {
                         autoIme.manual()
+                        if (morphImeMode != MorphImeMode.Draft) {
+                            imeSwitchSuppressUntilMs = SystemClock.uptimeMillis() + 450L
+                        }
                         pcKeyboardOpen = false
-                        directImeView?.clearFocus()
+                        directImeView?.releaseFocus()
                         morphImeMode = MorphImeMode.Draft
                         keyboardController?.show()
                     }
                 },
                 onToggleDirectIme = {
                     autoIme.manual()
-                    if (morphImeMode != MorphImeMode.None) {
+                    cancelPendingDraftShow()
+                    if (morphImeMode == MorphImeMode.Direct) {
                         morphImeMode = MorphImeMode.None
+                        directImeView?.discardComposing(restartIme = false)
                         directImeView?.hideKeyboard()
                         focusManager.clearFocus()
                         keyboardController?.hide()
                     } else {
+                        if (morphImeMode == MorphImeMode.Draft) {
+                            imeSwitchSuppressUntilMs = SystemClock.uptimeMillis() + 450L
+                        }
                         pcKeyboardOpen = false
                         focusManager.clearFocus()
                         morphImeMode = MorphImeMode.Direct
+                        imeEverShownForBar = false
+                        directImeShowToken++
                     }
                 },
                 onSendDraft = { text, withEnter ->
@@ -2465,7 +2697,6 @@ fun FullscreenScreen(
                 onClearDraft = {
                     kbDraftField = TextFieldValue(MORPH_DRAFT_SENTINEL, TextRange(1))
                     if (morphImeMode == MorphImeMode.Draft) {
-                        draftTapNonce++
                         forceShowDraftIme()
                     }
                 },
@@ -2479,6 +2710,7 @@ fun FullscreenScreen(
                     autoIme.manual()
                     pcKeyboardOpen = !pcKeyboardOpen
                     if (pcKeyboardOpen) {
+                        cancelPendingDraftShow()
                         morphImeMode = MorphImeMode.None
                         directImeView?.hideKeyboard()
                         focusManager.clearFocus()
@@ -2531,7 +2763,7 @@ fun FullscreenScreen(
                     // 引导看完就切到默认的直输上屏（引导本身要求系统输入法收起）
                     if (inputBarOpen && !menuExpanded && !pcKeyboardOpen && morphImeMode == MorphImeMode.None) {
                         morphImeMode = MorphImeMode.Direct
-                        directImeShowNonce++
+                        directImeShowToken++
                     }
                 },
             )
@@ -2570,9 +2802,13 @@ fun FullscreenScreen(
             )
         }
 
-        // Hidden 1dp native IME sink for Direct IME mode (`Aa` button): ONLY mounted when
-        // morphImeMode == MorphImeMode.Direct so Draft box & Direct IME are 100% isolated.
-        val latestMorphImeMode by rememberUpdatedState(morphImeMode)
+        // Keep the editor attached; only an explicitly opened direct keyboard may accept input.
+        val directOpen = inputBarOpen && morphImeMode == MorphImeMode.Direct && !menuExpanded
+        val directAllowed by rememberUpdatedState {
+            inputBarOpen && morphImeMode == MorphImeMode.Direct && !currentMenuExpanded
+        }
+        val currentHasHardwareKeyboard by rememberUpdatedState(hasHardwareKeyboard)
+        val currentCloseInputBar by rememberUpdatedState(::closeInputBar)
         val directImeListener = remember {
             object : RemoteDirectImeView.Listener {
                 override fun onCommitText(text: String, withEnter: Boolean) {
@@ -2593,37 +2829,47 @@ fun FullscreenScreen(
                 override fun modifierActive(): Boolean = modMachine.hasActiveModifier()
 
                 override fun onFocused() {}
+
+                override fun onImeHideAnimationStart() {
+                    if (inputBarOpen &&
+                        morphImeMode != MorphImeMode.None &&
+                        !currentHasHardwareKeyboard &&
+                        imeDismissDelayMs(SystemClock.uptimeMillis(), imeSwitchSuppressUntilMs) == 0L
+                    ) {
+                        currentCloseInputBar()
+                    }
+                }
+
+                override fun onBackPressedPreIme() {
+                    currentCloseInputBar()
+                }
             }
         }
-        if (inputBarOpen && morphImeMode == MorphImeMode.Direct && !menuExpanded) {
-            AndroidView(
-                factory = { ctx ->
-                    RemoteDirectImeView(ctx).also {
-                        it.listener = directImeListener
-                        directImeView = it
-                    }
-                },
-                update = { view ->
-                    view.listener = directImeListener
-                },
-                modifier = Modifier.size(1.dp),
-            )
-            LaunchedEffect(directImeView, directImeShowNonce) {
-                val view = directImeView ?: return@LaunchedEffect
-                view.post { view.showKeyboard() }
-                delay(100L)
-                if (latestMorphImeMode == MorphImeMode.Direct) {
+        AndroidView(
+            factory = { ctx ->
+                RemoteDirectImeView(ctx).also {
+                    it.isFocusable = false
+                    it.listener = directImeListener
+                    it.acceptsInput = { directAllowed() }
+                    directImeView = it
+                }
+            },
+            modifier = Modifier.size(1.dp),
+        )
+        val directWindowFocused = LocalWindowInfo.current.isWindowFocused
+        LaunchedEffect(directImeView, directOpen, directImeShowToken, directWindowFocused) {
+            val view = directImeView ?: return@LaunchedEffect
+            if (directOpen) {
+                if (!view.isAttachedToWindow) withFrameNanos { }
+                if (directWindowFocused) {
                     view.showKeyboard()
                 }
+            } else if (view.hasFocus()) {
+                view.hideKeyboard()
             }
-            DisposableEffect(Unit) {
-                onDispose {
-                    if (latestMorphImeMode == MorphImeMode.None) {
-                        directImeView?.hideKeyboard()
-                    }
-                    directImeView = null
-                }
-            }
+        }
+        DisposableEffect(Unit) {
+            onDispose { directImeView?.discardComposing(restartIme = false) }
         }
 
         // Independent Bottom-Docked PC Full Keyboard (ONLY when user taps 全键盘 inside Morph Bar)

@@ -56,11 +56,11 @@ pub(super) fn write_handoff(
             continue;
         }
         let mut addrs: Vec<SocketAddr> = Vec::new();
-        if let Some(a) = p.reached_at {
+        if let Some(a) = p.reached_at.filter(|a| !a.ip().to_canonical().is_loopback()) {
             addrs.push(a);
         }
         for &a in &p.code_addrs {
-            if !addrs.contains(&a) {
+            if !a.ip().to_canonical().is_loopback() && !addrs.contains(&a) {
                 addrs.push(a);
             }
         }
@@ -141,6 +141,7 @@ fn parse_handoff(text: &str, now_unix: u64) -> Option<HandoffData> {
                     .split(',')
                     .filter(|s| !s.trim().is_empty())
                     .filter_map(|s| s.trim().parse::<SocketAddr>().ok())
+                    .filter(|a| !a.ip().to_canonical().is_loopback())
                     .collect();
                 p.token = if f[5].trim().is_empty() { None } else { Some(unhex8(f[5])?) };
                 p.invite = if f[6].trim().is_empty() {
@@ -221,7 +222,7 @@ impl Node {
             store.save()?;
         }
         let handoff = load_handoff(&handoff_path(&opts.key));
-        let detoured = net::ipv6_detour().is_some();
+        let detoured = net::ipv6_detour_async().await.is_some();
         net::set_primary(rc_node::peer_book::primary_of(&settings.relays, settings.primary).cloned().unwrap_or_default());
         let relays = relays_of(&settings, &BTreeMap::new());
         let ep = net::node_endpoint(secret.clone(), &relays).await?;
@@ -299,7 +300,23 @@ impl Node {
             relay_active: BTreeMap::new(),
             handoff_host,
         };
-        #[cfg(win_mac_desktop)]
+        #[cfg(windows)]
+        let vdisplay = if opts.manage_vdisplays {
+            match crate::vdisplay::VirtualDisplayManager::new(
+                me.to_string(),
+                crate::vdisplay::config_path(&opts.key),
+                None,
+            ) {
+                Ok(vd) => Some(vd),
+                Err(e) => {
+                    log!("vdisplay: manager initialization failed: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
         let vdisplay = opts.manage_vdisplays.then(|| {
             crate::vdisplay::VirtualDisplayManager::new(
                 me.to_string(),
@@ -313,11 +330,12 @@ impl Node {
             opts.service,
             vdisplay.clone(),
         );
-        #[cfg(win_mac_desktop)]
-        privacy.set_overlay_mode(st.settings.privacy_overlay);
         let lan_visibility = watch::channel(st.settings.lan_visible).0;
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
+            generation: watch::channel(0).0,
             lan_visibility,
+            #[cfg(all(windows, feature = "desktop"))]
+            easytier: Arc::new(crate::plugin_easytier::Plugin::new(me)),
             files: Default::default(),
             detoured: detoured.into(),
             meets: Mutex::default(),
@@ -339,7 +357,8 @@ impl Node {
             #[cfg(win_mac_desktop)]
             privacy,
             term_proxy: Mutex::default(),
-            term_pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            term_pool: Mutex::default(),
+            outbound_files: Arc::new(()),
         });
         #[cfg(win_mac_desktop)]
         if let Some(vd) = &sh.vdisplay {
@@ -365,10 +384,14 @@ impl Node {
                 sh.ensure_after(&mut st, id, START_STAGGER * i as u32);
             }
         }
+        #[cfg(all(windows, feature = "desktop"))]
+        sh.sync_easytier(&sh.st.lock().unwrap().settings, false);
         serve_endpoint(&sh, &ep);
         if sh.opts.lan {
             tokio::spawn(discovery_loop(sh.clone()));
         }
+        #[cfg(all(windows, feature = "desktop"))]
+        tokio::spawn(super::state::easytier_discovery_loop(sh.clone()));
         tokio::spawn(housekeeping(sh.clone()));
         tokio::spawn(guests_loop(sh.clone()));
         tokio::spawn(fallback_loop(sh.clone()));
@@ -421,6 +444,8 @@ impl Node {
     /// transient state to `handoff.txt`, closes peers/sessions with
     /// `CLOSE_HANDOFF`, keeps own-relay guests/invites, and frees `IdLock`.
     pub async fn stop_for_handoff(&self) {
+        #[cfg(all(windows, feature = "desktop"))]
+        self.sh.easytier.stop().await;
         {
             let st = self.sh.st.lock().unwrap();
             if let Err(e) = save_handoff(&handoff_path(&self.sh.opts.key), &st) {
@@ -456,6 +481,8 @@ impl Node {
     /// relay's guest list loses the temporary devices first, and the
     /// connection codes not used yet go.
     pub async fn goodbye(&self, code: u32) {
+        #[cfg(all(windows, feature = "desktop"))]
+        self.sh.easytier.stop().await;
         let deadline = Instant::now() + GOODBYE_BUDGET;
         self.sh.leaving.store(true, std::sync::atomic::Ordering::SeqCst);
         // First, so the cards on the other side go at once (`departed`).
@@ -509,7 +536,18 @@ impl Node {
         }
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(windows)]
+    fn shutdown_displays(&self, os_shutdown: bool, keep_persistent: bool) {
+        if let Err(e) = self.sh.privacy.shutdown(os_shutdown, keep_persistent) {
+            log!("privacy: shutdown failed; leaving virtual displays attached: {e:#}");
+            return;
+        }
+        if let Some(vd) = &self.sh.vdisplay {
+            vd.shutdown(keep_persistent);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn shutdown_displays(&self, os_shutdown: bool, keep_persistent: bool) {
         let restore = self.sh.privacy.shutdown(os_shutdown);
         shutdown_displays_after_privacy(restore, || {
@@ -520,7 +558,7 @@ impl Node {
     }
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(target_os = "macos")]
 fn shutdown_displays_after_privacy(restore: Result<()>, shutdown: impl FnOnce()) {
     match restore {
         Ok(()) => shutdown(),
@@ -528,7 +566,7 @@ fn shutdown_displays_after_privacy(restore: Result<()>, shutdown: impl FnOnce())
     }
 }
 
-#[cfg(all(test, win_mac_desktop))]
+#[cfg(all(test, target_os = "macos"))]
 #[test]
 fn unconfirmed_privacy_restore_does_not_remove_virtual_displays() {
     let mut calls = 0;
@@ -624,7 +662,9 @@ async fn v6_loop(sh: Arc<Shared>) {
         if sh.is_stopped() || sh.leaving.load(SeqCst) {
             return;
         }
-        let now = net::ipv6_detour().is_some();
+        // Poll the cached route. Resume invalidates immediately; an unsignalled
+        // route change is picked up after the 30s TTL, off the async worker.
+        let now = net::ipv6_detour_async().await.is_some();
         if now == sh.detoured.load(SeqCst) {
             continue;
         }
@@ -654,6 +694,7 @@ async fn resume_loop(sh: Arc<Shared>) {
         if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        net::invalidate_ipv6_detour_cache();
         let ep = sh.ep();
         ep.network_change().await;
         ep.check_relays().await;
@@ -677,7 +718,7 @@ async fn resume_loop(sh: Arc<Shared>) {
         sh.fallback_wake.notify_one();
         sh.guests_wake.notify_one();
         sh.changed();
-        #[cfg(win_mac_desktop)]
+        #[cfg(target_os = "macos")]
         if let Some(vd) = sh.vdisplay.clone() {
             let sh_vd = sh.clone();
             tokio::spawn(async move {
@@ -703,8 +744,18 @@ async fn resume_loop(sh: Arc<Shared>) {
     }
 }
 
+#[cfg(all(windows, feature = "desktop"))]
+impl Shared {
+    pub(super) fn sync_easytier(&self, settings: &Settings, renewed: bool) {
+        let port = self.ep().bound_sockets().into_iter().find(|a| a.is_ipv4()).map(|a| a.port());
+        self.easytier.sync(port, settings.relays.is_empty(), renewed);
+    }
+}
+
 fn renewal_busy(sh: &Shared, st: &St) -> bool {
-    st.hosting.is_some() || st.asking.is_some() || host::session_count() > 0
+    st.hosting.is_some() || st.asking.is_some() || st.active_terms != 0 || host::session_count() > 0
+        || Arc::strong_count(&sh.outbound_files) > 1
+        || sh.term_pool.lock().unwrap().values().any(|entry| entry.usage.lock().unwrap().active_streams != 0)
         || !sh.files.connections.lock().unwrap().is_empty()
 }
 
@@ -732,6 +783,8 @@ pub(super) async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
                 p.keep_after = None;
                 p.keep_wait = KEEP_WAIT;
             }
+            // No leases remain. Future callers must not borrow an idle connection from the retired endpoint.
+            sh.term_pool.lock().unwrap().clear();
             sh.detoured.store(detoured, SeqCst);
             Some(std::mem::replace(&mut *current, ep.clone()))
         }
@@ -740,6 +793,8 @@ pub(super) async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
         ep.close().await;
         return Ok(());
     };
+    #[cfg(all(windows, feature = "desktop"))]
+    sh.sync_easytier(&sh.st.lock().unwrap().settings, true);
     applied.clear();
     // iroh bounds the drain itself. Cancelling close mid-drain leaves the
     // endpoint in "closing": all subsequent close calls then return early.

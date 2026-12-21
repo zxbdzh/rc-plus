@@ -27,7 +27,8 @@ use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_CAPTURE_FAILED, CLOSE_DISPLAY_UNAVAILABLE, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
-        CLOSE_STOPPED, CLOSE_TAKEN_OVER, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
+        CLOSE_STOPPED, CLOSE_TAKEN_OVER, CLOSE_USER_EXIT, CLOSE_PRIVACY_REBIND, CLOSE_LAYOUT_BUSY,
+        CLOSE_REPLACED, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
         HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX,
         STREAM_CLIPBOARD,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
@@ -37,7 +38,7 @@ use rc_proto::{
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
-use crate::control::{StampedMsg, encode_stamped_batch, is_common_input};
+use crate::control::{InputCoalescer, MousePacer, StampedMsg, WheelPolicy, encode_stamped_batch, is_common_input};
 use crate::video_rx::{self, FramePush};
 
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
@@ -87,6 +88,8 @@ pub trait Callback: Send + Sync + 'static {
     fn on_audio_pcm(&self, session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
     fn on_route_changed(&self, session_token: u64, relay_only: bool);
     fn on_privacy_screen_state(&self, _token: u64, _on: bool, _error: &str, _allowed: bool) {}
+    fn on_lock_state(&self, _token: u64, _locked: bool, _can_unlock: bool) {}
+    fn on_unlock_reply(&self, _token: u64, _ok: bool, _reason: u8) {}
     fn on_gamepad_rumble(&self, _session_token: u64, _slot: i32, _large_motor: i32, _small_motor: i32) {}
     fn on_gamepad_driver_status(&self, _session_token: u64, _status: i32, _error: &str) {}
     /// Remote clipboard payload received from host (`format`: 1 = UTF-8 text, 2 = PNG image).
@@ -272,8 +275,10 @@ pub struct ActiveSession {
     initial_display: DisplaySelection,
     pub generation: u64,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
+    input_tx: mpsc::UnboundedSender<StampedMsg>,
     clip_tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
     route_tx: mpsc::UnboundedSender<bool>,
+    can_hevc: watch::Sender<bool>,
     view_state: Arc<Mutex<SessionViewState>>,
     cancel: Arc<AtomicBool>,
     conn: Arc<Mutex<Option<Connection>>>,
@@ -306,6 +311,7 @@ impl ActiveSession {
         fit_h: u16,
         fps: u8,
         relay_only: bool,
+        can_hevc: bool,
         lobby: LobbyEndpoint,
         vdisplay: VdisplayHook,
         audio: AudioHook,
@@ -319,8 +325,10 @@ impl ActiveSession {
         ready: tokio::sync::oneshot::Receiver<()>,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Msg>();
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<StampedMsg>();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
         let (route_tx, route_rx) = mpsc::unbounded_channel::<bool>();
+        let (can_hevc, hevc_rx) = watch::channel(can_hevc);
         let target_fps = if fps == 0 { 60 } else { fps };
         let view_state = Arc::new(Mutex::new(SessionViewState {
             quality: Quality {
@@ -355,6 +363,7 @@ impl ActiveSession {
             Peer {
                 device_secret,
                 session_key: SecretKey::generate(),
+                can_hevc: hevc_rx,
                 target,
                 candidates,
                 on_poisoned_addrs,
@@ -370,6 +379,7 @@ impl ActiveSession {
             relay_only,
             ctrl_tx.clone(),
             ctrl_rx,
+            input_rx,
             clip_rx,
             route_rx,
             cancel.clone(),
@@ -393,8 +403,10 @@ impl ActiveSession {
             initial_display,
             generation,
             ctrl_tx,
+            input_tx,
             clip_tx,
             route_tx,
+            can_hevc,
             view_state,
             cancel,
             conn: conn_slot,
@@ -503,6 +515,11 @@ impl ActiveSession {
         let _ = self.ctrl_tx.send(msg);
     }
 
+    /// Re-negotiate once for this session, including any future redials.
+    pub fn fallback_to_h264(&self) -> bool {
+        self.can_hevc.send_if_modified(|supported| std::mem::replace(supported, false))
+    }
+
     pub fn set_relay_only(&self, relay_only: bool) {
         let _ = self.route_tx.send(relay_only);
     }
@@ -542,8 +559,7 @@ impl ActiveSession {
             return;
         }
         let ms = self.start_instant.elapsed().as_millis() as u32;
-        let _ = self.ctrl_tx.send(Msg::InputTick { ms });
-        let _ = self.ctrl_tx.send(msg);
+        let _ = self.input_tx.send(StampedMsg { msg, tick_ms: Some(ms) });
     }
 
     pub fn close(self) {
@@ -551,7 +567,7 @@ impl ActiveSession {
         self.cancel.store(true, Ordering::SeqCst);
         let _ = self.ctrl_tx.send(Msg::ReleaseAll);
         if let Some(c) = self.conn.lock().unwrap().take() {
-            c.close(0u32.into(), b"viewer disconnected");
+            c.close(CLOSE_USER_EXIT.into(), b"");
         }
         // The task's Line owns shutdown, including an endpoint still dialing
         // and not yet published to the network-change slot.
@@ -575,8 +591,15 @@ fn close_reason_text_for(err: &ConnectionError, en: bool) -> String {
     let ConnectionError::ApplicationClosed(ac) = err else {
         return format!("{}: {err}", tr_for(en, "连接已中断", "Connection interrupted"));
     };
-    match ac.error_code.into_inner() as u32 {
-        0 => tr_for(en, "已断开连接", "Disconnected"),
+    let raw = ac.error_code.into_inner();
+    let Ok(code) = u32::try_from(raw) else {
+        return format!("{} (code {raw})", tr_for(en, "连接已关闭", "Connection closed"));
+    };
+    match code {
+        0 | CLOSE_USER_EXIT => tr_for(en, "已断开连接", "Disconnected"),
+        CLOSE_PRIVACY_REBIND => tr_for(en, "隐私显示器正在重新绑定", "The privacy display is being rebound."),
+        CLOSE_LAYOUT_BUSY => tr_for(en, "显示布局正在切换", "The display layout is changing."),
+        CLOSE_REPLACED => tr_for(en, "连接已被新会话替换", "A newer session replaced this connection."),
         CLOSE_NOT_MET => tr_for(
             en, "对方还不认识这台手机，请先保持同一局域网或粘贴连接码",
             "The computer doesn't recognize this device. Join the same local network or paste a connection code.",
@@ -644,6 +667,7 @@ struct Peer {
     /// 自动), so the host can tell a redial from another device's session and
     /// end the stale one.
     session_key: SecretKey,
+    can_hevc: watch::Receiver<bool>,
     target: EndpointId,
     candidates: PeerCandidates,
     on_poisoned_addrs: Arc<dyn Fn() + Send + Sync>,
@@ -785,7 +809,7 @@ impl Peer {
 
     /// A new 线路 and the host dialed over it. The endpoint is closed (not
     /// just dropped) on failure: the next one has the same key.
-    async fn connect(&self, relay_only: bool, display_override: Option<&str>, rejoin: bool) -> Result<(Line, Connection, SendStream, RecvStream), DialErr> {
+    async fn connect(&mut self, relay_only: bool, display_override: Option<&str>, rejoin: bool) -> Result<(Line, Connection, SendStream, RecvStream), DialErr> {
         let mut line = self.open(relay_only).await.map_err(DialErr::Retry)?;
         let limit = if relay_only {
             Duration::from_secs(10)
@@ -798,7 +822,7 @@ impl Peer {
         // this interruption, retaining the requested display and dial budget.
         while line.shared && matches!(result, Err(DialErr::EndpointClosed)) {
             result = tokio::time::timeout_at(deadline, async {
-                tokio::time::sleep(rejoin_backoff(1)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 let Some(ep) = (self.lobby)() else { return Err(DialErr::EndpointClosed) };
                 line.ep = ep;
                 self.dial(&line, deadline.saturating_duration_since(tokio::time::Instant::now()), display_override, rejoin).await
@@ -814,7 +838,7 @@ impl Peer {
     }
 
     /// Dials the host over `line` and sends the hello; `line` stays open on failure.
-    async fn dial(&self, line: &Line, limit: Duration, display_override: Option<&str>, rejoin: bool) -> Result<(Connection, SendStream, RecvStream), DialErr> {
+    async fn dial(&mut self, line: &Line, limit: Duration, display_override: Option<&str>, rejoin: bool) -> Result<(Connection, SendStream, RecvStream), DialErr> {
         let (addrs, own_relays, extra_relays) = (self.candidates)();
         let (own_relays, extra_relays) = (&own_relays, &extra_relays);
         let (dial_addrs, dial_relays): (Vec<SocketAddr>, Vec<RelayUrl>) = if line.relay_only {
@@ -877,13 +901,16 @@ impl Peer {
         let conn = match outcome.result {
             rc_net::net::DialResult::Connected(c) => c,
             rc_net::net::DialResult::Failed(
-                ConnectError::Connection { source: ConnectionError::LocallyClosed, .. }
-                | ConnectError::Connecting {
-                    source: ConnectingError::ConnectionError { source: ConnectionError::LocallyClosed, .. }, ..
-                }
-                | ConnectError::Connect { source: ConnectWithOptsError::EndpointClosed { .. }, .. }
+                ConnectError::Connect { source: ConnectWithOptsError::EndpointClosed { .. }, .. }
             ) => return Err(DialErr::EndpointClosed),
-            rc_net::net::DialResult::Failed(e) => return Err(DialErr::Retry(format!("{}: {e:#}", tr("连接失败", "Connection failed")))),
+            rc_net::net::DialResult::Failed(e) => {
+                let reason = match &e {
+                    ConnectError::Connection { source, .. }
+                    | ConnectError::Connecting { source: ConnectingError::ConnectionError { source, .. }, .. } => Some(source),
+                    _ => None,
+                };
+                return Err(DialErr::stream_failure(reason, format!("{}: {e:#}", tr("连接失败", "Connection failed"))));
+            }
             rc_net::net::DialResult::TimedOut => {
                 return Err(DialErr::Retry(if line.relay_only {
                     tr(
@@ -902,12 +929,11 @@ impl Peer {
         let (mut send, recv) = match tokio::time::timeout(Duration::from_secs(5), conn.open_bi()).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
-                let reason = conn.close_reason();
-                conn.close(0u32.into(), b"open_bi");
-                return Err(DialErr::stream_failure(reason.as_ref(), format!("{}: {e:#}", tr("打开控制通道失败", "Could not open the control channel"))));
+                conn.close(0u32.into(), b"");
+                return Err(DialErr::stream_failure(Some(&e), format!("{}: {e:#}", tr("打开控制通道失败", "Could not open the control channel"))));
             }
             Err(_) => {
-                conn.close(0u32.into(), b"open_bi_timeout");
+                conn.close(0u32.into(), b"");
                 return Err(DialErr::Retry(tr("打开控制通道超时", "Timed out opening the control channel.").into()));
             }
         };
@@ -920,15 +946,18 @@ impl Peer {
             // An explicit selection is not a request to create a replacement if it disappears.
             vdisplay.auto_mode = 0;
         }
+        // Mark exactly what this Hello advertises. A fallback racing another dial
+        // only restarts it if that dial still advertised HEVC.
+        let hevc = if *self.can_hevc.borrow_and_update() { CAN_HEVC } else { 0 };
         let hello = Msg::Hello {
-            caps: CAN_HEVC | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
+            caps: hevc | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
             proof: line.proof.clone(),
             quality: vs.quality,
             vdisplay,
         };
         if let Err(e) = send.write_all(&hello.encode()).await {
             let reason = conn.close_reason();
-            conn.close(0u32.into(), b"hello");
+            conn.close(0u32.into(), b"");
             return Err(DialErr::stream_failure(reason.as_ref(), format!("{}: {e:#}", tr("发送握手失败", "Could not send the handshake"))));
         }
         if vs.watch_windows != WIN_WATCH_FULL {
@@ -953,31 +982,47 @@ impl Peer {
 
 /// Why a running session is dialed again by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rejoin {
+pub enum Rejoin {
     /// The host is moving the session to its background service (`CLOSE_HANDOFF`).
     Handoff,
+    /// The platform decoder rejected HEVC; retry on the same route with H.264.
+    CodecFallback,
     /// The host went silent or the connection broke without the host saying why.
     Lost,
 }
 
-/// Whether a session whose control stream ended (`reason`: why its
-/// connection closed, if it did) is dialed again: not when the host closed it
-/// with a reason of its own (refused, busy, locked, 断开, stopped, shutting
-/// down...), nor when this side closed it.
-fn rejoin_for(reason: Option<&ConnectionError>) -> Option<Rejoin> {
+/// Only transport loss and service handoff can redial without a platform decision.
+/// Privacy rebind/layout busy require the desktop's current, authorized display
+/// scope; neither grants an ordinary viewer permission to reconnect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseAction {
+    Retry(Rejoin),
+    PrivacyRebind,
+    LayoutBusy,
+    End(Option<u64>),
+}
+
+pub fn classify_close(reason: Option<&ConnectionError>) -> CloseAction {
     match reason {
-        // The control stream ended with the connection still up.
-        None => Some(Rejoin::Lost),
-        Some(ConnectionError::ApplicationClosed(c)) if c.error_code.into_inner() == u64::from(CLOSE_HANDOFF) => {
-            Some(Rejoin::Handoff)
+        None | Some(ConnectionError::TimedOut | ConnectionError::Reset
+            | ConnectionError::ConnectionClosed(_) | ConnectionError::TransportError(_)) => CloseAction::Retry(Rejoin::Lost),
+        Some(ConnectionError::ApplicationClosed(c)) => {
+            let raw = c.error_code.into_inner();
+            match u32::try_from(raw).ok() {
+                Some(CLOSE_HANDOFF) => CloseAction::Retry(Rejoin::Handoff),
+                Some(CLOSE_PRIVACY_REBIND) => CloseAction::PrivacyRebind,
+                Some(CLOSE_LAYOUT_BUSY) => CloseAction::LayoutBusy,
+                _ => CloseAction::End(Some(raw)),
+            }
         }
-        Some(
-            ConnectionError::TimedOut
-            | ConnectionError::Reset
-            | ConnectionError::ConnectionClosed(_)
-            | ConnectionError::TransportError(_),
-        ) => Some(Rejoin::Lost),
-        Some(_) => None,
+        Some(_) => CloseAction::End(None),
+    }
+}
+
+fn rejoin_for(reason: Option<&ConnectionError>) -> Option<Rejoin> {
+    match classify_close(reason) {
+        CloseAction::Retry(why) => Some(why),
+        _ => None,
     }
 }
 
@@ -1035,7 +1080,7 @@ fn host_silent(last_heard: tokio::time::Instant, now: tokio::time::Instant, live
 }
 
 /// How long a session is dialed again before it gives up.
-const REJOIN_FOR: Duration = Duration::from_secs(45);
+pub const REJOIN_FOR: Duration = Duration::from_secs(45);
 
 fn rejoin_timeout() -> &'static str {
     tr("重连超时，连接已断开", "Reconnection timed out. Disconnected.")
@@ -1050,9 +1095,39 @@ fn testing_relay() -> bool {
 }
 const REDIAL_LIMIT: Duration = Duration::from_secs(5);
 
-/// Wait before redial `tries` (1-based) after the connection was lost: 0.5, 1, 2, 2... s.
-fn rejoin_backoff(tries: u32) -> Duration {
-    Duration::from_millis(500u64 << tries.saturating_sub(1).min(2))
+/// One outage has a fixed deadline even if intermediate dials briefly connect.
+/// Start a new budget only after the platform confirms a usable connection.
+pub struct RejoinAttempts {
+    why: Rejoin,
+    started: Instant,
+    deadline: Instant,
+    attempts: u32,
+}
+
+impl RejoinAttempts {
+    pub fn new(why: Rejoin, started: Instant, deadline: Instant) -> Self {
+        Self { why, started, deadline, attempts: 0 }
+    }
+
+    /// First loss redial is immediate. Handoff allows the new service 250 ms
+    /// before its first attempt, then backs off up to two seconds.
+    pub fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+        if now >= self.deadline { return None; }
+        let n = self.attempts;
+        self.attempts = n.saturating_add(1);
+        let ms = match self.why {
+            Rejoin::Lost | Rejoin::CodecFallback if n == 0 => 0,
+            Rejoin::Lost | Rejoin::CodecFallback => 500u64 << (n - 1).min(2),
+            Rejoin::Handoff => 250u64 << n.min(3),
+        };
+        Some(Duration::from_millis(ms).min(self.deadline - now))
+    }
+
+    /// A requested route wins. A pinned relay stays relay-only; only the
+    /// existing unpinned fallback may switch the entire endpoint to auto.
+    pub fn relay_only(&self, current: bool, requested: Option<bool>, pinned: bool, now: Instant) -> bool {
+        requested.unwrap_or(current && (pinned || now.saturating_duration_since(self.started) < RELAY_TRY))
+    }
 }
 
 /// Dials the host again until `deadline`: over the same 线路 first, then
@@ -1060,7 +1135,7 @@ fn rejoin_backoff(tries: u32) -> Duration {
 /// ends a backoff early. An empty error: cancelled.
 #[allow(clippy::too_many_arguments)]
 async fn rejoin(
-    peer: &Peer,
+    peer: &mut Peer,
     line: &mut Line,
     why: Rejoin,
     mut switch_route: Option<bool>,
@@ -1071,35 +1146,30 @@ async fn rejoin(
     cb: &Arc<dyn Callback>,
     token: u64,
 ) -> Result<(Connection, SendStream, RecvStream), String> {
-    let started = Instant::now();
-    let mut tries = 0u32;
+    let mut attempts = RejoinAttempts::new(why, Instant::now(), deadline);
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(String::new());
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(tr("重连超时，连接已断开", "Reconnection timed out. Disconnected.").into());
-        }
-        let wait = match why {
-            Rejoin::Lost => rejoin_backoff(tries),
-            Rejoin::Handoff => Duration::from_secs(1),
+        let Some(wait) = attempts.next_delay(Instant::now()) else {
+            return Err(rejoin_timeout().into());
         };
-        if tries > 0 || why == Rejoin::Handoff {
+        if !wait.is_zero() {
             tokio::select! {
-                _ = tokio::time::sleep(wait.min(deadline.saturating_duration_since(now))) => {}
+                _ = tokio::time::sleep(wait) => {}
                 _ = wake.notified() => tracing::info!("rejoin: network changed, trying now"),
             }
         }
-        tries += 1;
+        let tries = attempts.attempts;
         if cancel.load(Ordering::Relaxed) {
             return Err(String::new());
         }
         if Instant::now() >= deadline {
             return Err(tr("重连超时，连接已断开", "Reconnection timed out. Disconnected.").into());
         }
-        let fallback = line.relay_only && !testing_relay() && started.elapsed() >= RELAY_TRY;
-        let route = switch_route.take().unwrap_or(line.relay_only && !fallback);
+        let requested = switch_route.take();
+        let route = attempts.relay_only(line.relay_only, requested, testing_relay(), Instant::now());
+        let fallback = requested.is_none() && line.relay_only && !route;
         let changed = route != line.relay_only;
         line.prepare_redial(peer, route, ep_slot).await?;
         if changed {
@@ -1121,6 +1191,15 @@ async fn rejoin(
     }
 }
 
+type WriterSwap = Option<(SendStream, mpsc::UnboundedReceiver<Msg>)>;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct ConnTasks {
     first_video: FirstVideo,
     out_tx: mpsc::UnboundedSender<Msg>,
@@ -1128,7 +1207,6 @@ struct ConnTasks {
     aux_rx: mpsc::UnboundedReceiver<Msg>,
     clip: Arc<crate::clipboard::ClipSession>,
     ping_epoch: Instant,
-    writer: tokio::task::JoinHandle<()>,
     reader: tokio::task::JoinHandle<()>,
     pinger: tokio::task::JoinHandle<()>,
     video: tokio::task::JoinHandle<()>,
@@ -1138,7 +1216,6 @@ struct ConnTasks {
 impl ConnTasks {
     fn abort_all(&self) {
         self.clip.abort_pending();
-        self.writer.abort();
         self.reader.abort();
         self.pinger.abort();
         self.video.abort();
@@ -1281,68 +1358,111 @@ async fn accept_uni_loop(
     }
 }
 
-/// Compact in place so the writer can reuse its receive buffer. Only a run of
-/// absolute moves or same-axis wheels can replace the previous event and its tick.
-fn coalesce_input_batch(mut batch: Vec<Msg>) -> Vec<Msg> {
-    if batch.len() < 2 {
-        return batch;
-    }
-    let mut written = 0;
-    let mut pending_tick = None;
-    for i in 0..batch.len() {
-        let (prefix, rest) = batch.split_at_mut(i);
-        match (prefix[..written].last(), &mut rest[0]) {
-            (_, Msg::InputTick { ms }) => {
-                pending_tick = Some(*ms);
-                continue;
+fn spawn_control_writer(
+    mut input_rx: mpsc::UnboundedReceiver<StampedMsg>,
+    touch_supported: Arc<AtomicBool>,
+) -> (mpsc::UnboundedSender<WriterSwap>, AbortOnDrop) {
+    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<WriterSwap>();
+    let task = tokio::spawn(async move {
+        let coalescer = InputCoalescer(WheelPolicy::SameDirectionChecked);
+        let mut pacer = MousePacer::default();
+        let mut current: WriterSwap = None;
+        let mut batch: Vec<StampedMsg> = Vec::with_capacity(16);
+        let mut ctrl_batch: Vec<Msg> = Vec::with_capacity(16);
+        let mut wire: Vec<u8> = Vec::with_capacity(256);
+        loop {
+            tokio::select! {
+                biased;
+                w = writer_rx.recv() => match w {
+                    Some(Some((stream, out_rx))) => {
+                        pacer = MousePacer::default();
+                        // Prioritize input/control ahead of audio and clipboard streams.
+                        let _ = stream.set_priority(100);
+                        // Drop pre-reconnect inputs so stale clicks/keys never land on a fresh host InputGuard.
+                        while input_rx.try_recv().is_ok() {}
+                        current = Some((stream, out_rx));
+                    }
+                    Some(None) => {
+                        pacer = MousePacer::default();
+                        current = None;
+                    }
+                    None => break,
+                },
+                m = input_rx.recv() => {
+                    let Some(first) = m else { break };
+                    batch.clear();
+                    batch.push(first);
+                    while let Ok(next) = input_rx.try_recv() {
+                        batch.push(next);
+                    }
+                    if current.is_none() {
+                        batch.clear();
+                        pacer = MousePacer::default();
+                        continue;
+                    }
+                    if !touch_supported.load(Ordering::Relaxed) {
+                        batch.retain(|p| !matches!(p.msg, Msg::TouchFrame(_)));
+                        if batch.is_empty() { continue; }
+                    }
+                    coalescer.compact(&mut batch);
+                    pacer.pace(&mut batch, Instant::now());
+                    if batch.is_empty() { continue; }
+                    if let Some((s, _)) = current.as_mut() {
+                        wire.clear();
+                        encode_stamped_batch(&mut wire, batch.drain(..));
+                        if s.write_all(&wire).await.is_err() {
+                            current = None;
+                            pacer = MousePacer::default();
+                        }
+                    }
+                }
+                m = async { current.as_mut().expect("active writer").1.recv().await }, if current.is_some() => {
+                    let Some(first) = m else {
+                        pacer = MousePacer::default();
+                        current = None;
+                        continue;
+                    };
+                    ctrl_batch.clear();
+                    ctrl_batch.push(first);
+                    if let Some((_, rx)) = current.as_mut() {
+                        while let Ok(next) = rx.try_recv() {
+                            ctrl_batch.push(next);
+                        }
+                    }
+                    if let Some((s, _)) = current.as_mut() {
+                        wire.clear();
+                        encode_stamped_batch(&mut wire, ctrl_batch.drain(..).map(StampedMsg::plain));
+                        if s.write_all(&wire).await.is_err() {
+                            current = None;
+                            pacer = MousePacer::default();
+                        }
+                    }
+                }
+                _ = async {
+                    tokio::time::sleep_until(pacer.deadline().expect("pending move").into()).await;
+                }, if pacer.deadline().is_some() => {
+                    if let Some(m) = pacer.flush(Instant::now())
+                        && let Some((s, _)) = current.as_mut()
+                    {
+                        wire.clear();
+                        encode_stamped_batch(&mut wire, std::iter::once(m));
+                        if s.write_all(&wire).await.is_err() {
+                            current = None;
+                        }
+                    }
+                }
             }
-            (Some(Msg::MouseMove { .. }), Msg::MouseMove { .. }) => written -= 1,
-            (Some(Msg::Wheel { delta, horizontal }), Msg::Wheel { delta: next, horizontal: axis })
-                if horizontal == axis =>
-            {
-                // Keep a zero sum: it still separates moves and opposite-axis wheels.
-                *next = delta.saturating_add(*next);
-                written -= 1;
-            }
-            _ => {}
         }
-        if let Some(ms) = pending_tick.take() {
-            // When the run was extended, replace its old tick with the latest.
-            if matches!(prefix[..written].last(), Some(Msg::InputTick { .. })) {
-                written -= 1;
-            }
-            prefix[written] = Msg::InputTick { ms };
-            written += 1;
-        }
-        batch.swap(written, i);
-        written += 1;
-    }
-    // recv_many can split a tick from the input at the start of the next batch.
-    if let Some(ms) = pending_tick {
-        batch[written] = Msg::InputTick { ms };
-        written += 1;
-    }
-    batch.truncate(written);
-
-    // Deduplicate only after the retained events have their final ticks. As in
-    // encode_stamped_batch, Throttle can reset the host's input guard.
-    let mut last_tick = None;
-    batch.retain(|msg| match msg {
-        Msg::InputTick { ms } => last_tick.replace(*ms) != Some(*ms),
-        Msg::Throttle { .. } => {
-            last_tick = None;
-            true
-        }
-        _ => true,
     });
-    batch
+    (writer_tx, AbortOnDrop(task))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_conn_tasks(
     conn: &Connection,
-    mut send: SendStream,
+    send: SendStream,
     mut recv: RecvStream,
+    writer_tx: &mpsc::UnboundedSender<WriterSwap>,
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
     frame_q: &Arc<FrameQueue>,
     audio_tx: &std::sync::mpsc::SyncSender<crate::audio::AudioPacket>,
@@ -1351,24 +1471,11 @@ fn spawn_conn_tasks(
     cb: &Arc<dyn Callback>,
     token: u64,
 ) -> ConnTasks {
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<Msg>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
     let (aux_in_tx, aux_rx) = mpsc::unbounded_channel::<Msg>();
     let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), out_tx.clone()));
-
-    let writer = tokio::spawn(async move {
-        let mut batch = Vec::with_capacity(16);
-        let mut wire = Vec::with_capacity(256);
-        // Mobile already enqueues InputTick; batch only ready messages, without retiming them.
-        while out_rx.recv_many(&mut batch, 16).await > 0 {
-            batch = coalesce_input_batch(batch);
-            wire.clear();
-            encode_stamped_batch(&mut wire, batch.drain(..).map(StampedMsg::plain));
-            if send.write_all(&wire).await.is_err() {
-                break;
-            }
-        }
-    });
+    let _ = writer_tx.send(Some((send, out_rx)));
 
     let reader = tokio::spawn(async move {
         let mut scratch = Vec::new();
@@ -1482,7 +1589,6 @@ fn spawn_conn_tasks(
         aux_rx,
         clip,
         ping_epoch,
-        writer,
         reader,
         pinger,
         video,
@@ -1492,11 +1598,12 @@ fn spawn_conn_tasks(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
-    peer: Peer,
+    mut peer: Peer,
     initial_display: DisplaySelection,
     initial_relay_only: bool,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     mut ctrl_rx: mpsc::UnboundedReceiver<Msg>,
+    input_rx: mpsc::UnboundedReceiver<StampedMsg>,
     mut clip_rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>,
     mut route_rx: mpsc::UnboundedReceiver<bool>,
     cancel: Arc<AtomicBool>,
@@ -1546,7 +1653,7 @@ async fn run_session(
     };
 
     if cancel.load(Ordering::Relaxed) {
-        conn.close(0u32.into(), b"cancelled");
+        conn.close(CLOSE_USER_EXIT.into(), b"");
         line.close().await;
         return;
     }
@@ -1582,7 +1689,7 @@ async fn run_session(
         })
     {
         tracing::error!("failed to spawn rc-frame-cb thread: {err}");
-        conn.close(0u32.into(), b"frame-thread-failed");
+        conn.close(0u32.into(), b"");
         line.close().await;
         cb.on_session_state(
             token,
@@ -1603,10 +1710,14 @@ async fn run_session(
         token,
     );
 
+    let touch_supported = Arc::new(AtomicBool::new(false));
+    let (writer_tx, _writer_guard) = spawn_control_writer(input_rx, touch_supported.clone());
+
     let mut tasks = spawn_conn_tasks(
         &conn,
         send,
         recv,
+        &writer_tx,
         &ctrl_tx,
         &frame_q,
         &audio_tx,
@@ -1618,7 +1729,6 @@ async fn run_session(
     caps.lock().unwrap().out_tx = Some(tasks.out_tx.clone());
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
-    let mut touch_supported = false;
     let mut seen_dpi = HashSet::new();
     let mut dpi_ranges: BTreeMap<String, &'static [u16]> = BTreeMap::new();
     let mut fast_rtt = FastRtt::default();
@@ -1645,6 +1755,7 @@ async fn run_session(
             Outbound(Option<Msg>),
             Clipboard(Option<(u8, Vec<u8>)>),
             SwitchRoute(Option<bool>),
+            CodecFallback,
             Watch,
         }
 
@@ -1661,11 +1772,12 @@ async fn run_session(
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             c = clip_rx.recv() => LoopEvent::Clipboard(c),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
+            Ok(()) = peer.can_hevc.changed() => LoopEvent::CodecFallback,
             _ = &mut silence => LoopEvent::Watch,
         };
         let mut pending_route = None;
         let ev = match ev {
-            LoopEvent::Watch if conn.close_reason().is_some() => LoopEvent::Inbound(None),
+            LoopEvent::Watch | LoopEvent::CodecFallback if conn.close_reason().is_some() => LoopEvent::Inbound(None),
             LoopEvent::SwitchRoute(Some(want)) if conn.close_reason().is_some() => {
                 pending_route = Some(want);
                 LoopEvent::Inbound(None)
@@ -1688,7 +1800,7 @@ async fn run_session(
             LoopEvent::Outbound(Some(msg @ (Msg::UnlockSubmit { .. } | Msg::PowerRequest { .. }))) => {
                 let _ = caps.lock().unwrap().send(msg);
             }
-            LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported => {}
+            LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported.load(Ordering::Relaxed) => {}
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
             }
@@ -1708,6 +1820,10 @@ async fn run_session(
             }
             LoopEvent::Clipboard(None) => break,
             LoopEvent::SwitchRoute(None) => break,
+            LoopEvent::CodecFallback => {
+                conn.close(0u32.into(), b"retry");
+                lost = Some(Rejoin::CodecFallback);
+            }
             LoopEvent::Watch => {
                 let now = tokio::time::Instant::now();
                 if host_silent(last_heard, now, live, consent) {
@@ -1715,12 +1831,12 @@ async fn run_session(
                         "nothing from the host for {:.1} s: redialing",
                         now.saturating_duration_since(last_heard).as_secs_f64()
                     );
-                    conn.close(0u32.into(), b"host silent");
+                    conn.close(0u32.into(), b"");
                     lost = Some(Rejoin::Lost);
                 } else if picture_due.is_some_and(|due| now >= due) && !tasks.first_video.received.load(Ordering::Relaxed) {
                     caps.lock().unwrap().reset();
                     tasks.abort_all();
-                    conn.close(0u32.into(), b"no first video frame");
+                    conn.close(0u32.into(), b"");
                     cb.on_session_state(token, "disconnected", tr("已连接，但 18 秒内未收到完整视频帧", "Connected, but no complete video frame arrived within 18 seconds."));
                     line.close().await;
                     return;
@@ -1738,7 +1854,7 @@ async fn run_session(
                 caps.lock().unwrap().reset();
                 if fail_pending_display(&initial_display) {
                     tasks.abort_all();
-                    conn.close(0u32.into(), b"display switch interrupted");
+                    conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
                     cb.on_session_state(token, "disconnected", tr("所选显示器就绪前线路已切换", "The route changed before the selected display was ready."));
                     line.close().await;
                     return;
@@ -1752,10 +1868,12 @@ async fn run_session(
                 // Manual route switches don't emit "connecting". Don't keep the previous
                 // host hint during the switch or on a fresh link that never sends one.
                 cb.on_relative_mouse(token, false);
+                touch_supported.store(false, Ordering::Relaxed);
                 cb.on_touch_capability(token, false);
+                let _ = writer_tx.send(None);
                 tasks.abort_all();
                 reset_takeover_ui(cb.as_ref(), token, &mut hint);
-                conn.close(0u32.into(), b"route");
+                conn.close(0u32.into(), b"");
                 // Closed first: a 只走中转 line's next endpoint has the same key.
                 line.close().await;
 
@@ -1787,7 +1905,7 @@ async fn run_session(
                 match parts {
                     Ok((new_line, new_conn, new_send, new_recv)) => {
                         if cancel.load(Ordering::Relaxed) {
-                            new_conn.close(0u32.into(), b"cancelled");
+                            new_conn.close(CLOSE_USER_EXIT.into(), b"");
                             new_line.close().await;
                             return;
                         }
@@ -1808,7 +1926,7 @@ async fn run_session(
                     tasks.abort_all();
                     let reason = conn.close_reason().as_ref().map(close_reason_text)
                         .unwrap_or_else(|| tr("所选显示器就绪前连接已中断", "The connection ended before the selected display was ready.").into());
-                    conn.close(0u32.into(), b"display switch interrupted");
+                    conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
                     if !cancel.load(Ordering::Relaxed) {
                         cb.on_session_state(token, "disconnected", &reason);
                     }
@@ -1825,14 +1943,14 @@ async fn run_session(
                     break;
                 }
                 if reason.is_none() {
-                    conn.close(0u32.into(), b"stream ended");
+                    conn.close(0u32.into(), b"");
                 }
             }
             LoopEvent::Inbound(Some(msg)) | LoopEvent::Aux(msg) => match msg {
                 Msg::Hint { what: HINT_NO_DISPLAY } if fail_pending_display(&initial_display) => {
                     caps.lock().unwrap().reset();
                     tasks.abort_all();
-                    conn.close(0u32.into(), b"display unavailable");
+                    conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
                     cb.on_session_state(token, "disconnected", tr("所选显示器已不可用", "The selected display is no longer available."));
                     line.close().await;
                     return;
@@ -1855,8 +1973,8 @@ async fn run_session(
                         caps.host = (s.unlock_supported, s.power_supported);
                         caps.advertise();
                     }
-                    touch_supported = s.multi_touch_supported;
-                    cb.on_touch_capability(token, touch_supported);
+                    touch_supported.store(s.multi_touch_supported, Ordering::Relaxed);
+                    cb.on_touch_capability(token, s.multi_touch_supported);
                     cb.on_host_mac(token, s.host_mac);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
@@ -1883,7 +2001,7 @@ async fn run_session(
                     if display_failed {
                         caps.lock().unwrap().reset();
                         tasks.abort_all();
-                        conn.close(0u32.into(), b"display unavailable");
+                        conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
                         cb.on_session_state(token, "disconnected", tr("所选显示器已不可用", "The selected display is no longer available."));
                         line.close().await;
                         return;
@@ -2036,8 +2154,14 @@ async fn run_session(
                 Msg::PowerReply { request_id, accepted, reason } if caps.lock().unwrap().negotiated().1 => {
                     cb.on_power_reply(token, request_id, accepted, &reason);
                 }
-                Msg::PrivacyScreenState { on, error, allowed } => {
+                Msg::PrivacyScreenState { on, error, allowed, .. } => {
                     cb.on_privacy_screen_state(token, on, &error, allowed);
+                }
+                Msg::LockState { locked, can_unlock } => {
+                    cb.on_lock_state(token, locked, can_unlock);
+                }
+                Msg::UnlockReply { ok, reason } => {
+                    cb.on_unlock_reply(token, ok, reason);
                 }
                 Msg::HostAudioState { volume, muted } => {
                     (peer.audio.on_host_audio_state)(volume, muted);
@@ -2074,11 +2198,12 @@ async fn run_session(
 
         if let Some(why) = lost {
             caps.lock().unwrap().reset();
+            let _ = writer_tx.send(None);
             tasks.abort_all();
             // Do not reuse a token and frame queue while that token is still proving
             // the initial display on the original connection.
             if fail_pending_display(&initial_display) {
-                conn.close(0u32.into(), b"display switch interrupted");
+                conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
                 if !cancel.load(Ordering::Relaxed) {
                     cb.on_session_state(token, "disconnected", tr("所选显示器就绪前连接已中断", "The connection ended before the selected display was ready."));
                 }
@@ -2092,6 +2217,7 @@ async fn run_session(
                 match why {
                     Rejoin::Handoff => tr("对方正在切换后台服务，重连中…", "The computer is switching background services. Reconnecting…"),
                     Rejoin::Lost => tr("连接中断，重连中…", "Connection interrupted. Reconnecting…"),
+                    Rejoin::CodecFallback => tr("正在切换至 H.264…", "Switching to H.264…"),
                 },
             );
             // Clear stale hints/host cursor after emitting "connecting" so iOS redial detection
@@ -2105,12 +2231,12 @@ async fn run_session(
             let switch_route = pending_route.filter(|&want| peer.should_switch(line.relay_only, want, cb.as_ref(), token));
             let deadline = since + REJOIN_FOR;
             let rejoined = tokio::time::timeout_at(deadline.into(), rejoin(
-                &peer, &mut line, why, switch_route, deadline, &cancel, &ep_slot, &net_change, &cb, token,
+                &mut peer, &mut line, why, switch_route, deadline, &cancel, &ep_slot, &net_change, &cb, token,
             )).await.unwrap_or_else(|_| Err(rejoin_timeout().into()));
             match rejoined {
                 Ok(parts) => {
                     if cancel.load(Ordering::Relaxed) {
-                        parts.0.close(0u32.into(), b"cancelled");
+                        parts.0.close(CLOSE_USER_EXIT.into(), b"");
                         line.close().await;
                         return;
                     }
@@ -2149,7 +2275,8 @@ async fn run_session(
         last_path_kind = selected_path(&conn).0.as_str().to_string();
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
-        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
+        touch_supported.store(false, Ordering::Relaxed);
+        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &ctrl_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
         {
             let mut caps = caps.lock().unwrap();
             caps.reset();
@@ -2164,7 +2291,6 @@ async fn run_session(
         // `Info` on the new connection says "connected" again (the host may
         // ask its user first).
         connected_notified = false;
-        touch_supported = false;
     }
 
     caps.lock().unwrap().reset();
@@ -2438,93 +2564,6 @@ mod tests {
         assert_eq!(caps.lock().unwrap().negotiated(), (false, false));
     }
 
-    #[test]
-    fn coalesce_same_axis_wheels_under_the_latest_tick() {
-        use Msg::{InputTick, Wheel};
-        let batch = vec![
-            InputTick { ms: 1 }, Wheel { delta: 2, horizontal: false },
-            InputTick { ms: 2 }, Wheel { delta: -1, horizontal: false },
-            InputTick { ms: 3 }, Wheel { delta: 4, horizontal: false },
-        ];
-        assert_eq!(coalesce_input_batch(batch), vec![
-            InputTick { ms: 3 }, Wheel { delta: 5, horizontal: false },
-        ]);
-    }
-
-    #[test]
-    fn coalesce_preserves_axis_changes_and_cancelled_wheel_barriers() {
-        use Msg::{InputTick, Wheel};
-        let batch = vec![
-            Wheel { delta: 1, horizontal: false },
-            InputTick { ms: 2 }, Wheel { delta: 2, horizontal: true },
-            InputTick { ms: 3 }, Wheel { delta: -2, horizontal: true },
-            InputTick { ms: 4 }, Wheel { delta: 3, horizontal: false },
-        ];
-        assert_eq!(coalesce_input_batch(batch), vec![
-            Wheel { delta: 1, horizontal: false },
-            InputTick { ms: 3 }, Wheel { delta: 0, horizontal: true },
-            InputTick { ms: 4 }, Wheel { delta: 3, horizontal: false },
-        ]);
-    }
-
-    #[test]
-    fn coalesce_never_crosses_other_input_or_control_messages() {
-        use Msg::{InputTick, MouseMove, Wheel};
-        for barrier in [
-            Msg::MouseButton { button: 1, down: true }, Msg::Key { scan: 29, down: false },
-            Msg::MouseDelta { dx: 1, dy: 2 }, Msg::ReleaseAll, Msg::Ping { t_us: 4 },
-        ] {
-            for event in [Wheel { delta: 1, horizontal: false }, MouseMove { x: 8, y: 9 }] {
-                let batch = vec![
-                    InputTick { ms: 1 }, event.clone(),
-                    InputTick { ms: 2 }, barrier.clone(),
-                    InputTick { ms: 3 }, event,
-                ];
-                assert_eq!(coalesce_input_batch(batch.clone()), batch);
-            }
-        }
-    }
-
-    #[test]
-    fn coalesce_moves_keep_last_position_and_a_split_trailing_tick() {
-        use Msg::{InputTick, MouseMove, Wheel};
-        let batch = vec![
-            InputTick { ms: u32::MAX }, MouseMove { x: 1, y: 2 },
-            InputTick { ms: 0 }, MouseMove { x: 3, y: 4 },
-            Wheel { delta: 1, horizontal: true },
-            MouseMove { x: 5, y: 6 }, MouseMove { x: 7, y: 8 },
-            InputTick { ms: 1 },
-        ];
-        assert_eq!(coalesce_input_batch(batch), vec![
-            InputTick { ms: 0 }, MouseMove { x: 3, y: 4 },
-            Wheel { delta: 1, horizontal: true }, MouseMove { x: 7, y: 8 },
-            InputTick { ms: 1 },
-        ]);
-    }
-
-    #[test]
-    fn coalesce_deduplicates_ticks_until_throttle_resets_the_guard() {
-        use Msg::{InputTick, MouseButton, MouseMove, Throttle};
-        let batch = vec![
-            InputTick { ms: 7 }, InputTick { ms: 7 }, MouseMove { x: 1, y: 2 },
-            InputTick { ms: 7 }, MouseButton { button: 0, down: true },
-            Throttle { fps: 0 }, InputTick { ms: 7 }, MouseButton { button: 0, down: false },
-        ];
-        assert_eq!(coalesce_input_batch(batch), vec![
-            InputTick { ms: 7 }, MouseMove { x: 1, y: 2 }, MouseButton { button: 0, down: true },
-            Throttle { fps: 0 }, InputTick { ms: 7 }, MouseButton { button: 0, down: false },
-        ]);
-    }
-
-    #[test]
-    fn coalesce_wheels_saturate_in_arrival_order() {
-        let wheel = |delta| Msg::Wheel { delta, horizontal: true };
-        for (limit, step) in [(i16::MAX, 1), (i16::MIN, -1)] {
-            let batch = vec![wheel(limit), wheel(step), wheel(-step)];
-            assert_eq!(coalesce_input_batch(batch), vec![wheel(limit - step)]);
-        }
-    }
-
     fn test_net_hook() -> NetHook {
         NetHook {
             create_session_endpoint: Arc::new(|secret, _own, _extra, relay_only, _proof| {
@@ -2597,6 +2636,7 @@ mod tests {
         Peer {
             device_secret: SecretKey::generate(),
             session_key: SecretKey::generate(),
+            can_hevc: watch::channel(true).1,
             target: SecretKey::generate().public(),
             candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
             on_poisoned_addrs: Arc::new(|| {}),
@@ -2662,8 +2702,8 @@ mod tests {
             .unwrap();
         let port = host.bound_sockets().into_iter().find(|addr| addr.is_ipv4()).unwrap().port();
         let host_addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let vdisplay_hello = VdisplayHello { auto_mode: 1, ..VdisplayHello::default() };
-        let peer = Peer {
+        let vdisplay_hello = VdisplayHello { auto_mode: 1, prefer_physical: true, ..VdisplayHello::default() };
+        let mut peer = Peer {
             target: host.id(),
             candidates: Arc::new(move || (vec![host_addr], Vec::new(), Vec::new())),
             vdisplay: VdisplayHook {
@@ -2680,7 +2720,7 @@ mod tests {
             let conn = host.accept().await.unwrap().await.unwrap();
             let (_, mut recv) = conn.accept_bi().await.unwrap();
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { vdisplay, .. }
-                if !vdisplay.rejoin && vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
+                if !vdisplay.rejoin && vdisplay.prefer_physical && vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::WatchWindows { mode: 0 }));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Audio(_)));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Throttle { fps: THROTTLE_AWAY }));
@@ -2750,11 +2790,68 @@ mod tests {
 
     #[test]
     fn rejoin_backoff_is_short_and_bounded() {
-        let ms: Vec<u128> = (1..=6).map(|t| rejoin_backoff(t).as_millis()).collect();
-        assert_eq!(ms, [500, 1000, 2000, 2000, 2000, 2000]);
-        assert_eq!(rejoin_backoff(u32::MAX), Duration::from_secs(2));
-        assert!(REJOIN_FOR >= Duration::from_secs(30) && REJOIN_FOR <= Duration::from_secs(60));
+        let now = Instant::now();
+        let deadline = now + REJOIN_FOR;
+        assert_eq!(REJOIN_FOR, Duration::from_secs(45));
         assert!(HOST_SILENT < REJOIN_FOR && RELAY_TRY < REJOIN_FOR);
+        for (why, expected) in [
+            (Rejoin::Lost, [0, 500, 1000, 2000, 2000, 2000, 2000]),
+            (Rejoin::Handoff, [250, 500, 1000, 2000, 2000, 2000, 2000]),
+        ] {
+            let mut state = RejoinAttempts::new(why, now, deadline);
+            for ms in expected {
+                assert_eq!(state.next_delay(now), Some(Duration::from_millis(ms)));
+            }
+            state.attempts = u32::MAX;
+            assert_eq!(state.next_delay(now), Some(Duration::from_secs(2)));
+            let last = Duration::from_millis(7);
+            assert_eq!(state.next_delay(deadline - last), Some(last));
+            assert_eq!(state.next_delay(deadline), None);
+        }
+    }
+
+    #[test]
+    fn relay_rejoin_does_not_override_a_pinned_or_explicit_route() {
+        let t = Instant::now();
+        let r = RejoinAttempts::new(Rejoin::Lost, t, t + REJOIN_FOR);
+        assert!(r.relay_only(true, None, false, t));
+        assert!(!r.relay_only(true, None, false, t + RELAY_TRY));
+        assert!(r.relay_only(true, None, true, t + RELAY_TRY));
+        assert!(r.relay_only(false, Some(true), false, t + RELAY_TRY));
+        assert!(!r.relay_only(true, Some(false), true, t));
+    }
+
+    #[test]
+    fn numeric_close_actions_ignore_reason_bytes_and_do_not_retry_terminal_codes() {
+        use CloseAction::*;
+        for (code, expected) in [
+            (CLOSE_HANDOFF, Retry(Rejoin::Handoff)),
+            (CLOSE_PRIVACY_REBIND, PrivacyRebind),
+            (CLOSE_LAYOUT_BUSY, LayoutBusy),
+            (CLOSE_USER_EXIT, End(Some(CLOSE_USER_EXIT.into()))),
+            (CLOSE_REPLACED, End(Some(CLOSE_REPLACED.into()))),
+            (CLOSE_DENIED, End(Some(CLOSE_DENIED.into()))),
+            (CLOSE_NOT_MET, End(Some(CLOSE_NOT_MET.into()))),
+            (CLOSE_DISCONNECTED, End(Some(CLOSE_DISCONNECTED.into()))),
+            (CLOSE_CAPTURE_FAILED, End(Some(CLOSE_CAPTURE_FAILED.into()))),
+        ] {
+            let err = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+                error_code: code.into(), reason: bytes::Bytes::from_static(b"privacy display rebind"),
+            });
+            assert_eq!(classify_close(Some(&err)), expected);
+            assert_eq!(crate::control::terminal_close_code(&err), match expected {
+                End(Some(_)) => Some(code), _ => None,
+            });
+            assert_eq!(rejoin_for(Some(&err)), match expected {
+                Retry(why) => Some(why), _ => None,
+            });
+        }
+        let raw = (1u64 << 32) | u64::from(CLOSE_HANDOFF);
+        let unknown = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+            error_code: raw.try_into().unwrap(), reason: bytes::Bytes::new(),
+        });
+        assert_eq!(classify_close(Some(&unknown)), End(Some(raw)));
+        assert!(close_reason_text_for(&unknown, true).contains(&raw.to_string()));
     }
 
     /// 16 px wide image (one 2-byte mask row each) with the AND bits of `and_row` on every row.
@@ -3031,7 +3128,7 @@ mod tests {
         peer.candidates = Arc::new(|| panic!("must not dial after the deadline"));
         let mut line = peer.open(false).await.unwrap();
         let cb: Arc<dyn Callback> = Arc::new(RecordingCb::default());
-        let result = rejoin(&peer, &mut line, Rejoin::Handoff, None, Instant::now() + Duration::from_millis(20),
+        let result = rejoin(&mut peer, &mut line, Rejoin::Handoff, None, Instant::now() + Duration::from_millis(20),
             &AtomicBool::new(false), &Mutex::new(None), &tokio::sync::Notify::new(), &cb, 1).await;
         assert_eq!(result.err().as_deref(), Some(rejoin_timeout()));
         line.ep.close().await;
@@ -3059,15 +3156,16 @@ mod tests {
             };
             let cancel = AtomicBool::new(false);
             let wake = tokio::sync::Notify::new();
-            let redial = rejoin(&peer, &mut line, Rejoin::Lost, Some(false),
+            let redial = rejoin(&mut peer, &mut line, Rejoin::Lost, Some(false),
                 Instant::now() + REJOIN_FOR, &cancel, &slot, &wake, &cb, 1);
             let (dial, (remote, mut control, mut host_recv)) = tokio::join!(redial, accept);
             assert!(matches!(read_msg(&mut host_recv).await.unwrap(), Msg::Hello { vdisplay, .. } if vdisplay.rejoin));
             let (conn, send, recv) = dial.unwrap();
             assert!(line.shared && !line.relay_only && slot.lock().unwrap().is_none());
+            let (writer_tx, _writer_rx) = mpsc::unbounded_channel();
             let (ctrl, _ctrl_rx) = mpsc::unbounded_channel();
             let (audio, _audio_rx) = std::sync::mpsc::sync_channel(32);
-            let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
+            let mut tasks = spawn_conn_tasks(&conn, send, recv, &writer_tx, &ctrl, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
             let mut aux = remote.open_uni().await.unwrap();
             aux.write_all(&[STREAM_AUX]).await.unwrap();
             let icon = Msg::AppIcon { app_key: "app".into(), png: vec![1] }.encode();
@@ -3091,6 +3189,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hevc_caps_follow_probe_and_fallback_only_restarts_once() {
+        let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+            .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let addr = host.bound_sockets()[0];
+        for supported in [false, true] {
+            let lobby = local_ep().await;
+            let peer = test_peer(Arc::new(move || Some(lobby.clone())));
+            let (ready, ready_rx) = tokio::sync::oneshot::channel();
+            let session = ActiveSession::start(
+                peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![])),
+                peer.on_poisoned_addrs, 0, 0, 60, false, supported, peer.lobby, peer.vdisplay,
+                peer.audio, peer.net, Arc::new(RecordingCb::default()), WIN_WATCH_FULL,
+                99, 1, None, || {}, ready_rx,
+            );
+            ready.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                for attempt in 0..if supported { 3 } else { 1 } {
+                    let conn = host.accept().await.unwrap().await.unwrap();
+                    let (_send, mut recv) = conn.accept_bi().await.unwrap();
+                    let Msg::Hello { caps, vdisplay, .. } = read_msg(&mut recv).await.unwrap() else {
+                        panic!("expected Hello");
+                    };
+                    let offered = supported && attempt == 0;
+                    assert_eq!(caps & CAN_HEVC != 0, offered);
+                    assert_eq!(vdisplay.rejoin, attempt != 0);
+                    assert_eq!(session.fallback_to_h264(), offered);
+                    assert!(!session.fallback_to_h264());
+                    if offered {
+                        assert!(matches!(conn.closed().await, ConnectionError::ApplicationClosed(c)
+                            if c.error_code.into_inner() == 0 && c.reason.as_ref() == b"retry"));
+                    } else if attempt == 1 {
+                        // An ordinary later redial must retain the fallback.
+                        conn.close(CLOSE_HANDOFF.into(), b"handoff");
+                    } else {
+                        conn.close(CLOSE_NOT_MET.into(), b"test finished");
+                    }
+                }
+            }).await.unwrap();
+            session.close();
+        }
+        host.close().await;
+    }
+
+    #[tokio::test]
     async fn ime_target_reaches_the_active_session_callback() {
         let lobby = local_ep().await;
         let mut peer = test_peer(Arc::new(move || Some(lobby.clone())));
@@ -3103,9 +3247,10 @@ mod tests {
         peer.candidates = Arc::new(move || (vec![addr], vec![], vec![]));
         let cb = Arc::new(RecordingCb::default());
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
         let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
         let (_route_tx, route_rx) = mpsc::unbounded_channel();
-        let session = run_session(peer, Default::default(), false, ctrl_tx, ctrl_rx, clip_rx,
+        let session = run_session(peer, Default::default(), false, ctrl_tx, ctrl_rx, input_rx, clip_rx,
             route_rx, Default::default(), Default::default(), Default::default(), Default::default(), Default::default(), cb.clone(), 99);
         tokio::time::timeout(Duration::from_secs(8), async {
             tokio::join!(session, async {
@@ -3139,9 +3284,10 @@ mod tests {
         let cb = Arc::new(RecordingCb { caps_on_disconnect: Some(caps.clone()), ..Default::default() });
         let conn_slot = Arc::new(Mutex::new(None));
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
         let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
         let (_route_tx, route_rx) = mpsc::unbounded_channel();
-        let session = run_session(peer, Default::default(), false, ctrl_tx, ctrl_rx, clip_rx,
+        let session = run_session(peer, Default::default(), false, ctrl_tx, ctrl_rx, input_rx, clip_rx,
             route_rx, Default::default(), conn_slot.clone(), caps.clone(), Default::default(), Default::default(), cb.clone(), 99);
         tokio::time::timeout(Duration::from_secs(8), async {
             tokio::join!(session, async {
@@ -3198,6 +3344,7 @@ mod tests {
         let peer = Peer {
             device_secret: SecretKey::generate(),
             session_key: SecretKey::generate(),
+            can_hevc: watch::channel(true).1,
             target: SecretKey::generate().public(),
             candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
             on_poisoned_addrs: Arc::new(|| {}),

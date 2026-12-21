@@ -108,6 +108,7 @@ data class FeedbackPrefs(
     val showScrollWheel: Boolean = true,
     val showPanWheel: Boolean = true,
     val threeFingerAutoIme: Boolean = true,
+    val tapTextAutoIme: Boolean = false,
 ) {
     fun hasHoldCueWarning(): Boolean =
         (!trackpadHoldRing && trackpadHaptic == HapticLevel.OFF) ||
@@ -126,6 +127,7 @@ data class FeedbackPrefs(
         KEY_SHOW_SCROLL_WHEEL to showScrollWheel.toString(),
         KEY_SHOW_PAN_WHEEL to showPanWheel.toString(),
         KEY_THREE_FINGER_AUTO_IME to threeFingerAutoIme.toString(),
+        KEY_TAP_TEXT_AUTO_IME to tapTextAutoIme.toString(),
     )
 
     companion object {
@@ -142,6 +144,7 @@ data class FeedbackPrefs(
         const val KEY_SHOW_SCROLL_WHEEL = "show_scroll_wheel"
         const val KEY_SHOW_PAN_WHEEL = "show_pan_wheel"
         const val KEY_THREE_FINGER_AUTO_IME = "three_finger_auto_ime"
+        const val KEY_TAP_TEXT_AUTO_IME = "tap_text_auto_ime"
 
         fun fromPrefReader(
             readBool: (String, Boolean) -> Boolean,
@@ -159,6 +162,7 @@ data class FeedbackPrefs(
             showScrollWheel = readBool(KEY_SHOW_SCROLL_WHEEL, true),
             showPanWheel = readBool(KEY_SHOW_PAN_WHEEL, true),
             threeFingerAutoIme = readBool(KEY_THREE_FINGER_AUTO_IME, true),
+            tapTextAutoIme = readBool(KEY_TAP_TEXT_AUTO_IME, false),
         )
 
         fun fromPrefMap(map: Map<String, String?>): FeedbackPrefs = fromPrefReader(
@@ -511,7 +515,8 @@ data class CursorVisualState(
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
     val cursorHiddenSeq: Long = 0L,
-    val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
+    val cursorMetaKind: Int = 0, // 0 other/custom, 1 interactive/hand/resize, 2 text ibeam, 3 standard arrow
+    val arrowGlyph: CursorGlyph? = null,
 )
 
 @Immutable
@@ -521,8 +526,23 @@ data class HubAssetsState(
     val windowThumbs: Map<Long, ImageBitmap> = emptyMap(),
 )
 
+data class EasyTierRoom(val name: String, val password: String, val peers: List<String>) {
+    override fun toString() = "EasyTierRoom(redacted)"
+}
+enum class EasyTierOp { Idle, Installing, Uninstalling }
+data class EasyTierState(
+    val installed: Boolean = false,
+    val enabled: Boolean = false,
+    val op: EasyTierOp = EasyTierOp.Idle,
+    val room: EasyTierRoom? = null,
+    val error: String? = null,
+) {
+    val busy: Boolean get() = op != EasyTierOp.Idle
+}
+
 @Immutable
 data class RcUiState(
+    val easyTier: EasyTierState = EasyTierState(),
     val layer: AppLayer = AppLayer.Devices,
     val localDeviceId: String = "",
     val ownRelayCount: Int = 0,
@@ -549,8 +569,12 @@ data class RcUiState(
     val virtualKbmRiskNoticeAcknowledged: Boolean = false,
     val physicalGamepadCount: Int = 0,
     val privacyScreen: Boolean = false,
-    val privacyAllowed: Boolean = true,
+    val privacyAllowed: Boolean = false,
+    val privacyNotice: String = "",
     val pendingPrivacy: Boolean? = null,
+    val remoteLocked: Boolean = false,
+    val remoteCanUnlock: Boolean = false,
+    val unlockVaultMeta: Map<String, com.rc.android.state.UnlockVaultMeta> = emptyMap(),
     val vdisplayPref: VdisplayPref = VdisplayPref(),
     val sessionMonitorDpi: Map<String, Int> = emptyMap(),
     val phoneSpec: PhoneDisplaySpec = PhoneDisplaySpec(),
@@ -605,8 +629,11 @@ data class RcUiState(
         virtualKbmOpen = false,
         physicalGamepadCount = 0,
         privacyScreen = false,
-        privacyAllowed = true,
+        privacyAllowed = false,
+        privacyNotice = "",
         pendingPrivacy = null,
+        remoteLocked = false,
+        remoteCanUnlock = false,
         vdisplayPref = VdisplayPref(),
         sessionMonitorDpi = emptyMap(),
         createDisplayOpen = false,

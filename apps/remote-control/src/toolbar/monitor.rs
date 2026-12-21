@@ -29,6 +29,478 @@ pub(super) enum MonFont {
     Tiny,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PopupFonts {
+    pub(super) regular: HFONT,
+    pub(super) bold: HFONT,
+    pub(super) small: HFONT,
+    pub(super) tiny: HFONT,
+}
+
+impl PopupFonts {
+    pub(super) fn from_canvas(c: &mut Canvas, px: &dyn Fn(i32) -> i32) -> Self {
+        Self {
+            regular: c.font(px(13), false),
+            bold: c.font_weight(px(14), 600),
+            small: c.font(px(12), false),
+            tiny: c.font(px(11), false),
+        }
+    }
+
+    fn pick(self, mf: MonFont) -> HFONT {
+        match mf {
+            MonFont::Regular => self.regular,
+            MonFont::Bold => self.bold,
+            MonFont::Small => self.small,
+            MonFont::Tiny => self.tiny,
+        }
+    }
+}
+
+/// A red error banner with a dismiss `×` button at the top of a popup menu.
+pub(super) fn error_banner(
+    elems: &mut Vec<MonElem>,
+    px: &dyn Fn(i32) -> i32,
+    pal: &Pal,
+    pad: i32,
+    w: i32,
+    y: &mut i32,
+    err: &str,
+) {
+    let bh = px(26);
+    let dismiss_w = px(22);
+    elems.push(MonElem::Fill {
+        r: rect(pad + px(4), *y, w - pad - px(4), *y + bh),
+        radius: px(8),
+        fill: Some(pal.red_tint),
+        outline: Some((pal.red, 1)),
+    });
+    elems.push(MonElem::Text {
+        r: rect(pad + px(12), *y, w - pad - dismiss_w - px(6), *y + bh),
+        text: err.into(),
+        color: pal.red_fg,
+        center: false,
+        font: MonFont::Small,
+    });
+    elems.push(MonElem::Button {
+        r: rect(w - pad - dismiss_w - px(4), *y + px(2), w - pad - px(6), *y + bh - px(2)),
+        radius: px(6),
+        text: "×".into(),
+        action: MonAction::DismissErr,
+        style: BtnStyle::Danger,
+        active: false,
+        disabled: false,
+        font: MonFont::Small,
+    });
+    *y += bh + px(6);
+}
+
+/// `‹  title` back header at the top of a popup sub-view, followed by a separator line.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sub_header(
+    elems: &mut Vec<MonElem>,
+    px: &dyn Fn(i32) -> i32,
+    pal: &Pal,
+    pad: i32,
+    w: i32,
+    y: &mut i32,
+    title: &str,
+    back: MonAction,
+) {
+    let mh_h = px(26);
+    let back_w = px(24);
+    elems.push(MonElem::Button {
+        r: rect(pad + px(4), *y + px(2), pad + px(4) + back_w, *y + mh_h - px(2)),
+        radius: px(6),
+        text: String::new(),
+        action: back,
+        style: BtnStyle::Row,
+        active: false,
+        disabled: false,
+        font: MonFont::Bold,
+    });
+    elems.push(MonElem::Text {
+        r: rect(pad + px(4), *y + px(1), pad + px(4) + back_w, *y + mh_h - px(3)),
+        text: "‹".into(),
+        color: pal.text,
+        center: true,
+        font: MonFont::Bold,
+    });
+    elems.push(MonElem::Text {
+        r: rect(pad + px(4) + back_w + px(4), *y, w - pad - px(8), *y + mh_h),
+        text: title.into(),
+        color: pal.text,
+        center: false,
+        font: MonFont::Bold,
+    });
+    *y += mh_h + px(4);
+    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y: *y });
+    *y += px(8);
+}
+
+/// A small grey section heading inside a sub-view.
+pub(super) fn section_heading(
+    elems: &mut Vec<MonElem>,
+    px: &dyn Fn(i32) -> i32,
+    pal: &Pal,
+    pad: i32,
+    w: i32,
+    y: &mut i32,
+    title: &str,
+) {
+    elems.push(MonElem::Text {
+        r: rect(pad + px(10), *y, w - pad - px(10), *y + px(16)),
+        text: title.into(),
+        color: pal.text3,
+        center: false,
+        font: MonFont::Tiny,
+    });
+    *y += px(20);
+}
+
+/// `label ……… [keys]`, with the keycap pill aligned to the right.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn key_row(
+    c: &Canvas,
+    f_xs: HFONT,
+    elems: &mut Vec<MonElem>,
+    px: &dyn Fn(i32) -> i32,
+    pal: &Pal,
+    pad: i32,
+    w: i32,
+    y: i32,
+    rh: i32,
+    label: &str,
+    keys: &str,
+) {
+    let pill_h = px(20);
+    let kw = c.text_width(keys, f_xs) + px(12);
+    let kl = w - pad - px(8) - kw;
+    let kt = y + (rh - pill_h) / 2;
+    elems.push(MonElem::Text {
+        r: rect(pad + px(10), y, kl - px(8), y + rh),
+        text: label.into(),
+        color: pal.text,
+        center: false,
+        font: MonFont::Small,
+    });
+    elems.push(MonElem::Fill {
+        r: rect(kl, kt, kl + kw, kt + pill_h),
+        radius: px(6),
+        fill: Some(pal.hover),
+        outline: None,
+    });
+    elems.push(MonElem::Text {
+        r: rect(kl, kt, kl + kw, kt + pill_h),
+        text: keys.into(),
+        color: pal.text2,
+        center: true,
+        font: MonFont::Tiny,
+    });
+}
+
+/// An on/off toggle switch aligned to `right` within a row of height `rh`.
+pub(super) fn switch(
+    elems: &mut Vec<MonElem>,
+    px: &dyn Fn(i32) -> i32,
+    pal: &Pal,
+    right: i32,
+    y: i32,
+    rh: i32,
+    on: bool,
+) {
+    let sw_w = px(28);
+    let sw_h = px(16);
+    let knob_d = px(12);
+    let sw_l = right - sw_w;
+    let sw_t = y + (rh - sw_h) / 2;
+    elems.push(MonElem::Fill {
+        r: rect(sw_l, sw_t, right, sw_t + sw_h),
+        radius: sw_h / 2,
+        fill: Some(if on { pal.green } else { pal.slider_track }),
+        outline: None,
+    });
+    let knob_x = if on { right - px(2) - knob_d } else { sw_l + px(2) };
+    elems.push(MonElem::Fill {
+        r: rect(knob_x, sw_t + px(2), knob_x + knob_d, sw_t + px(2) + knob_d),
+        radius: knob_d / 2,
+        fill: Some(pal.slider_knob),
+        outline: None,
+    });
+}
+
+/// Shared "Other displays' open windows (click to pull here)" section.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_other_windows(
+    c: &Canvas,
+    fonts: PopupFonts,
+    elems: &mut Vec<MonElem>,
+    px: &dyn Fn(i32) -> i32,
+    pal: &Pal,
+    pad: i32,
+    w: i32,
+    y: &mut i32,
+    look: &Look,
+    names: &[String],
+    is_detached: bool,
+) {
+    let other_wins: Vec<&WindowDesc> = if !is_detached && look.input && look.monitor_list.len() > 1 {
+        look.windows
+            .iter()
+            .filter(|win| {
+                let m = win.monitor as usize;
+                m != look.monitor_idx && m < look.monitor_list.len() && !win.title.is_empty()
+            })
+            .take(6)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if other_wins.is_empty() {
+        return;
+    }
+    *y += px(4);
+    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y: *y });
+    *y += px(5);
+    let wh_h = px(24);
+    elems.push(MonElem::Text {
+        r: rect(pad + px(8), *y, w - pad - px(8), *y + wh_h),
+        text: tr("其他屏的窗口（点选拉到此屏）", "Other displays (click to pull here)").into(),
+        color: pal.text3,
+        center: false,
+        font: MonFont::Small,
+    });
+    *y += wh_h;
+
+    let icon_cx = pad + px(16);
+    let text_l = pad + px(33);
+    for win in other_wins {
+        let rh = px(32);
+        elems.push(MonElem::Button {
+            r: rect(pad, *y, w - pad, *y + rh),
+            radius: px(8),
+            text: String::new(),
+            action: MonAction::PullWindow(win.hwnd),
+            style: BtnStyle::Row,
+            active: false,
+            disabled: false,
+            font: MonFont::Regular,
+        });
+        elems.push(MonElem::ActionIcon {
+            cx: icon_cx,
+            cy: *y + rh / 2,
+            kind: ActionIconKind::PullWindow,
+            color: pal.link,
+        });
+        let src_name = names.get(win.monitor as usize).map(String::as_str).unwrap_or("");
+        let pill_w = if src_name.is_empty() { 0 } else { c.text_width(src_name, fonts.tiny) + px(14) };
+        let text_r = if pill_w > 0 {
+            let th = px(18);
+            let pl = w - pad - px(8) - pill_w;
+            let pt = *y + (rh - th) / 2;
+            elems.push(MonElem::Fill {
+                r: rect(pl, pt, pl + pill_w, pt + th),
+                radius: th / 2,
+                fill: Some(pal.tag_host_bg),
+                outline: None,
+            });
+            elems.push(MonElem::Text {
+                r: rect(pl, pt, pl + pill_w, pt + th),
+                text: src_name.into(),
+                color: pal.text2,
+                center: true,
+                font: MonFont::Tiny,
+            });
+            pl - px(10)
+        } else {
+            w - pad - px(8)
+        };
+        let app = if win.app_name.is_empty() { win.title.as_str() } else { win.app_name.as_str() };
+        let app_w = c.text_width(app, fonts.regular);
+        let show_sub = !win.title.is_empty() && win.title != app;
+        let app_r = if show_sub { (text_l + app_w + 2).min(text_r) } else { text_r };
+        elems.push(MonElem::Text {
+            r: rect(text_l, *y, app_r, *y + rh),
+            text: app.into(),
+            color: pal.text,
+            center: false,
+            font: MonFont::Regular,
+        });
+        if show_sub && app_r + px(24) < text_r {
+            elems.push(MonElem::Text {
+                r: rect(app_r + px(6), *y, text_r, *y + rh),
+                text: win.title.clone(),
+                color: pal.text2,
+                center: false,
+                font: MonFont::Small,
+            });
+        }
+        *y += rh;
+    }
+}
+
+/// Shared privacy screen & auto-lock card at the top of the `···` menu.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_privacy_card(
+    c: &Canvas,
+    fonts: PopupFonts,
+    elems: &mut Vec<MonElem>,
+    px: &dyn Fn(i32) -> i32,
+    pal: &Pal,
+    pad: i32,
+    w: i32,
+    y: &mut i32,
+    look: &Look,
+    sub_on: &str,
+    sub_off: &str,
+    auto_label: &str,
+    lock_off_label: &str,
+) {
+    let pv_top_h = px(44);
+    let sw_row_h = px(30);
+    let pv_h = pv_top_h + if look.privacy_allowed { sw_row_h * 2 } else { 0 };
+    let btn_txt = match look.privacy_pending {
+        Some(true) => tr("正在开启…", "Turning on…"),
+        Some(false) => tr("正在关闭…", "Turning off…"),
+        None if look.privacy_screen => tr("关闭", "Turn off"),
+        None => tr("开启", "Turn on"),
+    };
+    let btn_w = c.text_width(btn_txt, fonts.tiny) + px(22);
+    let btn_h = px(24);
+    let btn_l = w - pad - px(8) - btn_w;
+    let btn_t = *y + (pv_top_h - btn_h) / 2;
+    elems.push(MonElem::Fill {
+        r: rect(pad + px(4), *y, w - pad - px(4), *y + pv_h),
+        radius: px(8),
+        fill: Some(if look.privacy_screen { pal.green_tint } else { pal.hover }),
+        outline: look.privacy_screen.then_some((pal.green, 1)),
+    });
+    elems.push(MonElem::Text {
+        r: rect(pad + px(12), *y + px(5), btn_l - px(8), *y + px(23)),
+        text: if look.privacy_screen { tr("隐私屏已开启", "Privacy screen on") } else { tr("隐私屏", "Privacy screen") }.into(),
+        color: if look.privacy_screen { pal.green_fg } else if look.privacy_allowed { pal.text } else { pal.text2 },
+        center: false,
+        font: MonFont::Bold,
+    });
+    let pv_sub = if !look.privacy_allowed {
+        tr("仅免确认设备（我的设备）可用", "Only auto-accept devices (My devices)")
+    } else if look.privacy_screen {
+        sub_on
+    } else {
+        sub_off
+    };
+    elems.push(MonElem::Text {
+        r: rect(pad + px(12), *y + px(23), btn_l - px(8), *y + px(39)),
+        text: pv_sub.into(),
+        color: if look.privacy_screen { pal.green_fg } else { pal.text3 },
+        center: false,
+        font: MonFont::Tiny,
+    });
+    elems.push(MonElem::Button {
+        r: rect(btn_l, btn_t, btn_l + btn_w, btn_t + btn_h),
+        radius: btn_h / 2,
+        text: btn_txt.into(),
+        action: MonAction::TogglePrivacy,
+        style: if look.privacy_screen { BtnStyle::Danger } else { BtnStyle::Chip },
+        active: !look.privacy_screen && look.privacy_allowed && look.privacy_pending.is_none(),
+        disabled: !look.privacy_allowed || look.privacy_pending.is_some(),
+        font: MonFont::Tiny,
+    });
+    if look.privacy_allowed {
+        let sw_r = w - pad - px(12);
+        let sw_l = sw_r - px(28);
+        let rows = [
+            (MonAction::ToggleAutoPrivacy, auto_label, look.privacy_auto, false),
+            (
+                MonAction::ToggleLockOnDisconnect,
+                if look.privacy_screen {
+                    tr("断开后自动锁屏（隐私屏已强制开启）", "Auto-lock on disconnect (forced by privacy)")
+                } else {
+                    lock_off_label
+                },
+                look.privacy_screen || look.lock_on_disconnect,
+                look.privacy_screen,
+            ),
+        ];
+        let mut ry = *y + pv_top_h;
+        for (action, label, on, disabled) in rows {
+            elems.push(MonElem::Line { l: pad + px(12), r: w - pad - px(12), y: ry });
+            elems.push(MonElem::Button {
+                r: rect(pad + px(4), ry, w - pad - px(4), ry + sw_row_h),
+                radius: px(6),
+                text: String::new(),
+                action,
+                style: BtnStyle::Row,
+                active: false,
+                disabled,
+                font: MonFont::Tiny,
+            });
+            elems.push(MonElem::Text {
+                r: rect(pad + px(12), ry + px(4), sw_l - px(8), ry + sw_row_h - px(4)),
+                text: label.into(),
+                color: if disabled { pal.text3 } else { pal.text2 },
+                center: false,
+                font: MonFont::Small,
+            });
+            switch(elems, px, pal, sw_r, ry, sw_row_h, on);
+            ry += sw_row_h;
+        }
+    }
+    *y += pv_h + px(6);
+    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y: *y });
+    *y += px(4);
+}
+
+/// Shared action rows in the `···` menu.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_more_rows(
+    c: &Canvas,
+    fonts: PopupFonts,
+    elems: &mut Vec<MonElem>,
+    px: &dyn Fn(i32) -> i32,
+    pal: &Pal,
+    pad: i32,
+    w: i32,
+    y: &mut i32,
+    items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)>,
+) {
+    let rh = px(34);
+    for (icon_kind, title, hint, action) in items {
+        elems.push(MonElem::Button {
+            r: rect(pad, *y, w - pad, *y + rh),
+            radius: px(8),
+            text: String::new(),
+            action,
+            style: BtnStyle::Row,
+            active: false,
+            disabled: false,
+            font: MonFont::Regular,
+        });
+        elems.push(MonElem::ActionIcon { cx: pad + px(16), cy: *y + rh / 2, kind: icon_kind, color: pal.text2 });
+        let right_r = if let Some(h) = hint {
+            let hw = c.text_width(h, fonts.tiny);
+            elems.push(MonElem::Text {
+                r: rect(w - pad - px(10) - hw - 2, *y, w - pad - px(10), *y + rh),
+                text: h.into(),
+                color: pal.text3,
+                center: false,
+                font: MonFont::Tiny,
+            });
+            w - pad - px(10) - hw - px(12)
+        } else {
+            w - pad - px(10)
+        };
+        elems.push(MonElem::Text {
+            r: rect(pad + px(34), *y, right_r, *y + rh),
+            text: title.into(),
+            color: pal.text,
+            center: false,
+            font: MonFont::Regular,
+        });
+        *y += rh;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BtnStyle {
     Row,
@@ -43,6 +515,7 @@ pub(super) enum BtnStyle {
 pub(super) enum ActionIconKind {
     Popout,
     PullWindow,
+    Privacy,
     GameMouse,
     SendSas,
     Terminal,
@@ -372,14 +845,29 @@ pub(super) fn resolve_monitor_row(list: &[MonitorDesc], old_index: usize, id: &s
     list.iter().position(|m| m.id == id)
 }
 
+#[allow(dead_code)]
 pub(super) fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
-    if look.host_mac {
-        return mac_host::monitor_menu_layout(px, st, look, pal);
-    }
-    let popouts_supported = !window::detached() && crate::view::can_detach_display();
-    monitor_menu_layout_inner(px, st, look, pal, popouts_supported)
+    let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
+    let fonts = PopupFonts::from_canvas(&mut c, px);
+    monitor_menu_layout_with_dc(&c, fonts, px, st, look, pal)
 }
 
+pub(super) fn monitor_menu_layout_with_dc(
+    c: &Canvas,
+    fonts: PopupFonts,
+    px: &dyn Fn(i32) -> i32,
+    st: &State,
+    look: &Look,
+    pal: &Pal,
+) -> MonLayout {
+    if look.host_mac {
+        return mac_host::monitor_menu_layout_with_dc(c, fonts, px, st, look, pal);
+    }
+    let popouts_supported = !window::detached() && crate::view::can_detach_display();
+    monitor_menu_layout_inner_with_dc(c, fonts, px, st, look, pal, popouts_supported)
+}
+
+#[allow(dead_code)]
 pub(super) fn monitor_menu_layout_inner(
     px: &dyn Fn(i32) -> i32,
     st: &State,
@@ -387,11 +875,22 @@ pub(super) fn monitor_menu_layout_inner(
     pal: &Pal,
     popouts_supported: bool,
 ) -> MonLayout {
-    let private = look.privacy_screen || look.privacy_pending == Some(true);
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
-    let f = c.font(px(13), false);
-    let f_sm = c.font(px(12), false);
-    let f_xs = c.font(px(11), false);
+    let fonts = PopupFonts::from_canvas(&mut c, px);
+    monitor_menu_layout_inner_with_dc(&c, fonts, px, st, look, pal, popouts_supported)
+}
+
+pub(super) fn monitor_menu_layout_inner_with_dc(
+    c: &Canvas,
+    fonts: PopupFonts,
+    px: &dyn Fn(i32) -> i32,
+    st: &State,
+    look: &Look,
+    pal: &Pal,
+    popouts_supported: bool,
+) -> MonLayout {
+    let private = (look.privacy_screen && look.privacy_physical) || look.privacy_pending == Some(true);
+    let (f, f_sm, f_xs) = (fonts.regular, fonts.small, fonts.tiny);
     let pad = px(8);
     let close_txt = tr("关闭", "Close");
     let closing_txt = tr("关闭中", "Closing");
@@ -399,7 +898,7 @@ pub(super) fn monitor_menu_layout_inner(
     let any_closing = !st.mon_closing.is_empty()
         && look.monitor_list.iter().any(|m| m.is_virtual && st.mon_closing.contains(&m.id));
     let mut close_w = c.text_width(close_txt, f_xs);
-    if look.privacy_screen {
+    if look.monitor_list.iter().any(|m| m.protected) {
         close_w = close_w.max(c.text_width(protected_txt, f_xs));
     }
     if any_closing {
@@ -427,7 +926,7 @@ pub(super) fn monitor_menu_layout_inner(
     let opening_w = c.text_width(opening_txt, f_xs) + px(18);
     let failed_txt = tr("没能打开", "Could not open");
     let failed_w = c.text_width(failed_txt, f_xs) + px(18);
-    let has_close_col = !is_detached && look.input && look.monitor_list.iter().any(|m| m.is_virtual);
+    let has_close_col = !is_detached && look.input && look.monitor_list.iter().any(|m| m.is_virtual && m.kind != VDISP_KIND_PERSISTENT);
     let close_col = if has_close_col { close_w + px(8) } else { 0 };
     let (opening, failed) = if popouts_supported {
         let mut opening = window::opening_ids();
@@ -450,20 +949,20 @@ pub(super) fn monitor_menu_layout_inner(
             } else {
                 format!("虚拟屏 {virt_n}")
             };
-            let tag = match mon.kind {
-                VDISP_KIND_AUTO => (tr("自动", "Auto"), pal.tag_auto_bg, pal.tag_auto_fg),
-                VDISP_KIND_PERSISTENT => (tr("常驻", "Pinned"), pal.tag_host_bg, pal.tag_host_fg),
-                _ => (tr("临时", "Temp"), pal.tag_temp_bg, pal.tag_temp_fg),
+            let tag = if mon.kind == VDISP_KIND_PERSISTENT {
+                (tr("常驻", "Pinned"), pal.tag_host_bg, pal.tag_host_fg)
+            } else if mon.kind == VDISP_KIND_AUTO || mon.protected {
+                (tr("兜底", "Fallback"), pal.tag_auto_bg, pal.tag_auto_fg)
+            } else {
+                (tr("临时", "Temp"), pal.tag_temp_bg, pal.tag_temp_fg)
             };
             (name, Some(tag))
         } else {
             phys_n += 1;
-            let name = if phys_n == 1 {
-                tr("主屏 1", "Primary 1").into()
-            } else if is_en() {
-                format!("Display {phys_n}")
+            let name = if mon.primary {
+                format!("{} {phys_n}", tr("主屏", "Primary"))
             } else {
-                format!("屏幕 {phys_n}")
+                format!("{} {phys_n}", tr("屏幕", "Display"))
             };
             (name, None)
         };
@@ -474,7 +973,7 @@ pub(super) fn monitor_menu_layout_inner(
         let did_fail = popouts_supported && !is_opening && failed.contains(&mon.id);
         let detach = popouts_supported && look.privacy_pending != Some(false)
             && !mon.id.is_empty() && !is_opening && !did_fail
-            && (!private || crate::view::private_target(mon, look.monitor_idx == idx, look.private_popout_primary.as_deref()));
+            && (!private || crate::view::private_target(mon, look.monitor_idx == idx));
         let detach_need = if detach {
             px(8) + detach_w
         } else if is_opening {
@@ -503,36 +1002,11 @@ pub(super) fn monitor_menu_layout_inner(
     let mut elems = Vec::new();
     let mut y = pad;
 
-    if let Some(err) = look.privacy_error.as_ref().or(look.vdisplay_error.as_ref()) {
-        let bh = px(26);
-        let dismiss_w = px(22);
-        elems.push(MonElem::Fill {
-            r: rect(pad + px(4), y, w - pad - px(4), y + bh),
-            radius: px(8),
-            fill: Some(pal.red_tint),
-            outline: Some((pal.red, 1)),
-        });
-        elems.push(MonElem::Text {
-            r: rect(pad + px(12), y, w - pad - dismiss_w - px(6), y + bh),
-            text: err.clone(),
-            color: pal.red_fg,
-            center: false,
-            font: MonFont::Small,
-        });
-        elems.push(MonElem::Button {
-            r: rect(w - pad - dismiss_w - px(4), y + px(2), w - pad - px(6), y + bh - px(2)),
-            radius: px(6),
-            text: "×".into(),
-            action: MonAction::DismissErr,
-            style: BtnStyle::Danger,
-            active: false,
-            disabled: false,
-            font: MonFont::Small,
-        });
-        y += bh + px(6);
+    if let Some(err) = look.vdisplay_error.as_ref() {
+        error_banner(&mut elems, px, pal, pad, w, &mut y, err);
     }
 
-    let virt_count = look.monitor_list.iter().filter(|m| m.is_virtual).count();
+    let virt_count = look.monitor_list.iter().filter(|m| m.is_virtual && !m.is_privacy_auto).count();
 
     if st.mon_view == MonView::Create {
         match look.vdriver_status {
@@ -565,7 +1039,7 @@ pub(super) fn monitor_menu_layout_inner(
                     font: MonFont::Small,
                 });
                 y += mh_h + px(2);
-                append_vd_create_panel(&c, f_sm, f_xs, px, st, pal, w, pad, &mut y, MonAction::BackToList, &mut elems);
+                append_vd_create_panel(c, f_sm, f_xs, px, st, pal, w, pad, &mut y, MonAction::BackToList, &mut elems);
             }
             VDRIVER_INSTALLING => {
                 let mh_h = px(26);
@@ -701,7 +1175,7 @@ pub(super) fn monitor_menu_layout_inner(
                 action: MonAction::SelectMonitor(row.idx, look.monitor_list[row.idx].id.clone()),
                 style: BtnStyle::Row,
                 active: false,
-                disabled: look.privacy_screen && !active &&
+                disabled: look.privacy_screen && look.privacy_physical && !active &&
                     !(look.private_switch && look.monitor_list.iter().all(|m| m.is_virtual)),
                 font: MonFont::Regular,
             });
@@ -741,12 +1215,12 @@ pub(super) fn monitor_menu_layout_inner(
                 left_end = tl + tw;
             }
 
-            if !is_detached && row.is_virtual && look.input {
+            if !is_detached && row.is_virtual && look.monitor_list[row.idx].kind != VDISP_KIND_PERSISTENT && look.input {
                 let ch = px(22);
                 let cl = w - pad - px(8) - close_w;
                 let ct = y + (rh - ch) / 2;
                 let id = look.monitor_list[row.idx].id.clone();
-                let protected = look.privacy_screen && look.monitor_idx == row.idx;
+                let protected = look.monitor_list[row.idx].protected;
                 let closing = !protected && st.mon_closing.contains(&id);
                 let disabled = protected || closing;
                 let text = if protected {
@@ -842,11 +1316,8 @@ pub(super) fn monitor_menu_layout_inner(
         let left = pad + px(6);
         let right = w - left;
         let h = px(24);
-        let sw_w = px(28);
-        let sw_h = px(16);
-        let knob_d = px(12);
         let sw_r = right;
-        let sw_l = sw_r - sw_w;
+        let sw_l = sw_r - px(28);
         let rem_txt = tr("记住缩放", "Remember");
         let rem_w = c.text_width(rem_txt, f_sm);
         let rem_l = sw_l - px(6) - rem_w;
@@ -871,20 +1342,7 @@ pub(super) fn monitor_menu_layout_inner(
             center: false,
             font: MonFont::Small,
         });
-        let sw_t = y + (h - sw_h) / 2;
-        elems.push(MonElem::Fill {
-            r: rect(sw_l, sw_t, sw_r, sw_t + sw_h),
-            radius: sw_h / 2,
-            fill: Some(if look.remember_monitor_dpi { pal.green } else { pal.slider_track }),
-            outline: None,
-        });
-        let knob_x = if look.remember_monitor_dpi { sw_r - px(2) - knob_d } else { sw_l + px(2) };
-        elems.push(MonElem::Fill {
-            r: rect(knob_x, sw_t + px(2), knob_x + knob_d, sw_t + px(2) + knob_d),
-            radius: knob_d / 2,
-            fill: Some(pal.slider_knob),
-            outline: None,
-        });
+        switch(&mut elems, px, pal, sw_r, y, h, look.remember_monitor_dpi);
         y += h;
         let mut x = left;
         for dpi in std::iter::once(0).chain(crate::proto::DPI_SCALE_STEPS.iter().copied()
@@ -961,11 +1419,8 @@ pub(super) fn monitor_menu_layout_inner(
         if look.input {
             let mem_h = px(34);
             let mem_disabled = !look.vdisplay_memory_supported && !look.remember_vdisplays;
-            let sw_w = px(28);
-            let sw_h = px(16);
             let sw_r = w - pad - px(8);
-            let sw_l = sw_r - sw_w;
-            let knob_d = px(12);
+            let sw_l = sw_r - px(28);
             elems.push(MonElem::Button {
                 r: rect(pad, y, w - pad, y + mem_h),
                 radius: px(8),
@@ -1002,119 +1457,13 @@ pub(super) fn monitor_menu_layout_inner(
                     font: MonFont::Tiny,
                 });
             }
-            let sw_t = y + (mem_h - sw_h) / 2;
-            elems.push(MonElem::Fill {
-                r: rect(sw_l, sw_t, sw_r, sw_t + sw_h),
-                radius: sw_h / 2,
-                fill: Some(if look.remember_vdisplays { pal.green } else { pal.slider_track }),
-                outline: None,
-            });
-            let knob_x = if look.remember_vdisplays { sw_r - px(2) - knob_d } else { sw_l + px(2) };
-            elems.push(MonElem::Fill {
-                r: rect(knob_x, sw_t + px(2), knob_x + knob_d, sw_t + px(2) + knob_d),
-                radius: knob_d / 2,
-                fill: Some(pal.slider_knob),
-                outline: None,
-            });
+            switch(&mut elems, px, pal, sw_r, y, mem_h, look.remember_vdisplays);
             y += mem_h;
         }
     }
 
     // Other displays' open windows: click an individual app to pull it onto the current display.
-    let other_wins: Vec<&WindowDesc> = if !is_detached && look.input && look.monitor_list.len() > 1 {
-        look.windows
-            .iter()
-            .filter(|win| {
-                let m = win.monitor as usize;
-                m != look.monitor_idx && m < look.monitor_list.len() && !win.title.is_empty()
-            })
-            .take(6)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if !other_wins.is_empty() {
-        y += px(4);
-        elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
-        y += px(5);
-        let wh_h = px(24);
-        elems.push(MonElem::Text {
-            r: rect(pad + px(8), y, w - pad - px(8), y + wh_h),
-            text: tr("其他屏的窗口（点选拉到此屏）", "Other displays (click to pull here)").into(),
-            color: pal.text3,
-            center: false,
-            font: MonFont::Small,
-        });
-        y += wh_h;
-
-        let icon_cx = pad + px(10) + px(6);
-        let text_l = pad + px(10) + px(13) + px(10);
-        for win in other_wins {
-            let rh = px(32);
-            elems.push(MonElem::Button {
-                r: rect(pad, y, w - pad, y + rh),
-                radius: px(8),
-                text: String::new(),
-                action: MonAction::PullWindow(win.hwnd),
-                style: BtnStyle::Row,
-                active: false,
-                disabled: false,
-                font: MonFont::Regular,
-            });
-            elems.push(MonElem::ActionIcon {
-                cx: icon_cx,
-                cy: y + rh / 2,
-                kind: ActionIconKind::PullWindow,
-                color: pal.link,
-            });
-
-            let src_name = row_names.get(win.monitor as usize).map(String::as_str).unwrap_or("");
-            let pill_w = if src_name.is_empty() { 0 } else { c.text_width(src_name, f_xs) + px(14) };
-            let text_r = if pill_w > 0 {
-                let th = px(18);
-                let pl = w - pad - px(8) - pill_w;
-                let pt = y + (rh - th) / 2;
-                elems.push(MonElem::Fill {
-                    r: rect(pl, pt, pl + pill_w, pt + th),
-                    radius: th / 2,
-                    fill: Some(pal.tag_host_bg),
-                    outline: None,
-                });
-                elems.push(MonElem::Text {
-                    r: rect(pl, pt, pl + pill_w, pt + th),
-                    text: src_name.into(),
-                    color: pal.text2,
-                    center: true,
-                    font: MonFont::Tiny,
-                });
-                pl - px(10)
-            } else {
-                w - pad - px(8)
-            };
-
-            let app = if win.app_name.is_empty() { win.title.as_str() } else { win.app_name.as_str() };
-            let app_w = c.text_width(app, f);
-            let show_sub = !win.title.is_empty() && win.title != app;
-            let app_r = if show_sub { (text_l + app_w + 2).min(text_r) } else { text_r };
-            elems.push(MonElem::Text {
-                r: rect(text_l, y, app_r, y + rh),
-                text: app.into(),
-                color: pal.text,
-                center: false,
-                font: MonFont::Regular,
-            });
-            if show_sub && app_r + px(24) < text_r {
-                elems.push(MonElem::Text {
-                    r: rect(app_r + px(6), y, text_r, y + rh),
-                    text: win.title.clone(),
-                    color: pal.text2,
-                    center: false,
-                    font: MonFont::Small,
-                });
-            }
-            y += rh;
-        }
-    }
+    append_other_windows(c, fonts, &mut elems, px, pal, pad, w, &mut y, look, &row_names, is_detached);
 
     // Footer shortcut hint
     y += px(4);
@@ -1131,10 +1480,8 @@ pub(super) fn monitor_menu_layout_inner(
     MonLayout { size: (w, y + pad), radius: px(12), elems }
 }
 
-fn more_guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
-    let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
-    let f_sm = c.font(px(12), false);
-    let f_xs = c.font(px(11), false);
+fn more_guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
+    let (f_sm, f_xs) = (fonts.small, fonts.tiny);
     let pad = px(6);
 
     use crate::hotkeys::Action;
@@ -1168,73 +1515,12 @@ fn more_guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     let mut elems = Vec::new();
     let mut y = pad;
 
-    // Header: ‹  使用指南
-    let mh_h = px(26);
-    let back_w = px(24);
-    elems.push(MonElem::Button {
-        r: rect(pad + px(4), y + px(2), pad + px(4) + back_w, y + mh_h - px(2)),
-        radius: px(6),
-        text: String::new(),
-        action: MonAction::MoreBackFromGuide,
-        style: BtnStyle::Row,
-        active: false,
-        disabled: false,
-        font: MonFont::Bold,
-    });
-    elems.push(MonElem::Text {
-        r: rect(pad + px(4), y + px(1), pad + px(4) + back_w, y + mh_h - px(3)),
-        text: "‹".into(),
-        color: pal.text,
-        center: true,
-        font: MonFont::Bold,
-    });
-    elems.push(MonElem::Text {
-        r: rect(pad + px(4) + back_w + px(4), y, w - pad - px(8), y + mh_h),
-        text: tr("使用指南", "User guide").into(),
-        color: pal.text,
-        center: false,
-        font: MonFont::Bold,
-    });
-    y += mh_h + px(4);
-    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
-    y += px(8);
-
-    // Shortcuts section
-    elems.push(MonElem::Text {
-        r: rect(pad + px(10), y, w - pad - px(10), y + px(16)),
-        text: tr("常用快捷键", "Shortcuts").into(),
-        color: pal.text3,
-        center: false,
-        font: MonFont::Tiny,
-    });
-    y += px(20);
+    sub_header(&mut elems, px, pal, pad, w, &mut y, tr("使用指南", "User guide"), MonAction::MoreBackFromGuide);
+    section_heading(&mut elems, px, pal, pad, w, &mut y, tr("常用快捷键", "Shortcuts"));
 
     let rh = px(28);
-    let pill_h = px(20);
     for (label, key) in shortcuts {
-        let kw = c.text_width(&key, f_xs) + px(12);
-        let kl = w - pad - px(8) - kw;
-        let kt = y + (rh - pill_h) / 2;
-        elems.push(MonElem::Text {
-            r: rect(pad + px(10), y, kl - px(8), y + rh),
-            text: label.into(),
-            color: pal.text,
-            center: false,
-            font: MonFont::Small,
-        });
-        elems.push(MonElem::Fill {
-            r: rect(kl, kt, kl + kw, kt + pill_h),
-            radius: px(6),
-            fill: Some(pal.hover),
-            outline: None,
-        });
-        elems.push(MonElem::Text {
-            r: rect(kl, kt, kl + kw, kt + pill_h),
-            text: key.into(),
-            color: pal.text2,
-            center: true,
-            font: MonFont::Tiny,
-        });
+        key_row(c, f_xs, &mut elems, px, pal, pad, w, y, rh, label, &key);
         y += rh;
     }
 
@@ -1265,27 +1551,223 @@ fn more_guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     MonLayout { size: (w, y + pad), radius: px(12), elems }
 }
 
+fn more_privacy_layout(
+    c: &Canvas,
+    fonts: PopupFonts,
+    px: &dyn Fn(i32) -> i32,
+    look: &Look,
+    pal: &Pal,
+) -> MonLayout {
+    let f_xs = fonts.tiny;
+    let pad = px(6);
+
+    let guide_lines = [
+        tr(
+            "黑屏遮罩：叠加黑幕并隐藏光标，不改显示器布局。",
+            "Black-screen overlay: covers local monitors and hides cursor without changing display layout.",
+        ),
+        tr(
+            "物理熄屏：切到虚拟屏并断开本地屏，不可用时自动回退遮罩。",
+            "Physical screen off: switches to a virtual display and disconnects local monitors; falls back to overlay if unavailable.",
+        ),
+        tr(
+            "手动关闭仅解除隐私保护（不锁屏）；断线后恢复原屏幕并按断开策略锁屏。",
+            "Turning off only removes privacy protection (no lock); disconnecting restores monitors and locks per disconnect policy.",
+        ),
+        tr(
+            "本地应急：遮罩按 Ctrl+Alt+Del；熄屏异常可按 Ctrl+Alt+Del 注销或长按电源键重启恢复。",
+            "Local recovery: press Ctrl+Alt+Del for overlay; use Ctrl+Alt+Del to sign out or hold the power button to reboot if screen-off gets stuck.",
+        ),
+    ];
+
+    let mut need_w = px(332);
+    for line in &guide_lines {
+        let lw = c.text_width(&format!("· {line}"), f_xs) + pad * 2 + px(24);
+        need_w = need_w.max(lw);
+    }
+    let w = need_w.min(px(416));
+    let mut elems = Vec::new();
+    let mut y = pad;
+
+    // Header: ‹  隐私屏
+    let mh_h = px(28);
+    let back_w = px(26);
+    elems.push(MonElem::Button {
+        r: rect(pad + px(4), y + px(2), pad + px(4) + back_w, y + mh_h - px(2)),
+        radius: px(6),
+        text: String::new(),
+        action: MonAction::MoreBackFromPrivacy,
+        style: BtnStyle::Row,
+        active: false,
+        disabled: false,
+        font: MonFont::Bold,
+    });
+    elems.push(MonElem::Text {
+        r: rect(pad + px(4), y + px(1), pad + px(4) + back_w, y + mh_h - px(3)),
+        text: "‹".into(),
+        color: pal.text,
+        center: true,
+        font: MonFont::Bold,
+    });
+    elems.push(MonElem::Text {
+        r: rect(pad + px(4) + back_w + px(4), y, w - pad - px(8), y + mh_h),
+        text: tr("隐私屏", "Privacy screen").into(),
+        color: pal.text,
+        center: false,
+        font: MonFont::Bold,
+    });
+    y += mh_h + px(4);
+    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
+    y += px(8);
+
+    if let Some(err) = look.privacy_error.as_ref() {
+        error_banner(&mut elems, px, pal, pad, w, &mut y, err);
+    }
+
+    append_privacy_card(
+        c,
+        fonts,
+        &mut elems,
+        px,
+        pal,
+        pad,
+        w,
+        &mut y,
+        look,
+        tr("断开后自动锁屏并恢复对方显示", "Locks PC and restores display on disconnect"),
+        tr("遮住对方桌面并阻止本地键鼠输入", "Covers the remote desktop and blocks local input"),
+        tr("连接此电脑时自动开启", "Auto-enable on connect"),
+        tr("断开后自动锁屏（不开隐私屏也生效）", "Auto-lock on disconnect (even without privacy)"),
+    );
+    y += px(4);
+
+    // Privacy mode switcher (black-screen overlay default vs physical screen off).
+    let mode_title = tr("隐私方式", "Privacy mode");
+    let mode_title_w = c.text_width(mode_title, f_xs);
+    elems.push(MonElem::Text {
+        r: rect(pad + px(10), y, pad + px(10) + mode_title_w + 4, y + px(16)),
+        text: mode_title.into(),
+        color: pal.text3,
+        center: false,
+        font: MonFont::Tiny,
+    });
+    if look.privacy_screen {
+        elems.push(MonElem::Text {
+            r: rect(pad + px(10) + mode_title_w + px(8), y, w - pad - px(10), y + px(16)),
+            text: tr("关闭隐私屏后可切换", "Turn off privacy to switch").into(),
+            color: pal.text3,
+            center: false,
+            font: MonFont::Tiny,
+        });
+    }
+    y += px(20);
+
+    let overlay_selected = if look.privacy_screen { !look.privacy_physical } else { look.privacy_overlay };
+    let mode_rows = [
+        (true, tr("黑屏遮罩（兼容性强）", "Black-screen overlay (Best compatibility)"), overlay_selected),
+        (false, tr("物理熄屏", "Physical screen off"), !overlay_selected),
+    ];
+    let mode_rh = px(28);
+    let radio_cx = pad + px(12) + px(6);
+    let text_l = radio_cx + px(12);
+    for (overlay, label, selected) in mode_rows {
+        elems.push(MonElem::Button {
+            r: rect(pad + px(4), y, w - pad - px(4), y + mode_rh),
+            radius: px(6),
+            text: String::new(),
+            action: MonAction::SetPrivacyMode(overlay),
+            style: BtnStyle::Row,
+            active: false,
+            disabled: look.privacy_screen,
+            font: MonFont::Small,
+        });
+        elems.push(MonElem::Radio { cx: radio_cx, cy: y + mode_rh / 2, r: px(5), active: selected });
+        elems.push(MonElem::Text {
+            r: rect(text_l, y, w - pad - px(10), y + mode_rh),
+            text: label.into(),
+            color: if look.privacy_screen { pal.text3 } else if selected { pal.text } else { pal.text2 },
+            center: false,
+            font: MonFont::Small,
+        });
+        y += mode_rh;
+    }
+
+    y += px(6);
+    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
+    y += px(8);
+
+    for line in guide_lines {
+        elems.push(MonElem::Text {
+            r: rect(pad + px(10), y, w - pad - px(10), y + px(19)),
+            text: format!("· {line}"),
+            color: pal.text2,
+            center: false,
+            font: MonFont::Tiny,
+        });
+        y += px(19);
+    }
+
+    MonLayout { size: (w, y + pad), radius: px(12), elems }
+}
+
+#[allow(dead_code)]
 pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
+    let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
+    let fonts = PopupFonts::from_canvas(&mut c, px);
+    more_menu_layout_with_dc(&c, fonts, px, st, look, pal)
+}
+
+pub(super) fn more_menu_layout_with_dc(
+    c: &Canvas,
+    fonts: PopupFonts,
+    px: &dyn Fn(i32) -> i32,
+    st: &State,
+    look: &Look,
+    pal: &Pal,
+) -> MonLayout {
     if look.host_mac {
-        return mac_host::more_menu_layout(px, st, look, pal);
+        return mac_host::more_menu_layout_with_dc(c, fonts, px, st, look, pal);
     }
     if st.more_guide {
-        return more_guide_layout(px, pal);
+        return more_guide_layout(c, fonts, px, pal);
     }
-    let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
-    let f = c.font(px(13), false);
-    let f_xs = c.font(px(11), false);
+    let is_detached = window::detached();
+    if st.more_privacy && look.input && !is_detached {
+        return more_privacy_layout(c, fonts, px, look, pal);
+    }
+    let (f, f_xs) = (fonts.regular, fonts.tiny);
     let pad = px(6);
     let keys = window::viewer_hotkeys();
     let sas = keys.get(crate::hotkeys::Action::Sas).map(|h| h.to_string());
     let game_mouse = keys.get(crate::hotkeys::Action::GameMouse).map(|h| h.to_string());
     let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
+    if look.input && !is_detached {
+        let pv_hint = if look.privacy_screen {
+            tr("已开启 ›", "On ›")
+        } else {
+            tr("已关闭 ›", "Off ›")
+        };
+        items.push((
+            ActionIconKind::Privacy,
+            tr("隐私屏", "Privacy screen"),
+            Some(pv_hint),
+            MonAction::MoreOpenPrivacy,
+        ));
+    }
     if look.input {
         items.push((
             ActionIconKind::GameMouse,
             tr("游戏鼠标", "Game mouse"),
             game_mouse.as_deref(),
             MonAction::MoreGameMouse,
+        ));
+    }
+    if look.input && window::remote_can_unlock() {
+        items.push((
+            ActionIconKind::SendSas,
+            tr("一键解锁", "Unlock Now"),
+            None,
+            MonAction::MoreVaultUnlock,
         ));
     }
     if look.input {
@@ -1309,8 +1791,7 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
         MonAction::MoreOpenGuide,
     ));
 
-    let is_detached = window::detached();
-    let mut need_w = if look.input && !is_detached { px(286) } else { px(236) };
+    let mut need_w = px(244);
     for (_, title, hint, _) in &items {
         let hint_w = hint.map_or(0, |h| px(16) + c.text_width(h, f_xs));
         need_w = need_w.max(pad * 2 + px(36) + c.text_width(title, f) + hint_w + px(14));
@@ -1319,216 +1800,9 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
     let mut elems = Vec::new();
     let mut y = pad;
 
-    if !is_detached && let Some(err) = look.privacy_error.as_ref() {
-        let bh = px(26);
-        let dismiss_w = px(22);
-        elems.push(MonElem::Fill {
-            r: rect(pad + px(4), y, w - pad - px(4), y + bh),
-            radius: px(8),
-            fill: Some(pal.red_tint),
-            outline: None,
-        });
-        elems.push(MonElem::Text {
-            r: rect(pad + px(12), y, w - pad - px(8) - dismiss_w, y + bh),
-            text: err.clone(),
-            color: pal.red_fg,
-            center: false,
-            font: MonFont::Tiny,
-        });
-        elems.push(MonElem::Button {
-            r: rect(w - pad - px(6) - dismiss_w, y + px(2), w - pad - px(6), y + bh - px(2)),
-            radius: px(6),
-            text: "×".into(),
-            action: MonAction::DismissErr,
-            style: BtnStyle::Row,
-            active: false,
-            disabled: false,
-            font: MonFont::Small,
-        });
-        y += bh + px(6);
-    }
-
-    // Privacy & auto-lock section at top of More (`...`) menu (main window only).
-    if look.input && !is_detached {
-        let pv_top_h = px(44);
-        let sw_row_h = px(30);
-        let pv_h = pv_top_h + if look.privacy_allowed { sw_row_h * 2 } else { 0 };
-        let btn_txt = match look.privacy_pending {
-            Some(true) => tr("正在开启…", "Turning on…"),
-            Some(false) => tr("正在关闭…", "Turning off…"),
-            None if look.privacy_screen => tr("关闭", "Turn off"),
-            None => tr("开启", "Turn on"),
-        };
-        let btn_w = c.text_width(btn_txt, f_xs) + px(22);
-        let btn_h = px(24);
-        let btn_l = w - pad - px(8) - btn_w;
-        let btn_t = y + (pv_top_h - btn_h) / 2;
-        elems.push(MonElem::Fill {
-            r: rect(pad + px(4), y, w - pad - px(4), y + pv_h),
-            radius: px(8),
-            fill: Some(if look.privacy_screen { pal.green_tint } else { pal.hover }),
-            outline: look.privacy_screen.then_some((pal.green, 1)),
-        });
-        elems.push(MonElem::Text {
-            r: rect(pad + px(12), y + px(5), btn_l - px(8), y + px(23)),
-            text: if look.privacy_screen { tr("隐私屏已开启", "Privacy screen on") } else { tr("隐私屏", "Privacy screen") }.into(),
-            color: if look.privacy_screen { pal.green_fg } else if look.privacy_allowed { pal.text } else { pal.text2 },
-            center: false,
-            font: MonFont::Bold,
-        });
-        let pv_sub = if !look.privacy_allowed {
-            tr("仅免确认设备（我的设备）可用", "Only auto-accept devices (My devices)")
-        } else if look.privacy_screen {
-            tr("断开后自动锁屏并恢复对方显示", "Locks PC and restores display on disconnect")
-        } else {
-            tr("开启后，对方屏幕熄屏且本地键鼠失效", "Blacks out remote screen and blocks local input")
-        };
-        elems.push(MonElem::Text {
-            r: rect(pad + px(12), y + px(23), btn_l - px(8), y + px(39)),
-            text: pv_sub.into(),
-            color: if look.privacy_screen { pal.green_fg } else { pal.text3 },
-            center: false,
-            font: MonFont::Tiny,
-        });
-        elems.push(MonElem::Button {
-            r: rect(btn_l, btn_t, btn_l + btn_w, btn_t + btn_h),
-            radius: btn_h / 2,
-            text: btn_txt.into(),
-            action: MonAction::TogglePrivacy,
-            style: if look.privacy_screen { BtnStyle::Danger } else { BtnStyle::Chip },
-            active: !look.privacy_screen && look.privacy_allowed && look.privacy_pending.is_none(),
-            disabled: !look.privacy_allowed || look.privacy_pending.is_some(),
-            font: MonFont::Tiny,
-        });
-        if look.privacy_allowed {
-            let sw_w = px(28);
-            let sw_h = px(16);
-            let sw_r = w - pad - px(12);
-            let sw_l = sw_r - sw_w;
-            let knob_d = px(12);
-
-            // Row 1: Auto-enable privacy screen on connect (per-host).
-            let ay = y + pv_top_h;
-            elems.push(MonElem::Line { l: pad + px(12), r: w - pad - px(12), y: ay });
-            elems.push(MonElem::Button {
-                r: rect(pad + px(4), ay, w - pad - px(4), ay + sw_row_h),
-                radius: px(6),
-                text: String::new(),
-                action: MonAction::ToggleAutoPrivacy,
-                style: BtnStyle::Row,
-                active: false,
-                disabled: false,
-                font: MonFont::Tiny,
-            });
-            let sw_t1 = ay + (sw_row_h - sw_h) / 2;
-            elems.push(MonElem::Text {
-                r: rect(pad + px(12), ay + px(4), sw_l - px(8), ay + sw_row_h - px(4)),
-                text: tr("连接此电脑时自动开启", "Auto-enable on connect").into(),
-                color: pal.text2,
-                center: false,
-                font: MonFont::Small,
-            });
-            elems.push(MonElem::Fill {
-                r: rect(sw_l, sw_t1, sw_r, sw_t1 + sw_h),
-                radius: sw_h / 2,
-                fill: Some(if look.privacy_auto { pal.green } else { pal.slider_track }),
-                outline: None,
-            });
-            let knob_x1 = if look.privacy_auto { sw_r - px(2) - knob_d } else { sw_l + px(2) };
-            elems.push(MonElem::Fill {
-                r: rect(knob_x1, sw_t1 + px(2), knob_x1 + knob_d, sw_t1 + px(2) + knob_d),
-                radius: knob_d / 2,
-                fill: Some(pal.slider_knob),
-                outline: None,
-            });
-
-            // Row 2: Lock host on disconnect (per-host; forced on while privacy screen is active).
-            let ly = ay + sw_row_h;
-            let lock_effective = look.privacy_screen || look.lock_on_disconnect;
-            elems.push(MonElem::Line { l: pad + px(12), r: w - pad - px(12), y: ly });
-            elems.push(MonElem::Button {
-                r: rect(pad + px(4), ly, w - pad - px(4), ly + sw_row_h),
-                radius: px(6),
-                text: String::new(),
-                action: MonAction::ToggleLockOnDisconnect,
-                style: BtnStyle::Row,
-                active: false,
-                disabled: look.privacy_screen,
-                font: MonFont::Tiny,
-            });
-            let sw_t2 = ly + (sw_row_h - sw_h) / 2;
-            elems.push(MonElem::Text {
-                r: rect(pad + px(12), ly + px(4), sw_l - px(8), ly + sw_row_h - px(4)),
-                text: if look.privacy_screen {
-                    tr("断开后自动锁屏（隐私屏已强制开启）", "Auto-lock on disconnect (forced by privacy)")
-                } else {
-                    tr("断开后自动锁屏（不开隐私屏也生效）", "Auto-lock on disconnect (even without privacy)")
-                }
-                .into(),
-                color: if look.privacy_screen { pal.text3 } else { pal.text2 },
-                center: false,
-                font: MonFont::Small,
-            });
-            elems.push(MonElem::Fill {
-                r: rect(sw_l, sw_t2, sw_r, sw_t2 + sw_h),
-                radius: sw_h / 2,
-                fill: Some(if lock_effective { pal.green } else { pal.slider_track }),
-                outline: None,
-            });
-            let knob_x2 = if lock_effective { sw_r - px(2) - knob_d } else { sw_l + px(2) };
-            elems.push(MonElem::Fill {
-                r: rect(knob_x2, sw_t2 + px(2), knob_x2 + knob_d, sw_t2 + px(2) + knob_d),
-                radius: knob_d / 2,
-                fill: Some(pal.slider_knob),
-                outline: None,
-            });
-        }
-        y += pv_h + px(6);
-        elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
-        y += px(4);
-    }
-
-    let rh = px(34);
-    for (icon_kind, title, hint, action) in items {
-        elems.push(MonElem::Button {
-            r: rect(pad, y, w - pad, y + rh),
-            radius: px(8),
-            text: String::new(),
-            action,
-            style: BtnStyle::Row,
-            active: false,
-            disabled: false,
-            font: MonFont::Regular,
-        });
-        elems.push(MonElem::ActionIcon {
-            cx: pad + px(16),
-            cy: y + rh / 2,
-            kind: icon_kind,
-            color: pal.text2,
-        });
-        let right_r = if let Some(h) = hint {
-            let hw = c.text_width(h, f_xs);
-            elems.push(MonElem::Text {
-                r: rect(w - pad - px(10) - hw - 2, y, w - pad - px(10), y + rh),
-                text: h.into(),
-                color: pal.text3,
-                center: false,
-                font: MonFont::Tiny,
-            });
-            w - pad - px(10) - hw - px(12)
-        } else {
-            w - pad - px(10)
-        };
-        elems.push(MonElem::Text {
-            r: rect(pad + px(34), y, right_r, y + rh),
-            text: title.into(),
-            color: pal.text,
-            center: false,
-            font: MonFont::Regular,
-        });
-        y += rh;
-    }
+    append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, items);
     if look.input && look.unlock_available {
+        let rh = px(34);
         elems.push(MonElem::Button {
             r: rect(pad, y, w - pad, y + rh), radius: px(8),
             text: tr("解锁", "Unlock").into(), action: MonAction::MoreUnlock,
@@ -1538,6 +1812,7 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
     }
     if look.input && look.power_supported {
         use crate::view::power::PowerAction;
+        let rh = px(34);
         for action in [PowerAction::Shutdown, PowerAction::Restart] {
             elems.push(MonElem::Button {
                 r: rect(pad, y, w - pad, y + rh),
@@ -1555,14 +1830,28 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
     MonLayout { size: (w, y + pad), radius: px(12), elems }
 }
 
+#[allow(dead_code)]
 pub(super) fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
     if look.host_mac {
         return mac_host::no_display_card_layout(px, look, pal);
     }
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
-    let f = c.font(px(13), false);
-    let f_sm = c.font(px(12), false);
-    let f_xs = c.font(px(11), false);
+    let fonts = PopupFonts::from_canvas(&mut c, px);
+    no_display_card_layout_with_dc(&c, fonts, px, st, look, pal)
+}
+
+pub(super) fn no_display_card_layout_with_dc(
+    c: &Canvas,
+    fonts: PopupFonts,
+    px: &dyn Fn(i32) -> i32,
+    st: &State,
+    look: &Look,
+    pal: &Pal,
+) -> MonLayout {
+    if look.host_mac {
+        return mac_host::no_display_card_layout(px, look, pal);
+    }
+    let (f, f_sm, f_xs) = (fonts.regular, fonts.small, fonts.tiny);
 
     if look.vdriver_status == VDRIVER_INSTALLED && look.input && st.no_disp_create_open {
         let w = px(440);
@@ -1588,7 +1877,7 @@ pub(super) fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: 
             y += px(20);
         }
         append_vd_create_panel(
-            &c,
+            c,
             f_sm,
             f_xs,
             px,
@@ -1742,6 +2031,21 @@ fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind
             ln(&[(8.8, 7.2), (5.4, 9.6)]);
             ln(&[(5.4, 7.2), (5.4, 9.6), (7.8, 9.6)]);
         }
+        ActionIconKind::Privacy => {
+            // Shield outline with diagonal privacy slash.
+            ln(&[
+                (7.0, 1.5),
+                (12.0, 3.3),
+                (12.0, 7.2),
+                (10.3, 10.6),
+                (7.0, 12.6),
+                (3.7, 10.6),
+                (2.0, 7.2),
+                (2.0, 3.3),
+                (7.0, 1.5),
+            ]);
+            ln(&[(4.5, 4.5), (9.5, 9.5)]);
+        }
         ActionIconKind::GameMouse => {
             ln(&[(7.0, 1.0), (7.0, 5.0)]);
             ln(&[(7.0, 9.0), (7.0, 13.0)]);
@@ -1775,7 +2079,7 @@ fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(super) fn paint_mon_layout(
     c: &mut Canvas,
     m: &MonLayout,
@@ -1787,14 +2091,28 @@ pub(super) fn paint_mon_layout(
     pal: &Pal,
     hits_out: &mut Vec<(MonAction, RECT)>,
 ) {
-    let f_bold = c.font_weight(px(14), 600);
-    let f_xs = c.font(px(11), false);
-    let pick_font = |mf: MonFont| match mf {
-        MonFont::Regular => f,
-        MonFont::Bold => f_bold,
-        MonFont::Small => f_sm,
-        MonFont::Tiny => f_xs,
+    let fonts = PopupFonts {
+        regular: f,
+        bold: c.font_weight(px(14), 600),
+        small: f_sm,
+        tiny: c.font(px(11), false),
     };
+    paint_mon_layout_with_fonts(c, m, at, px, fonts, st, pal, hits_out);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_mon_layout_with_fonts(
+    c: &Canvas,
+    m: &MonLayout,
+    at: POINT,
+    px: &dyn Fn(i32) -> i32,
+    fonts: PopupFonts,
+    st: &State,
+    pal: &Pal,
+    hits_out: &mut Vec<(MonAction, RECT)>,
+) {
+    let pick_font = |mf: MonFont| fonts.pick(mf);
+    let f_sm = fonts.small;
     let (dx, dy) = (at.x, at.y);
     let glass = c.is_glass();
     if !glass {

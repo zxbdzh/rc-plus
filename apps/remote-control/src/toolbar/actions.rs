@@ -23,7 +23,7 @@ use crate::{
     audio, gdi,
     i18n::tr,
     log,
-    proto::{Msg, VDRIVER_INSTALLED},
+    proto::{Msg, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT},
     quality, theme,
     view::power,
     vdisplay::{DEFAULT_HEIGHT, DEFAULT_HZ, DEFAULT_WIDTH},
@@ -35,17 +35,23 @@ const WM_APP_DISPLAY_RESTORED: u32 = WM_APP + 4;
 
 /// The latest numbers (any thread).
 pub fn update(tone: Tone, badge: String, rows: Vec<(String, String)>, hold: bool) {
-    *INFO.lock().unwrap() = Info { tone, badge, rows, hold };
+    let win = crate::window::current_instance();
+    {
+        let mut i = win.toolbar.info.lock().unwrap();
+        *i = Info { tone, badge, rows };
+        win.toolbar.hold.store(hold, Ordering::Relaxed);
+    }
     post(WM_APP_STATS);
 }
 
 /// The session ended: `why` in red, until the window closes (any thread).
 pub fn closed(why: &str) {
+    let win = crate::window::current_instance();
     {
-        let mut i = INFO.lock().unwrap();
+        let mut i = win.toolbar.info.lock().unwrap();
         i.tone = Tone::Bad;
         i.badge = why.to_string();
-        i.hold = true;
+        win.toolbar.hold.store(true, Ordering::Relaxed);
     }
     post(WM_APP_STATS);
 }
@@ -66,11 +72,11 @@ pub fn follow() {
 pub fn dismiss() -> bool {
     let mut stop_win_watch = false;
     let mut collapse_bar = false;
-    let look = look();
+    let held = toolbar_hold_flags();
     let closed = with(|s| {
         stop_win_watch = s.monitor_menu;
         let closed = dismiss_popup_state(s);
-        if s.full && s.open && !look.hold && !look.released && !look.no_display && s.slider_drag.is_none() {
+        if s.full && s.open && !held && s.slider_drag.is_none() {
             let now = Instant::now();
             s.started = now.checked_sub(FIRST_SHOW).unwrap_or(now);
             s.last_near = now.checked_sub(LINGER).unwrap_or(now);
@@ -200,14 +206,9 @@ pub fn on_key(vk: u32) {
     }
 }
 
-/// Opens the layered window over `owner`, on its thread.
-pub fn create(owner: HWND) {
-    if let Err(e) = open(owner) {
-        log!("toolbar could not open: {e}");
-    }
-}
-
-fn open(owner: HWND) -> windows::core::Result<()> {
+pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     unsafe {
         let inst = GetModuleHandleW(None)?;
         let bar_class = w!("remote-control-toolbar");
@@ -293,7 +294,7 @@ fn open(owner: HWND) -> windows::core::Result<()> {
         let tip_glass = theme::floating_backdrop(tip_hwnd);
 
         let now = Instant::now();
-        STATE.set(Some(State {
+        native_ctx.toolbar.state.replace(Some(State {
             owner,
             full: false,
             started: now,
@@ -301,11 +302,16 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             open: false,
             last_frame: now,
             last_near: now,
+            held: false,
+            tip_at: None,
+            hide_at: None,
+            measure_dc: None,
             stats: false,
             menu: false,
             audio_menu: false,
             monitor_menu: false,
             more_menu: false,
+            more_privacy: false,
             more_guide: false,
             more_mac_keys: false,
             mon_view: MonView::List,
@@ -354,8 +360,7 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             collapsed_geom: (0, 0, 0, 0),
             last_stats_bar: None,
         }));
-        TOOLBAR.store(hwnd.0 as isize, Ordering::Relaxed);
-        SetTimer(Some(hwnd), TIMER_WATCH, 50, None);
+        win.toolbar.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
         if window::no_display() {
             post(WM_APP_UPDATE);
         }
@@ -378,10 +383,13 @@ fn changed() {
 /// badge/tone/hold actually changed, and only repaint `pop_hwnd` when the stats
 /// panel itself is open so static settings panels never redraw or churn Z-order.
 fn stats_changed() {
+    let win = crate::window::current_instance();
     let hwnd = toolbar();
-    let look = look();
+    let sig = {
+        let i = win.toolbar.info.lock().unwrap();
+        (i.tone, if i.badge.is_empty() { tr("正在连接…", "Connecting…").to_owned() } else { i.badge.clone() }, win.toolbar.hold.load(Ordering::Relaxed))
+    };
     let (owner, full, bar_changed, stats_open) = with(|s| {
-        let sig = (look.tone, look.badge.clone(), look.hold);
         let bar_changed = s.last_stats_bar.as_ref() != Some(&sig);
         s.last_stats_bar = Some(sig);
         (s.owner, s.full, bar_changed, s.stats)
@@ -442,6 +450,7 @@ fn set_hover(owner: HWND, k: Option<Hot>) {
     })
     .unwrap_or((false, false));
     if changed {
+        with(|s| sync_timers(toolbar(), s));
         invalidate_caption(owner);
         if hide_tip {
             sync_ui(toolbar(), SyncDirty::TIP_ONLY);
@@ -521,7 +530,7 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             let k = client_at();
             let was = with(|s| s.r_pressed.take()).flatten();
             if was == Some(Hot::Part(Part::Audio)) && k == was && !window::detached() {
-                audio::config::toggle_enabled();
+                audio::config::current().toggle_enabled();
                 return Some(LRESULT(0));
             }
             None
@@ -557,9 +566,15 @@ fn submit_mon_create(st: &mut State) {
     if validate_mon_draft(st).is_some() {
         return;
     }
-    let follow = quality::follow_vdisplay_spec();
+    let follow = quality::current().follow_vdisplay_spec();
     let follow_controller = st.mon_preset == MonPreset::Follow;
     let is_no_display = window::no_display();
+    let has_fallback = is_no_display
+        || window::monitors_list().1.iter().any(|m| {
+            m.is_virtual
+                && m.kind != VDISP_KIND_PERSISTENT
+                && (m.kind == VDISP_KIND_AUTO || m.protected)
+        });
     let (w, h, hz) = if follow_controller {
         (follow.width, follow.height, follow.hz)
     } else {
@@ -587,7 +602,7 @@ fn submit_mon_create(st: &mut State) {
     if let Some(dev) = quality::current_device_id() {
         quality::save_vdisp_pref(&dev, |p| {
             p.auto_mode = follow_controller;
-            if is_no_display {
+            if has_fallback {
                 p.has_auto = true;
             }
             if !follow_controller {
@@ -634,11 +649,9 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             if st.mon_closing.contains(&id) {
                 return None;
             }
-            if window::privacy_screen() {
-                let (current, list) = window::monitors_list();
-                if list.get(current).is_some_and(|m| m.id == id) {
-                    return None;
-                }
+            let (_, list) = window::monitors_list();
+            if list.iter().any(|m| m.id == id && (m.protected || m.kind == VDISP_KIND_PERSISTENT)) {
+                return None;
             }
             window::clear_vdisplay_error();
             if window::try_send_ctrl(Msg::VirtualDisplayClose { id: id.clone() }) {
@@ -698,30 +711,27 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             if !window::privacy_allowed() {
                 return None;
             }
-            // A Mac covers its displays itself; no driver to install first.
-            if !window::privacy_screen() && !quality::host_mac() && window::vdriver_status().0 != VDRIVER_INSTALLED {
-                st.more_menu = false;
-                st.monitor_menu = true;
-                st.mon_view = MonView::Create;
-                st.mon_hover = None;
-                st.mon_pressed = None;
-            } else {
-                window::clear_vdisplay_error();
-                window::request_privacy_screen(!window::privacy_screen());
-            }
+            window::clear_vdisplay_error();
+            window::request_privacy_screen(!window::privacy_screen());
         }
         MonAction::ToggleAutoPrivacy => {
             if !window::privacy_allowed() {
                 return None;
             }
-            quality::toggle_auto_privacy();
+            quality::current().toggle_auto_privacy();
         }
         MonAction::ToggleLockOnDisconnect => {
             if !window::privacy_allowed() || window::privacy_screen() {
                 return None;
             }
-            let on = quality::toggle_lock_on_disconnect();
+            let on = quality::current().toggle_lock_on_disconnect();
             window::send_ctrl(Msg::SetLockOnDisconnect { on });
+        }
+        MonAction::SetPrivacyMode(overlay) => {
+            if window::privacy_screen() {
+                return None;
+            }
+            quality::current().set_privacy_overlay(overlay);
         }
         MonAction::ToggleRememberVdisplays => {
             if !window::input() || window::detached() {
@@ -743,6 +753,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
         }
         MonAction::MoreGameMouse => {
             st.more_menu = false;
+            st.more_privacy = false;
             st.more_guide = false;
             window::request_game_mouse(); // menu start runs after this no-activate popup closes
         }
@@ -752,16 +763,36 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
         }
         MonAction::MoreSendSas => {
             st.more_menu = false;
+            st.more_privacy = false;
             st.more_guide = false;
             window::send_sas();
         }
+        MonAction::MoreVaultUnlock => {
+            st.more_menu = false;
+            st.more_privacy = false;
+            st.more_guide = false;
+            let _ = window::request_manual_unlock();
+        }
         MonAction::MoreTerminal => {
             st.more_menu = false;
+            st.more_privacy = false;
             st.more_guide = false;
             crate::term::open_for_session();
         }
+        MonAction::MoreOpenPrivacy => {
+            st.more_privacy = true;
+            st.more_guide = false;
+            st.mon_hover = None;
+            st.mon_pressed = None;
+        }
+        MonAction::MoreBackFromPrivacy => {
+            st.more_privacy = false;
+            st.mon_hover = None;
+            st.mon_pressed = None;
+        }
         MonAction::MoreOpenGuide => {
             st.more_guide = true;
+            st.more_privacy = false;
             st.mon_hover = None;
             st.mon_pressed = None;
         }
@@ -830,51 +861,76 @@ fn near(hwnd: HWND, st: &State) -> bool {
     on_bar || on_panel
 }
 
-fn watch(hwnd: HWND) {
-    let need_sync = with(|st| {
-        if st.full {
-            let now = Instant::now();
+fn toolbar_hold_flags() -> bool {
+    let win = crate::window::current_instance();
+    win.toolbar.hold.load(Ordering::Relaxed) || (window::input() && !window::captured()) || window::no_display()
+}
+
+fn popup(st: &State) -> bool {
+    st.stats || st.menu || st.audio_menu || st.monitor_menu || st.more_menu
+}
+
+pub(super) fn autohide_deadline(st: &mut State, held: bool, now: Instant) -> Option<Instant> {
+    if st.held && !held { st.last_near = now; }
+    st.held = held;
+    (st.full && st.open && !held).then(|| (st.started + FIRST_SHOW).max(st.last_near + LINGER))
+}
+
+fn set_deadline(hwnd: HWND, id: usize, armed: &mut Option<Instant>, at: Option<Instant>, now: Instant) {
+    if *armed == at { return; }
+    unsafe {
+        if let Some(at) = at {
+            let delay = at.saturating_duration_since(now).as_millis().max(1) as u32;
+            if SetTimer(Some(hwnd), id, delay, None) == 0 {
+                log!("toolbar: could not arm timer {id}");
+                *armed = None;
+                return;
+            }
+        } else {
+            let _ = KillTimer(Some(hwnd), id);
+        }
+    }
+    *armed = at;
+}
+
+pub(super) fn sync_timers(hwnd: HWND, st: &mut State) {
+    let now = Instant::now();
+    let held = toolbar_hold_flags() || popup(st) || st.slider_drag.is_some();
+    let hide = autohide_deadline(st, held, now);
+    set_deadline(hwnd, TIMER_AUTOHIDE, &mut st.hide_at, hide, now);
+    let tip = if st.monitor_menu && st.mon_pressed.is_none()
+        && st.mon_hover.and_then(|i| st.mon_hits.get(i)).is_some_and(|(a, _)| matches!(a, MonAction::Detach(..) | MonAction::CloseVirtual(_))) {
+        st.mon_hover_since.map(|t| t + POP_TIP_DELAY)
+    } else if !popup(st) {
+        st.hover.and_then(|(k, t)| matches!(k, Hot::Part(p) if has_tip(p)).then_some(t + TIP_DELAY))
+    } else { None };
+    set_deadline(hwnd, TIMER_TIP, &mut st.tip_at, tip.filter(|t| *t > now), now);
+}
+
+fn timer_fired(hwnd: HWND, id: usize) {
+    let repaint_tip = with(|st| {
+        let now = Instant::now();
+        let slot = if id == TIMER_TIP { &mut st.tip_at } else { &mut st.hide_at };
+        // A queued WM_TIMER can outlive a mouse move, hold transition or cancellation.
+        if slot.is_none_or(|at| at > now) { return false; }
+        set_deadline(hwnd, id, slot, None, now);
+        if id == TIMER_TIP { return true; }
+        let held = toolbar_hold_flags() || popup(st) || st.slider_drag.is_some();
+        if autohide_deadline(st, held, now).is_some_and(|at| at <= now) {
             if near(hwnd, st) {
                 st.last_near = now;
-            }
-            let look = look();
-            let open = look.hold
-                || look.released
-                || look.no_display
-                || st.stats
-                || st.menu
-                || st.audio_menu
-                || st.monitor_menu
-                || st.more_menu
-                || st.slider_drag.is_some()
-                || now - st.started < FIRST_SHOW
-                || now - st.last_near < LINGER;
-            if open != st.open {
-                st.open = open;
-                if !open {
-                    st.hover = None;
-                    st.pressed = None;
-                    st.r_pressed = None;
-                }
+            } else {
+                st.open = false;
+                st.hover = None;
+                st.pressed = None;
+                st.r_pressed = None;
                 start_animation(hwnd, st);
             }
         }
-        let bar_tip_due = st.hover.is_some_and(|(k, since)| matches!(k, Hot::Part(p) if has_tip(p)) && since.elapsed() >= TIP_DELAY)
-            && !st.stats
-            && !st.menu
-            && !st.audio_menu
-            && !st.monitor_menu
-            && !st.more_menu;
-        let pop_tip = due_pop_tip(st);
-        let want_bar_tip = bar_tip_due && !st.tip_shown;
-        let want_pop_tip = pop_tip.as_ref().is_some_and(|(_, text)| !st.tip_shown || st.tip_text != *text);
-        let stale_pop_tip = st.monitor_menu && st.tip_shown && pop_tip.is_none();
-        want_bar_tip || want_pop_tip || stale_pop_tip
-    })
-    .unwrap_or(false);
-    if need_sync {
-        sync_ui(hwnd, SyncDirty::TIP_ONLY);
-    }
+        sync_timers(hwnd, st);
+        false
+    }).unwrap_or(false);
+    if repaint_tip { sync_ui(hwnd, SyncDirty::TIP_ONLY); }
 }
 
 fn animate(hwnd: HWND) {
@@ -926,15 +982,15 @@ fn slider_track(st: &State, id: SliderId) -> Option<RECT> {
 
 fn apply_slider_live(id: SliderId, vol: u8) {
     match id {
-        SliderId::Viewer => audio::config::set_volume_live(vol),
-        SliderId::Host => audio::config::set_host_volume_live(vol),
+        SliderId::Viewer => audio::config::current().set_volume_live(vol),
+        SliderId::Host => audio::config::current().set_host_volume_live(vol),
     }
 }
 
 fn commit_slider(id: SliderId) {
     match id {
-        SliderId::Viewer => audio::config::commit_volume(),
-        SliderId::Host => audio::config::commit_host_volume(),
+        SliderId::Viewer => audio::config::current().commit_volume(),
+        SliderId::Host => audio::config::current().commit_host_volume(),
     }
 }
 
@@ -1048,6 +1104,7 @@ fn act(part: Part) {
             with(|s| {
                 stop_win_watch = s.monitor_menu;
                 s.more_menu = !s.more_menu;
+                s.more_privacy = false;
                 s.more_guide = false;
                 s.more_mac_keys = false;
                 s.stats = false;
@@ -1092,6 +1149,12 @@ fn power_dialog(action: power::PowerAction) -> bool {
 
 /// Bar window proc (also the control/timer hub for `TOOLBAR`).
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::window::dispatch_ui(hwnd, msg, wp, lp, wndproc_message)
+}
+
+unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let win = crate::window::current_instance();
+    let native_ctx = crate::window::ui_ctx();
     unsafe {
         match msg {
             WM_NCCALCSIZE => LRESULT(0),
@@ -1105,7 +1168,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_TIMER => {
                 match wp.0 {
                     TIMER_ANIMATE => animate(hwnd),
-                    TIMER_WATCH => watch(hwnd),
+                    TIMER_TIP | TIMER_AUTOHIDE => timer_fired(hwnd, wp.0),
                     _ => {}
                 }
                 LRESULT(0)
@@ -1180,6 +1243,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
+                with(|s| { s.last_near = Instant::now(); sync_timers(hwnd, s); });
                 let again = with(|s| {
                     if s.full && (s.hover.is_some() || s.pressed.is_some() || s.r_pressed.is_some()) {
                         s.hover = None;
@@ -1227,8 +1291,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 })
                 .flatten();
                 if hit == Some(Hot::Part(Part::Audio)) && !window::detached() {
-                    audio::config::toggle_enabled();
+                    audio::config::current().toggle_enabled();
                 }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                with(|s| { s.measure_dc = None; });
                 LRESULT(0)
             }
             WM_NCDESTROY => {
@@ -1239,8 +1307,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                 }
-                TOOLBAR.store(0, Ordering::Relaxed);
-                STATE.set(None);
+                win.toolbar.hwnd.store(0, Ordering::Relaxed);
+                native_ctx.toolbar.state.replace(None);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -1250,6 +1318,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 /// Popup window proc (Stats, Quality, Audio, Monitor, More, No-Display card).
 unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::window::dispatch_ui(hwnd, msg, wp, lp, pop_wndproc_message)
+}
+
+unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_NCCALCSIZE => LRESULT(0),
@@ -1306,6 +1378,7 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     let _ = UpdateWindow(hwnd);
                 }
+                if again { with(|s| sync_timers(toolbar(), s)); }
                 if hide_tip {
                     sync_ui(toolbar(), SyncDirty::TIP_ONLY);
                 }
@@ -1329,6 +1402,7 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     (false, false)
                 })
                 .unwrap_or((false, false));
+                with(|s| { s.last_near = Instant::now(); sync_timers(toolbar(), s); });
                 if again {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     let _ = UpdateWindow(hwnd);
@@ -1437,6 +1511,10 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 /// Tooltip window proc (click-through Acrylic pill).
 unsafe extern "system" fn tip_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::window::dispatch_ui(hwnd, msg, wp, lp, tip_wndproc_message)
+}
+
+unsafe fn tip_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_NCCALCSIZE => LRESULT(0),
@@ -1455,6 +1533,10 @@ unsafe extern "system" fn tip_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 /// Collapsed fullscreen grabber window proc (click-through tiny pill).
 unsafe extern "system" fn tab_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::window::dispatch_ui(hwnd, msg, wp, lp, tab_wndproc_message)
+}
+
+unsafe fn tab_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),

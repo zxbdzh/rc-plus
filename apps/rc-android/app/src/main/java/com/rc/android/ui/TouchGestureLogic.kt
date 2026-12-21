@@ -595,6 +595,7 @@ internal class TrackpadGestureController(
     fun onFingerLift(point: TouchPoint) = onFingerLift(point.id, point.pos)
 
     fun onFingerLift(id: Long, pos: Offset) {
+        if (id == firstId) firstTravel = maxOf(firstTravel, (pos - startPos).getDistance())
         multi?.observe(id, pos)
     }
 
@@ -700,7 +701,7 @@ internal class TrackpadGestureController(
         multi?.finish(upMs)
         multi = null
         when (mode) {
-            PadGesture.Pending -> if (!suppressTap) {
+            PadGesture.Pending -> if (!suppressTap && firstTravel <= touchSlop) {
                 val (cx, cy) = callbacks.currentCursor()
                 val token = ++nextTapToken
                 pendingTap = PendingTap(token, upMs, startPos, cx, cy)
@@ -715,7 +716,7 @@ internal class TrackpadGestureController(
                     callbacks.sendMouseButton(0, false)
                     leftButtonDown = false
                 }
-                if (upMs - downTime <= doubleTapLiftMaxMs) {
+                if (upMs - downTime in 0L..doubleTapLiftMaxMs && firstTravel <= dragMicroSlopPx) {
                     val (cx, cy) = callbacks.currentCursor()
                     callbacks.onRippleAtCursor(isRight = false)
                     callbacks.sendMouseMove(cx, cy)

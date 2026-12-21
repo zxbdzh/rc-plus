@@ -130,12 +130,12 @@ class TouchGestureLogicTest {
         val flings = mutableListOf<Pair<Float, Float>>()
 
         var braking = false
+        var probe = false
         var zoom = 1f
         var pinchEnds = 0
         val pinchSpans = mutableListOf<Pair<Float, Float>>()
         val panFlings = mutableListOf<Offset>()
         var flingCarry: WheelCarry? = null
-        var probe = false
         val callbacks = object : DirectCallbacks {
             override fun confirmedTapUp(pos: Offset) {
                 if (probe) events.add("imeUp") else sendMouseButton(0, false)
@@ -353,6 +353,23 @@ class TouchGestureLogicTest {
         )
     }
 
+    @Test
+    fun doubleClickLiftIncludesLiftDisplacement() {
+        fun run(lift: Offset): FakeTrackpadHost {
+            val host = FakeTrackpadHost()
+            val ctrl = host.newController()
+            ctrl.onFirstDown(Offset.Zero, 100, 7)
+            ctrl.onPointerUpdate(emptyList(), 140)
+            ctrl.onFirstDown(Offset.Zero, 200, 7)
+            ctrl.onFingerLift(7, lift)
+            ctrl.onPointerUpdate(emptyList(), 230)
+            return host
+        }
+        val stationary = run(Offset.Zero)
+        assertEquals(listOf("L:down", "L:up", "L:down", "L:up"), stationary.events.filter { it.startsWith("L:") })
+        val moved = run(Offset(90f, 0f))
+        assertEquals(listOf("L:down", "L:up"), moved.events.filter { it.startsWith("L:") })
+    }
     @Test
     fun trackpadDoubleTapAndHoldDragNeverSendsDoubleClick() {
         val host = FakeTrackpadHost()
@@ -1576,5 +1593,44 @@ class TouchGestureLogicTest {
         cancelCtrl.onFirstDown(Offset(320f, 440f), 100L)
         cancelCtrl.onGestureFinally()
         assertEquals(0, cancelHost.tapHapticCount)
+    }
+
+    @Test
+    fun nativeTapTrackerEmitsOnlyCleanSingleFingerShortTap() {
+        val tracker = NativeTapTracker(touchSlopPx = 24f, maxDurationMs = 300L)
+
+        // Clean single-finger tap within slop and < 300ms -> emits NativeTap
+        tracker.onDown(100f, 200f, 1000L, 1, isFinger = true, hasModifiers = false, norm = 0.25f to 0.5f, gesture = 7L)
+        tracker.onMove(110f, 210f, 1)
+        val tap = tracker.onUp(112f, 212f, 1180L, 1, norm = 0.26f to 0.51f)
+        assertEquals(NativeTap(7L, Offset(0.26f, 0.51f)), tap)
+
+        // Exceeds touch slop on move -> null
+        tracker.onDown(100f, 200f, 2000L, 1, isFinger = true, hasModifiers = false, norm = 0.25f to 0.5f, gesture = 8L)
+        tracker.onMove(130f, 200f, 1)
+        assertNull(tracker.onUp(100f, 200f, 2100L, 1, norm = 0.25f to 0.5f))
+
+        // Second finger joins -> null
+        tracker.onDown(100f, 200f, 3000L, 1, isFinger = true, hasModifiers = false, norm = 0.25f to 0.5f, gesture = 9L)
+        tracker.onMove(100f, 200f, 2)
+        assertNull(tracker.onUp(100f, 200f, 3100L, 1, norm = 0.25f to 0.5f))
+
+        // Duration >= 300ms -> null
+        tracker.onDown(100f, 200f, 4000L, 1, isFinger = true, hasModifiers = false, norm = 0.25f to 0.5f, gesture = 10L)
+        assertNull(tracker.onUp(100f, 200f, 4300L, 1, norm = 0.25f to 0.5f))
+
+        // Canceled / off-video / non-finger / modifiers -> null
+        tracker.onDown(100f, 200f, 5000L, 1, isFinger = true, hasModifiers = false, norm = 0.25f to 0.5f, gesture = 11L)
+        tracker.cancel()
+        assertNull(tracker.onUp(100f, 200f, 5050L, 1, norm = 0.25f to 0.5f))
+
+        tracker.onDown(100f, 200f, 6000L, 1, isFinger = true, hasModifiers = false, norm = null, gesture = 12L)
+        assertNull(tracker.onUp(100f, 200f, 6050L, 1, norm = 0.25f to 0.5f))
+
+        tracker.onDown(100f, 200f, 7000L, 1, isFinger = false, hasModifiers = false, norm = 0.25f to 0.5f, gesture = 13L)
+        assertNull(tracker.onUp(100f, 200f, 7050L, 1, norm = 0.25f to 0.5f))
+
+        tracker.onDown(100f, 200f, 8000L, 1, isFinger = true, hasModifiers = true, norm = 0.25f to 0.5f, gesture = 14L)
+        assertNull(tracker.onUp(100f, 200f, 8050L, 1, norm = 0.25f to 0.5f))
     }
 }

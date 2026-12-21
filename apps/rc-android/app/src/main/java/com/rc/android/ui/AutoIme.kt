@@ -28,18 +28,20 @@ internal class AutoIme {
         return true
     }
 
-    fun receive(seq: Long, field: Long, nowMs: Long, barOpen: Boolean) {
-        val tap = pending ?: return
-        if (tap.seq != seq) return
+    fun receive(seq: Long, field: Long, nowMs: Long, barOpen: Boolean): Boolean {
+        val tap = pending ?: return false
+        if (tap.seq != seq) return false
         pending = null
-        if (nowMs - tap.sentMs !in 0L..800L) return
+        if (nowMs - tap.sentMs !in 0L..REPLY_TIMEOUT_MS) return false
         if (field == 0L) {
             dismissedField = 0
             owner = null
         } else if (field != dismissedField) {
             dismissedField = 0
             owner = Owner(field, tap.anchor, owner?.openedBar ?: !barOpen)
+            return true
         }
+        return false
     }
 
     /** User hid the IME or started using the keyboard bar. It is no longer ours. */
@@ -54,15 +56,8 @@ internal class AutoIme {
         if (clearDismissed) dismissedField = 0
         owner = null
     }
-}
 
-internal fun imeViewportShift(y: Float, height: Float, top: Int, bottom: Int, margin: Float): Float {
-    if (height <= 0 || (top <= 0 && bottom <= 0)) return 0f
-    val visibleTop = top + margin
-    val visibleBottom = (height - bottom - margin).coerceAtLeast(visibleTop)
-    return when {
-        bottom > 0 && y > visibleBottom -> visibleBottom - y
-        y < visibleTop -> visibleTop - y
-        else -> 0f
+    companion object {
+        const val REPLY_TIMEOUT_MS = 1000L
     }
 }

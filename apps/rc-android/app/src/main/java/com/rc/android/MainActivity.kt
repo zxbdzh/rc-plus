@@ -18,8 +18,6 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.OrientationEventListener
-import android.view.View
-import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.EditText
 import androidx.activity.SystemBarStyle
@@ -121,8 +119,7 @@ class MainActivity : FragmentActivity() {
     private val vm: RcViewModel by viewModels()
     private var invalidateImeInteraction: (() -> Unit)? = null
     private val gameMouse by lazy { GameMouseCapture(vm) }
-    private var localEscapeDownTime = -1L
-    private var lostWindowFocus = false
+    private var gameMouseHotkeyDownTime = -1L
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -236,6 +233,7 @@ class MainActivity : FragmentActivity() {
             }
         }
 
+        window.setBackgroundDrawable(null)
         setContent {
             val state by vm.ui.collectAsState()
             val canReopenUnlock by vm.unlockPower.canReopen.collectAsState()
@@ -246,6 +244,7 @@ class MainActivity : FragmentActivity() {
             val updatePhase by updater.phase.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
             var qrScannerOpen by remember { mutableStateOf(false) }
+            var pendingRoom by remember { mutableStateOf<com.rc.android.model.EasyTierRoom?>(null) }
             var openAddSheetTrigger by remember { mutableIntStateOf(0) }
             var postUpdateNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
             var manualReleaseNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
@@ -257,6 +256,18 @@ class MainActivity : FragmentActivity() {
                 ThemeMode.System -> systemDark
             }
             val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
+            pendingRoom?.let { room ->
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { pendingRoom = null },
+                    title = { Text(if (strings.isEn) "Import EasyTier room?" else "导入 EasyTier 房间？") },
+                    text = { Text(room.name + "\n" + room.peers.joinToString("\n")) },
+                    confirmButton = { androidx.compose.material3.TextButton(onClick = {
+                        if (!vm.saveRoom(room, state.easyTier.enabled)) vm.showToast(if (strings.isEn) "Invalid room" else "房间配置无效")
+                        pendingRoom = null
+                    }) { Text(if (strings.isEn) "Import" else "导入") } },
+                    dismissButton = { androidx.compose.material3.TextButton(onClick = { pendingRoom = null }) { Text(if (strings.isEn) "Cancel" else "取消") } },
+                )
+            }
             LaunchedEffect(Unit) {
                 postUpdateNotes = withContext(Dispatchers.IO) {
                     ReleaseNotesStore.pendingOnLaunch(
@@ -434,7 +445,7 @@ class MainActivity : FragmentActivity() {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(c.bg),
+                        .then(if (isFullscreenOverlay) Modifier else Modifier.background(c.bg)),
                 ) {
                     AnimatedContent(
                         targetState = state.layer,
@@ -492,6 +503,7 @@ class MainActivity : FragmentActivity() {
                                     enter = fadeIn(tween(180)) + slideInHorizontally(tween(240)) { it / 3 },
                                     exit = fadeOut(tween(150)) + slideOutHorizontally(tween(200)) { it / 3 },
                                 ) {
+                                    val settingsDevices by vm.devices.collectAsState()
                                     SettingsScreen(
                                         localDeviceId = state.localDeviceId,
                                         customName = state.customName,
@@ -504,6 +516,15 @@ class MainActivity : FragmentActivity() {
                                         onSetAppLanguage = { vm.setAppLanguage(it) },
                                         ownRelays = state.ownRelays,
                                         onSetPrimaryRelay = { vm.setPrimaryRelay(it) },
+                                        easyTier = state.easyTier,
+                                        onRoomSave = vm::saveRoom,
+                                        onRoomInstall = vm::installRoomPlugin,
+                                        onRoomScan = { qrScannerOpen = true },
+                                        devices = settingsDevices,
+                                        unlockVaultMeta = state.unlockVaultMeta,
+                                        onSaveUnlockCredential = vm::saveUnlockCredential,
+                                        onSetUnlockAuto = vm::setUnlockAuto,
+                                        onClearUnlockCredential = vm::clearUnlockCredential,
                                         networkCheck = state.networkCheck,
                                         onRunNetworkCheck = { vm.runNetworkCheck(this@MainActivity, updater.currentVersion) },
                                         onCopyNetworkReport = { vm.copyNetworkReport(this@MainActivity) },
@@ -533,7 +554,10 @@ class MainActivity : FragmentActivity() {
                                     QrScannerScreen(
                                         onDecodedCode = { code ->
                                             qrScannerOpen = false
-                                            vm.pasteCode(code, showToastResult = true)
+                                            if (code.startsWith("rcet1:")) {
+                                                pendingRoom = vm.decodeRoom(code)
+                                                if (pendingRoom == null) vm.showToast(if (strings.isEn) "Invalid room code" else "房间码无效")
+                                            } else vm.pasteCode(code, showToastResult = true)
                                         },
                                         onSwitchToPaste = {
                                             qrScannerOpen = false
@@ -579,10 +603,7 @@ class MainActivity : FragmentActivity() {
                                     liveStats = liveStats,
                                     hostCursor = hostCursor,
                                     menuExpanded = fullscreenMenuOpen,
-                                    onMenuExpandedChange = {
-                                        if (it) gameMouse.release()
-                                        fullscreenMenuOpen = it
-                                    },
+                                    onMenuExpandedChange = { fullscreenMenuOpen = it },
                                     onReturnToHub = { vm.returnToHub() },
                                     onDisconnect = { vm.disconnectAndReturnToDevices() },
                                     onToggleOrientation = { toggleOrientation() },
@@ -615,9 +636,11 @@ class MainActivity : FragmentActivity() {
                                     },
                                     onToggleAutoPrivacy = { vm.toggleAutoPrivacy() },
                                     onToggleLockOnDisconnect = { vm.toggleLockOnDisconnect() },
+                                    onUnlockNow = { vm.requestManualUnlock() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
                                     onImeTapUp = vm::sendImeTapUp,
+                                    onImeProbe = vm::sendImeProbe,
                                     imeTargets = vm.imeTargets,
                                     onRegisterImeInvalidation = { invalidateImeInteraction = it },
                                     onMouseDelta = { dx, dy -> vm.sendMouseDelta(dx, dy) },
@@ -851,13 +874,6 @@ class MainActivity : FragmentActivity() {
             }
             }
         }
-        // Android broadcasts capture changes down the View tree. The observer never receives
-        // focus or input, and remains present to release a late grant after leaving Fullscreen.
-        addContentView(object : View(this@MainActivity) {
-            override fun onPointerCaptureChange(hasCapture: Boolean) {
-                gameMouse.onCaptureChanged(hasCapture, this)
-            }
-        }, ViewGroup.LayoutParams(0, 0))
     }
 
     private fun isNightMode(): Boolean =
@@ -893,7 +909,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onPause() {
         vm.clipboardFocus(false)
-        gameMouse.releaseByUser()
+        gameMouse.releaseTransient()
         super.onPause()
         if (!isChangingConfigurations) {
             vm.onGamepadPause()
@@ -920,13 +936,9 @@ class MainActivity : FragmentActivity() {
         super.onWindowFocusChanged(hasFocus)
         vm.clipboardFocus(hasFocus && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
         if (hasFocus) {
-            // Don't acquire from an old (or background-delivered) host hint just by alt-tabbing back.
-            if (lostWindowFocus) gameMouse.releaseByUser()
-            lostWindowFocus = false
             applySystemBars(vm.ui.value.layer, isEffectiveDark())
         } else {
-            lostWindowFocus = true
-            gameMouse.releaseByUser()
+            gameMouse.releaseTransient()
             vm.releaseAllInput()
         }
     }
@@ -945,11 +957,14 @@ class MainActivity : FragmentActivity() {
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked == MotionEvent.ACTION_SCROLL || ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||
-            ev.isFromSource(InputDevice.SOURCE_JOYSTICK)) invalidateImeInteraction?.invoke()
+            ev.isFromSource(InputDevice.SOURCE_JOYSTICK)
+        ) {
+            invalidateImeInteraction?.invoke()
+        }
         if (vm.handleGamepadMotionEvent(ev)) {
             return true
         }
-        if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
+        if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_MOUSE) && !gameMouse.granted) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_SCROLL -> {
                     val v = (ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).toInt()
@@ -986,9 +1001,26 @@ class MainActivity : FragmentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) invalidateImeInteraction?.invoke()
-        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && (gameMouse.armed || event.downTime == localEscapeDownTime)) {
-            localEscapeDownTime = if (event.action == KeyEvent.ACTION_UP) -1L else event.downTime
-            gameMouse.releaseByUser()
+        val isGameMouseHotkey = event.keyCode == KeyEvent.KEYCODE_G &&
+            ((event.isCtrlPressed && event.isAltPressed && event.isShiftPressed && event.action == KeyEvent.ACTION_DOWN) ||
+                event.downTime == gameMouseHotkeyDownTime)
+        if (vm.ui.value.layer == AppLayer.Fullscreen && isGameMouseHotkey) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                gameMouseHotkeyDownTime = event.downTime
+                if (gameMouse.armed) {
+                    gameMouse.releaseByUser()
+                } else {
+                    val strings = resolveRcStrings(vm.ui.value.appLanguage)
+                    gameMouse.start {
+                        vm.showToast(
+                            if (strings.isEn) "Mouse capture unavailable in this window; switch to fullscreen and retry"
+                            else "当前窗口未获鼠标捕获，请切回全屏重试",
+                        )
+                    }
+                }
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                gameMouseHotkeyDownTime = -1L
+            }
             return true
         }
         if (vm.handleGamepadKeyEvent(event)) {

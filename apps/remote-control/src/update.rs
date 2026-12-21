@@ -128,29 +128,94 @@ fn encode_hex(bytes: &[u8]) -> String {
     s
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Text(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (PreIdent::Num(a), PreIdent::Num(b)) => a.cmp(b),
+            (PreIdent::Num(_), PreIdent::Text(_)) => Ordering::Less,
+            (PreIdent::Text(_), PreIdent::Num(_)) => Ordering::Greater,
+            (PreIdent::Text(a), PreIdent::Text(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SemVer {
     major: u64,
     minor: u64,
     patch: u64,
-    // 预发布 < 官方正式版 < 同一基线上的 RC Plus 数字修订号。
+    // 自用补丁号：None = 预发布，Some(0) = 官方正式版，Some(N) = 同一基线上的 RC Plus 第 N 版。
     revision: Option<u32>,
+    // 上游多段预发布号（如 rc.1）：只在没有数字补丁号时参与排序。
+    prerelease: Vec<PreIdent>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.revision, other.revision) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                (None, None) => self.prerelease.cmp(&other.prerelease),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 fn parse_semver(raw: &str) -> Option<SemVer> {
     let s = raw.trim().trim_start_matches('v').split('+').next()?;
-    let (core, revision) = match s.split_once('-') {
-        Some((_, "")) => return None,
-        Some((c, n)) if n.bytes().all(|b| b.is_ascii_digit()) => (c, Some(n.parse().ok()?)),
-        Some((c, _)) => (c, None),
-        None => (s, Some(0)),
+    let (core, pre_raw) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next()?.parse().ok()?;
     if parts.next().is_some() { return None; }
-    Some(SemVer { major, minor, patch, revision })
+    let mut revision = match pre_raw { None => Some(0), Some(_) => None };
+    let mut prerelease = Vec::new();
+    if let Some(pre) = pre_raw {
+        if pre.is_empty() {
+            return None;
+        }
+        if pre.bytes().all(|b| b.is_ascii_digit()) {
+            // 纯数字后缀是本家 RC Plus 修订号：排序高于同基线正式版。
+            revision = Some(pre.parse().ok()?);
+        } else {
+            for id in pre.split('.') {
+                if id.is_empty() {
+                    return None;
+                }
+                prerelease.push(match id.parse::<u64>() {
+                    Ok(n) => PreIdent::Num(n),
+                    Err(_) => PreIdent::Text(id.to_string()),
+                });
+            }
+        }
+    }
+    Some(SemVer { major, minor, patch, revision, prerelease })
 }
 
 pub(crate) fn is_plus_version(version: &str) -> bool {
@@ -1448,6 +1513,10 @@ mod tests {
         assert!(is_newer("0.3.1", "0.3.0"));
         assert!(is_newer("v1.0.0", "0.9.9"));
         assert!(is_newer("0.3.1", "0.3.1-rc1"));
+        assert!(is_newer("1.3.7-rc.1", "1.3.6"));
+        assert!(is_newer("1.3.7-rc.2", "1.3.7-rc.1"));
+        assert!(is_newer("1.3.7-rc.10", "1.3.7-rc.2"));
+        assert!(is_newer("1.3.7", "1.3.7-rc.10"));
         assert!(!is_newer("0.3.0", "0.3.0"));
         assert!(!is_newer("0.2.9", "0.3.0"));
         assert!(!is_newer("0.3.1-rc1", "0.3.1"));
@@ -1457,6 +1526,9 @@ mod tests {
         assert!(!is_newer("1.3.6-2", "1.3.6-10"));
         assert!(!is_newer("1.3.6-2", "1.3.6-2"));
         assert!(check_controller_version("1.3.6-1", "1.3.6-2").is_err());
+        assert!(!is_newer("1.3.7-rc.1", "1.3.7-rc.2"));
+        assert!(check_controller_version("1.3.7-rc.1", "1.3.7-rc.2").is_err());
+        assert!(check_controller_version("1.3.7-rc.2", "1.3.7-rc.1").is_ok());
     }
 
     #[test]
