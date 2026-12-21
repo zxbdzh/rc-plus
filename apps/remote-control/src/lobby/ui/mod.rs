@@ -1096,7 +1096,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn remote_update_unlock_and_power_actions_appear_in_both_device_menus() {
+    fn remote_update_and_power_actions_unlock_appear_in_both_device_menus() {
         use super::host::LobbyApp;
         use egui::{Event, PointerButton};
         // A trusted device does not need permission to control us for us to control it.
