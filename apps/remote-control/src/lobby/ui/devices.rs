@@ -2210,7 +2210,7 @@ impl App {
 
         if card.clicked() {
             match tap {
-                Tap::Control => self.b.control(d.id, &d.name, None),
+                Tap::Control => self.b.control_card(d),
                 Tap::Why => self.why = if self.why == Some(d.id) { None } else { Some(d.id) },
                 Tap::Phone => self.toast(Tone::Info, mobile_uncontrollable_msg(d.form)),
                 Tap::Offline => {
@@ -2320,6 +2320,13 @@ impl App {
             }
         }
         if can_term && d.listed {
+            #[cfg(windows)]
+            if d.platform == rc_proto::proto::PLATFORM_WINDOWS && d.ask == Ask::None
+                && menu_item(ui, Some(ic::SHIELD), tr("Windows 解锁", "Windows unlock"), None, false, false).clicked()
+            {
+                ui.close();
+                self.open_unlock_settings(d);
+            }
             let upd_sub = if d.version.is_empty() {
                 None
             } else if crate::update::is_newer(crate::update::APP_VERSION, &d.version) {

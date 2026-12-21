@@ -11,12 +11,13 @@ pub(crate) struct Offer {
     pub recipient: Vec<u8>,
     pub account: Vec<u8>,
     pub binding: Vec<u8>,
+    pub access: rc_proto::proto::UnlockAccess,
 }
 
 #[derive(Clone)]
 pub(super) struct ValidatedOffer {
-    peer: EndpointId,
-    offer: Offer,
+    pub(super) peer: EndpointId,
+    pub(super) offer: Offer,
 }
 
 /// A failed check never invokes the caller's UI callback or accesses the credential store.
@@ -43,9 +44,7 @@ pub(super) fn validate_offer(
 }
 
 impl ValidatedOffer {
-    pub(super) fn has_stored_password(&self, credentials: &impl Credentials) -> Result<bool> {
-        credentials.contains(&self.credential_name())
-    }
+    #[cfg(test)]
     pub(super) fn stored_password(
         &self,
         credentials: &impl Credentials,
@@ -73,26 +72,18 @@ impl ValidatedOffer {
         entry_name(self.peer, &self.offer.account)
     }
 
-    pub(super) fn persist_after_accept(
-        &self,
-        credentials: &impl Credentials,
-        password: &[u8],
-    ) -> Result<()> {
-        credentials.write(&self.credential_name(), password)
-    }
 }
 
 /// Only a rejected sign-in invalidates the stored password. Other failures do not establish that it was wrong.
 pub(super) fn handle_result(
-    peer: EndpointId,
-    account: &[u8],
+    source: Option<&str>,
     status: u8,
     credentials: &impl Credentials,
 ) -> Result<ResultMessage> {
     match status {
         0 => Ok(ResultMessage::Accepted),
         1 => {
-            credentials.delete(&entry_name(peer, account))?;
+            if let Some(key) = source { credentials.delete(key)?; }
             Ok(ResultMessage::Rejected)
         }
         2 => Ok(ResultMessage::Expired),
@@ -156,6 +147,7 @@ mod tests {
             recipient: vec![2; 32],
             account: vec![0, 5],
             binding: binding.to_vec(),
+            access: rc_proto::proto::UnlockAccess::Unknown,
         }
     }
 
@@ -173,6 +165,27 @@ mod tests {
         assert_eq!(store.reads.get(), 0);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn unlock_revocation_removes_only_identifiable_records_for_this_pc() {
+        let peer = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let mut accounts = crate::viewer_unlock::Accounts::preview(peer);
+        let pending = accounts.pending();
+        accounts.entries.push(super::super::credentials::win::Record {
+            target: pending.clone(), name: String::new(), active: false, version: 1,
+        });
+        let (known, unknown, unrelated) = (entry_name(peer, b"A"), entry_name(peer, b"B"), entry_name(other, b"A"));
+        let store = MemoryCredentials::default();
+        for key in [&known, &unknown, &unrelated, &pending] { store.write(key, b"test").unwrap(); }
+        accounts.forget(Some(b"A"), &store).unwrap();
+        assert!(!store.contains(&pending).unwrap());
+        assert!(!store.contains(&known).unwrap());
+        assert!(store.contains(&unknown).unwrap());
+        assert!(store.contains(&unrelated).unwrap());
+        assert!(store.contains(&format!("v2:{peer}:blocked")).unwrap());
+    }
+
     #[test]
     fn read_only_session_does_not_start_unlock() {
         let peer = SecretKey::generate().public();
@@ -185,13 +198,14 @@ mod tests {
     fn only_explicit_sign_in_rejection_invalidates_a_saved_password() {
         let peer = SecretKey::generate().public();
         let store = MemoryCredentials::default();
+        let key = entry_name(peer, &[0, 5]);
         for (status, expected) in [
             (2, ResultMessage::Expired), (3, ResultMessage::Invalid),
             (4, ResultMessage::WindowsTimeout), (5, ResultMessage::WindowsUnavailable),
         ] {
-            assert_eq!(handle_result(peer, &[0, 5], status, &store).unwrap(), expected);
+            assert_eq!(handle_result(Some(&key), status, &store).unwrap(), expected);
         }
-        assert!(handle_result(peer, &[0, 5], 255, &store).is_err());
+        assert!(handle_result(Some(&key), 255, &store).is_err());
         assert_eq!(store.deletes.get(), 0);
     }
     #[test]
@@ -200,8 +214,10 @@ mod tests {
         let name = entry_name(peer, &[0, 5]);
         let store = MemoryCredentials::default();
         store.write(&name, b"secret").unwrap();
+        assert_eq!(handle_result(None, 1, &store).unwrap(), ResultMessage::Rejected);
+        assert_eq!(store.deletes.get(), 0);
         assert_eq!(
-            handle_result(peer, &[0, 5], 1, &store).unwrap(),
+            handle_result(Some(&name), 1, &store).unwrap(),
             ResultMessage::Rejected
         );
         assert_eq!(store.deletes.get(), 1);

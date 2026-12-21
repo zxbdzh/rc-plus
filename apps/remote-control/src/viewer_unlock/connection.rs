@@ -1,11 +1,11 @@
-use std::sync::{Arc, Mutex};
+use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 use iroh::{EndpointId, endpoint::Connection};
 use rc_proto::proto::Msg;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use super::{credentials::SystemCredentials, flow::{self, Offer, ValidatedOffer}};
+use super::{accounts::Plan, flow::{self, Offer, ValidatedOffer}};
 use crate::{i18n::tr, toolbar, window};
 
 static ACTIVE: Mutex<Option<Arc<UnlockConnection>>> = Mutex::new(None);
@@ -14,13 +14,13 @@ static NOTICE: Mutex<Option<String>> = Mutex::new(None);
 struct PendingOffer {
     validated: ValidatedOffer,
     nonce: Vec<u8>,
-    account: Vec<u8>,
 }
 
 struct Submitted {
     offer: PendingOffer,
-    password: Zeroizing<Vec<u8>>,
-    save: bool,
+    plan: Plan,
+    to_save: Option<Zeroizing<Vec<u8>>>,
+    automatic: bool,
 }
 
 #[derive(Default)]
@@ -31,6 +31,10 @@ struct State {
     desktop_locked: bool,
     hint_locked: bool,
     generation: u64,
+    devices: Option<PathBuf>,
+    initial: Option<Instant>,
+    armed: bool,
+    auto_in_flight: bool,
     verifying: bool,
     offer: Option<PendingOffer>,
     consumed_nonce: Option<Vec<u8>>,
@@ -46,7 +50,28 @@ pub(crate) struct UnlockConnection {
     state: Mutex<State>,
 }
 
+impl State {
+    fn disarm(&mut self) {
+        self.initial = None;
+        self.armed = false;
+        self.auto_in_flight = false;
+    }
+    fn claim(&mut self, foreground: bool) -> bool {
+        if !self.armed || self.offer.is_none() || !self.locked { return false; }
+        self.armed = false;
+        self.auto_in_flight = foreground && self.initial.is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+            && self.offer.as_ref().is_some_and(|p| matches!(p.validated.offer.access, crate::proto::UnlockAccess::Trusted { initial: true, .. }));
+        self.auto_in_flight
+    }
+}
+
 impl UnlockConnection {
+    pub(crate) fn configure(&self, key: Option<&Path>, initial: Option<Instant>) {
+        let mut state = self.state.lock().unwrap();
+        state.devices = key.map(crate::store::devices_path);
+        state.initial = initial;
+    }
+
     pub(crate) fn new(conn: &Connection, read_only: bool) -> (Arc<Self>, mpsc::UnboundedReceiver<Msg>) {
         let mut binding = [0; 32];
         let binding = conn.export_keying_material(&mut binding, rc_unlock::SESSION_BINDING_LABEL, b"").ok().map(|()| binding);
@@ -65,7 +90,10 @@ impl UnlockConnection {
             state.caps_sent = self.tx.send(Msg::ViewerCaps { unlock: true, power: false }).is_ok();
         }
         state.supported = supported && state.caps_sent;
-        if !state.supported { state.offer = None; }
+        if !state.supported {
+            state.disarm();
+            state.offer = None;
+        }
         drop(state);
         toolbar::refresh();
     }
@@ -73,11 +101,20 @@ impl UnlockConnection {
     pub(crate) fn offer(&self, offer: Offer) {
         let Some(binding) = self.binding else { return };
         let nonce = offer.nonce.clone();
-        let account = offer.account.clone();
         let Some(validated) = flow::validate_offer(self.peer, offer, &binding, self.read_only) else { return };
+        if validated.offer.access == crate::proto::UnlockAccess::NotGranted {
+            if super::forget_peer(self.peer, Some(&validated.offer.account)).is_err() {
+                self.notice(tr("未获授权，清除本机解锁记录失败", "Access not granted. Could not clear local unlocks.").into());
+            }
+        }
         let mut state = self.state.lock().unwrap();
-        if !state.supported || state.verifying || state.submitted.is_some() || state.consumed_nonce.as_ref() == Some(&nonce) { return; }
-        state.offer = Some(PendingOffer { validated, nonce, account });
+        if !state.supported || state.submitted.is_some() || state.consumed_nonce.as_ref() == Some(&nonce) { return; }
+        // 核对过程中换了账号，保留新邀请供手动解锁，不把先前的授权套到新账号。
+        if state.verifying || state.offer.as_ref().is_some_and(|old| old.nonce != nonce) {
+            state.generation = state.generation.wrapping_add(1);
+            state.disarm();
+        }
+        state.offer = Some(PendingOffer { validated, nonce });
         drop(state);
         toolbar::refresh();
     }
@@ -89,14 +126,26 @@ impl UnlockConnection {
     fn update_lock(&self, locked: bool, hint: bool) {
         let mut state = self.state.lock().unwrap();
         if hint { state.hint_locked = locked; } else { state.desktop_locked = locked; }
+        let was_locked = state.locked;
         state.locked = state.hint_locked || state.desktop_locked;
-        if !state.locked { state.offer = None; state.generation = state.generation.wrapping_add(1); }
+        // 桌面先于锁屏信号出现时也要撤回入场授权；普通的空提示不代表已经解锁。
+        if !hint && !locked { state.disarm(); }
+        if was_locked && !state.locked {
+            state.disarm();
+            state.offer = None;
+            state.generation = state.generation.wrapping_add(1);
+        }
         drop(state);
         toolbar::refresh();
     }
 
+    pub(crate) fn disarm(&self) {
+        self.state.lock().unwrap().disarm();
+    }
+
     pub(crate) fn stream_ended(&self) {
         let mut state = self.state.lock().unwrap();
+        state.disarm();
         state.supported = false;
         state.offer = None;
         state.submitted = None;
@@ -115,22 +164,16 @@ impl UnlockConnection {
             if !state.submitted.as_ref().is_some_and(|submitted| submitted.offer.nonce == nonce) { return; }
             state.submitted.take().unwrap()
         };
-        let message = match flow::handle_result(self.peer, &submitted.offer.account, status, &SystemCredentials) {
-            Ok(flow::ResultMessage::Accepted) => {
-                if submitted.save {
-                    if let Err(error) = submitted.offer.validated.persist_after_accept(&SystemCredentials, &submitted.password) {
-                        self.notice(format!("{}{error}", tr("已解锁，但保存密码失败：", "Unlocked, but could not save password: ")));
-                        return;
-                    }
-                }
-                tr("远端已接受解锁请求", "Remote unlock accepted").to_owned()
-            }
-            Ok(flow::ResultMessage::Rejected) => tr("密码被拒绝，已删除保存的密码；远程会话仍可使用", "Password rejected; saved password removed. Remote session remains open.").to_owned(),
+        let message = match submitted.plan.finish(status, submitted.to_save.as_deref().map(Vec::as_slice)) {
+            Ok(flow::ResultMessage::Accepted) if submitted.automatic => return,
+            Ok(flow::ResultMessage::Accepted) => tr("远端已接受解锁请求", "Remote unlock accepted").to_owned(),
+            Ok(flow::ResultMessage::Rejected) => tr("Windows 拒绝登录，请核对密码；仍可手动解锁", "Windows rejected sign-in. Check the password and unlock manually.").to_owned(),
             Ok(flow::ResultMessage::Expired) => tr("解锁邀请已过期，请使用新邀请", "Unlock invitation expired. Use a new invitation.").to_owned(),
             Ok(flow::ResultMessage::Invalid) => tr("解锁请求无效，请重新连接", "Invalid unlock request. Reconnect and try again.").to_owned(),
             Ok(flow::ResultMessage::WindowsTimeout) => tr("Windows 未确认解锁，请检查远程画面", "Windows did not confirm unlock. Check the remote screen.").to_owned(),
             Ok(flow::ResultMessage::WindowsUnavailable) => tr("Windows 登录组件未就绪，请在远端显示登录界面后重试", "Windows sign-in is unavailable. Show the remote sign-in screen and retry.").to_owned(),
-            Err(error) => format!("{}{error}", tr("解锁失败：", "Unlock failed: ")),
+            Err(error) if status == 0 => format!("{}{error}", tr("已解锁，保存失败：", "Unlocked, but could not save: ")),
+            Err(error) => format!("{}{error}", tr("解锁记录更新失败：", "Could not update unlock entry: ")),
         };
         self.notice(message);
     }
@@ -158,50 +201,89 @@ pub(crate) fn is_available() -> bool {
 
 pub(crate) fn take_notice() -> Option<String> { NOTICE.lock().unwrap().take() }
 
-pub(crate) fn start() {
+fn foreground() -> bool {
+    let hwnd = window::this_window();
+    hwnd != 0 && !window::boss_hidden() && !window::is_closed() && window::input()
+        && unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize } == hwnd
+        && crate::desktop::session_locked(false) == Some(false)
+}
+
+pub(crate) fn arm() {
+    if let Some(c) = ACTIVE.lock().unwrap().as_ref() {
+        let mut state = c.state.lock().unwrap();
+        if state.initial.is_some() && foreground() { state.armed = true; } else { state.disarm(); }
+    }
+    toolbar::refresh();
+}
+pub(crate) fn disarm() {
+    if let Some(c) = ACTIVE.lock().unwrap().as_ref() { c.disarm(); }
+}
+
+pub(crate) fn try_auto() { begin(true); }
+pub(crate) fn start() { begin(false); }
+
+fn listed(path: Option<&Path>, peer: EndpointId) -> bool {
+    path.and_then(|p| crate::store::Store::load(p).ok()).is_some_and(|s| s.get(&peer).is_some())
+}
+
+fn begin(automatic: bool) {
     let Some(connection) = ACTIVE.lock().unwrap().clone() else { return };
-    if !is_available() { return; }
-    let (offer, generation) = {
+    if !window::input() || window::is_closed() { return; }
+    let (offer, generation, path) = {
         let mut state = connection.state.lock().unwrap();
-        if !state.supported || !state.locked || state.verifying || state.submitted.is_some() { return; }
+        if !state.supported || !state.locked || state.verifying || state.submitted.is_some() || connection.tx.is_closed() { return; }
+        if automatic {
+            if !state.armed || !state.claim(foreground()) { return; }
+        } else { state.disarm(); }
         let Some(offer) = state.offer.take() else { return };
         state.verifying = true;
-        (offer, state.generation)
+        (offer, state.generation, state.devices.clone())
     };
     toolbar::refresh();
     let owner = window::this_window();
-    // Local UI and verification return through a channel, never block the toolbar callback.
-    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result = super::local::authorize(owner, &offer.validated);
-        let _ = tx.send((offer, result));
-    });
-    std::thread::spawn(move || {
-        let result = rx.recv();
+        let paired = listed(path.as_deref(), connection.peer);
+        let result = super::local::authorize(owner, &offer.validated, paired, automatic);
         let active = ACTIVE.lock().unwrap();
         if !active.as_ref().is_some_and(|current| Arc::ptr_eq(current, &connection)) { return; }
         let mut state = connection.state.lock().unwrap();
         state.verifying = false;
+        let permitted = !automatic || (state.auto_in_flight && foreground() && state.initial.is_some_and(|t| t.elapsed() < Duration::from_secs(15)));
+        state.disarm();
         if !state.supported || !state.locked || state.generation != generation || connection.tx.is_closed() { return; }
-        match result {
-            Ok((offer, Ok(Some((password, save))))) => {
-                match offer.validated.clone().submit(password.clone()) {
-                    Ok(message) => {
-                        if connection.tx.send(message).is_ok() {
-                            state.consumed_nonce = Some(offer.nonce.clone());
-                            state.submitted = Some(Submitted { offer, password, save });
-                        }
+        let send = result.and_then(|choice| {
+            let Some((secret, plan)) = choice else { return Ok(None) };
+            if !permitted || (plan.label.is_some() && !listed(path.as_deref(), connection.peer)) { return Ok(None); }
+            let message = offer.validated.clone().submit(secret.clone())?;
+            plan.checked(|| {
+                if automatic && !foreground() { return Ok(false); }
+                Ok(connection.tx.send(message).is_ok())
+            }).map(|sent| sent.then(|| {
+                let to_save = (plan.remember && !automatic).then_some(secret);
+                (plan, to_save)
+            }))
+        });
+        match send {
+            Ok(Some((plan, to_save))) => {
+                let nonce = offer.nonce.clone();
+                state.consumed_nonce = Some(nonce.clone());
+                state.submitted = Some(Submitted { offer, plan, to_save, automatic });
+                let weak = Arc::downgrade(&connection);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(15));
+                    let Some(c) = weak.upgrade() else { return };
+                    let mut state = c.state.lock().unwrap();
+                    if state.submitted.as_ref().is_some_and(|s| s.offer.nonce == nonce) {
+                        state.submitted = None;
+                        drop(state);
+                        c.notice(tr("未收到解锁结果，请先查看远程画面，仍锁屏可重新连接", "No reply. Check the remote screen before reconnecting.").into());
                     }
-                    Err(error) => { *NOTICE.lock().unwrap() = Some(format!("{}{error}", tr("解锁失败：", "Unlock failed: "))); }
-                }
+                });
             }
-            Ok((offer, Ok(None))) => { state.offer = Some(offer); }
-            Ok((offer, Err(error))) => {
-                // 本机验证失败没有发送请求，允许用户在仍有效的同一会话中手动重试。
+            other => {
                 state.offer = Some(offer);
-                *NOTICE.lock().unwrap() = Some(format!("{}{error}", tr("本机验证失败：", "Local verification failed: ")));
+                if let Err(error) = other { *NOTICE.lock().unwrap() = Some(format!("{}{error}", tr("解锁未发送：", "Unlock not sent: "))); }
             }
-            Err(_) => { *NOTICE.lock().unwrap() = Some(tr("本机验证未完成", "Local verification did not complete").into()); }
         }
         drop(state);
         drop(active);
@@ -232,10 +314,62 @@ mod tests {
         assert!(!connection.available());
     }
 
+    #[test]
+    fn unlock_pause_or_visible_desktop_disarms_even_before_lobby_ready() {
+        for paused in [false, true] {
+            let (c, _rx) = connection(false);
+            c.configure(None, Some(Instant::now()));
+            c.info(true);
+            if paused { c.disarm(); } else { c.locked(false); }
+            c.locked(true);
+            let mut incoming = offer(3);
+            incoming.access = crate::proto::UnlockAccess::Trusted { name: "account".into(), initial: true };
+            c.offer(incoming);
+            assert!(c.available());
+            assert!(c.state.lock().unwrap().initial.is_none());
+        }
+    }
+
+    #[test]
+    fn unlock_claim_is_only_for_the_foreground_initial_offer_once() {
+        for (initial, foreground, expired, expected) in [
+            (true, true, false, true), (true, false, false, false),
+            (false, true, false, false), (true, true, true, false),
+        ] {
+            let (c, _rx) = connection(false);
+            c.info(true);
+            c.locked(true);
+            let mut o = offer(3);
+            o.access = crate::proto::UnlockAccess::Trusted { name: "account".into(), initial };
+            c.offer(o);
+            let mut state = c.state.lock().unwrap();
+            state.initial = Some(Instant::now() - Duration::from_secs(if expired { 16 } else { 0 }));
+            assert!(!state.claim(true));
+            state.armed = true;
+            assert_eq!(state.claim(foreground), expected);
+            assert!(!state.claim(true));
+            state.disarm();
+            assert!(!state.auto_in_flight);
+        }
+    }
+
+    #[test]
+    fn unlock_account_change_cancels_verification_and_preserves_new_manual_offer() {
+        let (c, _rx) = connection(false);
+        c.info(true);
+        c.locked(true);
+        c.state.lock().unwrap().verifying = true;
+        let mut switched = offer(3);
+        switched.account = vec![9];
+        c.offer(switched);
+        let state = c.state.lock().unwrap();
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.offer.as_ref().unwrap().validated.offer.account, [9]);
+    }
     fn connection(read_only: bool) -> (Arc<UnlockConnection>, mpsc::UnboundedReceiver<Msg>) {
         UnlockConnection::with_binding(iroh::SecretKey::generate().public(), Some([3; 32]), read_only, true)
     }
-    fn offer(binding: u8) -> Offer { Offer { nonce: vec![1; 32], recipient: vec![2; 32], account: vec![5], binding: vec![binding; 32] } }
+    fn offer(binding: u8) -> Offer { Offer { nonce: vec![1; 32], recipient: vec![2; 32], account: vec![5], binding: vec![binding; 32], access: crate::proto::UnlockAccess::Unknown } }
 
     #[test]
     fn unlock_caps_sent_once_per_control_stream() {

@@ -34,7 +34,7 @@ interface NativeCallback {
     fun onTouchCapability(sessionToken: Long, supported: Boolean)
     /** The host is a Mac: the session shows the Mac keyboard, shortcuts and controls. */
     fun onHostMac(sessionToken: Long, mac: Boolean)
-    fun onUnlockOffer(sessionToken: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray)
+    fun onUnlockOffer(sessionToken: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray, accountName: String, initial: Boolean, denied: Boolean)
     fun onUnlockResult(sessionToken: Long, nonce: ByteArray, status: Int)
     fun onPowerReply(sessionToken: Long, requestId: Int, accepted: Boolean, reason: String)
     fun onVdriverStatus(sessionToken: Long, status: Int, error: String)

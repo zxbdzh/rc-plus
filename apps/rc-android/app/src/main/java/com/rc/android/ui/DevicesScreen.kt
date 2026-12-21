@@ -64,6 +64,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
@@ -486,6 +487,7 @@ fun DevicesScreen(
                                 onRetryDevice = onRetryDevice,
                                 onSendFiles = sendFiles,
                                 onSendText = sendText,
+                                onWindowsUnlock = { fileVm.unlockPower.settingsPeer.value = it.id },
                             )
                         } else if (devices.isEmpty() && state.initError == null) {
                             item(key = "empty_scanning") {
@@ -549,6 +551,7 @@ fun DevicesScreen(
                                 onRetryDevice = onRetryDevice,
                                 onSendFiles = sendFiles,
                                 onSendText = sendText,
+                                onWindowsUnlock = { fileVm.unlockPower.settingsPeer.value = it.id },
                             )
                         }
 
@@ -1050,6 +1053,7 @@ private fun LazyListScope.deviceGroupItems(
     onRetryDevice: (DeviceItem) -> Unit,
     onSendFiles: (DeviceItem) -> Unit,
     onSendText: (DeviceItem) -> Unit,
+    onWindowsUnlock: (DeviceItem) -> Unit,
 ) {
     if (isWide) {
         item(key = "${groupKey}_header") {
@@ -1093,6 +1097,7 @@ private fun LazyListScope.deviceGroupItems(
                                 onRetry = { onRetryDevice(device) },
                                 onSendFiles = { onSendFiles(device) },
                                 onSendText = { onSendText(device) },
+                                onWindowsUnlock = { onWindowsUnlock(device) },
                             )
                         }
                     }
@@ -1133,6 +1138,7 @@ private fun LazyListScope.deviceGroupItems(
                                 onRetry = { onRetryDevice(device) },
                                 onSendFiles = { onSendFiles(device) },
                                 onSendText = { onSendText(device) },
+                                onWindowsUnlock = { onWindowsUnlock(device) },
                             )
                         }
                         if (idx < devices.lastIndex) {
@@ -1164,6 +1170,7 @@ private fun DeviceRow(
     onRetry: () -> Unit,
     onSendFiles: () -> Unit,
     onSendText: () -> Unit,
+    onWindowsUnlock: () -> Unit,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
@@ -1381,6 +1388,7 @@ private fun DeviceRow(
                         onForget = onForget,
                         onSendFiles = onSendFiles,
                         onSendText = onSendText,
+                        onWindowsUnlock = onWindowsUnlock,
                     )
                 }
             }
@@ -1408,6 +1416,7 @@ private fun DeviceRow(
                         onForget = onForget,
                         onSendFiles = onSendFiles,
                         onSendText = onSendText,
+                        onWindowsUnlock = onWindowsUnlock,
                     )
                 }
             }
@@ -1517,7 +1526,7 @@ private fun InlineRenameField(
 }
 
 @Composable
-private fun DeviceMenuAnchor(
+internal fun DeviceMenuAnchor(
     device: DeviceItem,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
@@ -1528,6 +1537,7 @@ private fun DeviceMenuAnchor(
     onForget: () -> Unit,
     onSendFiles: () -> Unit,
     onSendText: () -> Unit,
+    onWindowsUnlock: () -> Unit,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
@@ -1608,6 +1618,16 @@ private fun DeviceMenuAnchor(
                             onRename()
                         },
                     )
+                    if (device.remembered && device.form !in listOf("phone", "tablet")) {
+                        PopoverMenuItem(
+                            label = if (s.isEn) "Windows unlock" else "Windows 解锁",
+                            icon = Icons.Rounded.Lock,
+                            onClick = {
+                                onExpandedChange(false)
+                                onWindowsUnlock()
+                            },
+                        )
+                    }
                     if (canRemember) {
                         PopoverMenuItem(
                             label = if (s.isEn) "Remember Computer" else "记住这台电脑",

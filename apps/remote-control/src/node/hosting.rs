@@ -217,12 +217,14 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             move || {
                 let st = sh.st.lock().unwrap();
                 let same_peer = can_register(&st, device, &token) && !sh.is_stopped();
-                let my_device = auto_accept && st.store.get(&device).is_some_and(|d| d.auto_accept)
-                    && Store::load(&store::devices_path(&sh.opts.key)).is_ok_and(|disk| {
-                        disk.get(&device).is_some_and(|d| d.auto_accept)
-                    });
+                let live = st.store.get(&device).map(|d| d.auto_accept);
+                let saved = Store::load(&store::devices_path(&sh.opts.key)).ok()
+                    .and_then(|disk| disk.get(&device).map(|d| d.auto_accept));
+                let my_device = auto_accept && live == Some(true) && saved == Some(true);
+                // 读盘失败、临时配对、授权正在切换都不能视为明确撤权。
+                let denied = live == Some(false) && saved == Some(false);
                 let enabled = Settings::load(&store::settings_path(&sh.opts.key)).allow_remote_power;
-                host::PowerGrant { enabled, my_device, same_peer }
+                host::PowerGrant { enabled, my_device, same_peer, denied }
             }
         }),
         floor,

@@ -57,6 +57,8 @@ RC Plus 是 [Remote Control](https://github.com/Peteroooooooo/remote-control) �
 
 - **允许远程关机/重启**：在被控电脑上开启，并确认主控电脑在它的「我的设备」中。Windows 主控端 `1.3.6-2` 起可在设备右键或卡片「···」中直接选择；`1.3.6-1` 的入口在远程桌面顶部「··· 更多」。先连入，再核对电脑名并确认；关机后 RC Plus 无法远程开机。
 - **允许远程解锁**：被控端开启时需要管理员确认。新版 Windows 源码支持在开启和发起解锁时使用 Windows Hello 或本机 Windows 账户密码，具体选项由系统策略决定。仅用于已登录的锁屏会话。
+  - **连接时自动解锁（新版源码，默认关闭）** 在 Android 或 Windows 上打开已保存电脑的「··· → Windows 解锁」，可离线预存密码。首次核对账号并成功解锁后才生效。仅在自己保管的控制设备上开启。[设置与忘记密码](docs/guides/rc-plus.md#windows-auto-unlock)
+  - 锁屏上的 Remote Control 选项只在当前账号有有效请求时出现，不是常驻登录方式。看到它不代表 Windows 已通过验证。
 - **Android 主控端（1.3.6-6 起）** 进入全屏，点「更多 → 安全与隐私」。可在原邀请有效期内重新打开已取消的解锁提示。关机和重启须核对电脑名并确认，收到请求只代表电脑开始处理。
 
 两项权限互相独立。主控端的「连入免确认」管的是反方向，详见[操作位置和授权排查](docs/guides/rc-plus.md#windows-remote-actions)。

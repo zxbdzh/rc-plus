@@ -171,10 +171,12 @@ pub(super) fn spawn_ctrl_read(
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
                 Msg::PowerReply { request_id, accepted, reason } => power.reply(request_id, accepted, reason),
-                Msg::UnlockOffer { nonce, recipient, account, binding } => unlock.offer(crate::viewer_unlock::Offer { nonce, recipient, account, binding }),
+                Msg::UnlockOffer { nonce, recipient, account, binding, access } => unlock.offer(crate::viewer_unlock::Offer { nonce, recipient, account, binding, access }),
                 Msg::UnlockResult { nonce, status } => unlock.result(nonce, status),
                 Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),
                 Msg::Waiting => {
+                    #[cfg(windows)]
+                    unlock.disarm();
                     sh.waiting.store(true, Ordering::SeqCst);
                     sh.startup.saw_waiting.store(true, Ordering::Relaxed);
                     log!("the host asks its user");
@@ -182,6 +184,8 @@ pub(super) fn spawn_ctrl_read(
                 }
                 Msg::Paused { on } => {
                     if on {
+                        #[cfg(windows)]
+                        unlock.disarm();
                         sh.startup.saw_paused.store(true, Ordering::Relaxed);
                     }
                     if let Some(tx) = &notify_pause {

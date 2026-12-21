@@ -240,7 +240,10 @@ fn run_service() -> Result<()> {
         | ServiceControlAccept::PRESHUTDOWN
         | ServiceControlAccept::SESSION_CHANGE;
     #[cfg(all(plus_bundled_logon, win_mac_desktop))]
-    crate::logon_install::refresh_installed().context("refresh installed RC Plus logon component")?;
+    if let Err(e) = crate::logon_install::refresh_installed() {
+        // 锁屏仍映射旧副本时刷新会失败；保持服务可用，下次启动再补。
+        log!("installed logon component not refreshed: {e:#}");
+    }
     handle.set_service_status(status(ServiceState::Running, accept))?;
 
     std::thread::spawn(|| {
