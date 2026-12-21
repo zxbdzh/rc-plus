@@ -12,9 +12,7 @@ use rc_logon::handoff::{SignInResult, TTL_MS};
 use rc_unlock::{OFFER_TTL, ReceiverKey, SESSION_BINDING_LABEL, transcript};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::{host::PowerGrant, log, logon_handoff, logon_install, proto::{Msg, UnlockAccess}};
-
-type Grant = dyn Fn() -> PowerGrant + Send + Sync;
+use crate::{log, logon_handoff, logon_install, proto::Msg};
 
 const ACCEPTED: u8 = 0;
 const REJECTED: u8 = 1;
@@ -58,7 +56,6 @@ struct Offer {
     binding: [u8; 32],
     account: String,
     key: ReceiverKey,
-    trusted: bool,
     expires: Instant,
 }
 
@@ -66,7 +63,6 @@ struct Offer {
 pub(super) struct Session {
     viewer_unlock: bool,
     viewer_power: bool,
-    initial_account: Option<String>,
     offered_account: Option<String>,
     offer: Option<Offer>,
     /// 上一次提交被拒或过期：下一个 tick 给同一锁屏账号补发新邀请。
@@ -74,21 +70,6 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn new(initial_account: Option<String>) -> Self {
-        Self { initial_account, ..Self::default() }
-    }
-
-    fn access(&mut self, grant: PowerGrant, account: &str, label: impl FnOnce() -> Option<String>) -> UnlockAccess {
-        // 首次检测消耗入场机会，补发、切换账号或进入桌面后再锁屏均不得触发自动解锁。
-        let initial = self.initial_account.take().as_deref() == Some(account);
-        if !grant.same_peer { return UnlockAccess::Unknown; }
-        if grant.denied { return UnlockAccess::NotGranted; }
-        if !grant.my_device { return UnlockAccess::Unknown; }
-        let Some(name) = label().filter(|n| !n.trim().is_empty() && n.len() <= 200 && !n.chars().any(char::is_control)) else {
-            return UnlockAccess::Unknown;
-        };
-        UnlockAccess::Trusted { name, initial }
-    }
     pub(super) fn add_caps(&mut self, unlock: bool, power: bool) {
         self.viewer_unlock |= unlock;
         self.viewer_power |= power;
@@ -103,7 +84,7 @@ impl Session {
         self.retry.swap(false, Ordering::Acquire) || *account != self.offered_account
     }
 
-    pub(super) async fn refresh(&mut self, conn: &Connection, out: &UnboundedSender<Msg>, grant: &Grant) {
+    pub(super) async fn refresh(&mut self, conn: &Connection, out: &UnboundedSender<Msg>) {
         let viewer_unlock = self.viewer_unlock;
         let c = conn.clone();
         let account = tokio::task::spawn_blocking(move || {
@@ -114,7 +95,6 @@ impl Session {
         .await
         .ok()
         .flatten();
-        if account.is_none() { self.initial_account = None; }
         if !self.wants_offer(&account) {
             return;
         }
@@ -131,19 +111,11 @@ impl Session {
             return;
         }
         let key = ReceiverKey::generate();
-        let access = self.access(grant(), &account, || {
-            let console = unsafe { windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() };
-            let name = crate::desktop::session_username(console)?;
-            // 显示名只用于首次核对，重新检查读取期间没有切换账号。
-            (logon_handoff::active_account().ok().as_ref() == Some(&account)).then_some(name)
-        });
-        let trusted = matches!(access, UnlockAccess::Trusted { .. });
         let msg = Msg::UnlockOffer {
             nonce: nonce.to_vec(),
             recipient: key.recipient(),
             account: account.as_bytes().to_vec(),
             binding: binding.to_vec(),
-            access,
         };
         self.offered_account = Some(account.clone());
         self.offer = Some(Offer {
@@ -151,7 +123,6 @@ impl Session {
             binding,
             account,
             key,
-            trusted,
             expires: Instant::now() + OFFER_TTL,
         });
         let _ = out.send(msg);
@@ -184,7 +155,6 @@ impl Session {
         nonce: Vec<u8>,
         enc: Vec<u8>,
         ciphertext: Vec<u8>,
-        grant: Arc<Grant>,
     ) {
         if !self.viewer_unlock || nonce.len() != 32 {
             return;
@@ -198,7 +168,7 @@ impl Session {
             Ok(offer) => {
                 let retry = self.retry.clone();
                 tokio::task::spawn_blocking(move || {
-                    let result = complete(offer, &conn, &enc, &ciphertext, &*grant);
+                    let result = complete(offer, &conn, &enc, &ciphertext);
                     // 先排入本次结果，避免下一次邀请被仍在等待的主控端丢弃。
                     reply(&conn, &out, nonce, result);
                     if result != ACCEPTED {
@@ -215,7 +185,7 @@ impl Session {
     }
 }
 
-fn complete(offer: Offer, conn: &Connection, enc: &[u8], ciphertext: &[u8], grant: &Grant) -> u8 {
+fn complete(offer: Offer, conn: &Connection, enc: &[u8], ciphertext: &[u8]) -> u8 {
     if conn.close_reason().is_some() || !authorized(conn) {
         return INVALID;
     }
@@ -237,9 +207,6 @@ fn complete(offer: Offer, conn: &Connection, enc: &[u8], ciphertext: &[u8], gran
     if conn.close_reason().is_some() || !authorized(conn) {
         return INVALID;
     }
-    // 被控端按已认证的设备身份复核，不能信任主控端的本地标记，也不依赖电源开关。
-    let current = grant();
-    if !current.same_peer || (offer.trusted && !current.my_device) { return INVALID; }
     // LogonUI 仍只有 10 秒应答窗口；邀请在手机上停留多久都不延长这一步。
     let deadline = offer.expires.min(Instant::now() + Duration::from_millis(TTL_MS));
     let pending = logon_handoff::publish(&offer.account, offer.nonce, &secret, deadline);
@@ -279,7 +246,6 @@ mod tests {
                 binding: [2; 32],
                 account: "S-1-5-21-1-2-3-1001".into(),
                 key: ReceiverKey::generate(),
-                trusted: false,
                 expires: now + OFFER_TTL,
             }),
             ..Session::default()
@@ -302,21 +268,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn unlock_access_only_labels_trusted_peers_and_only_the_initial_locked_account_once() {
-        let grant = |my_device, denied, same_peer| PowerGrant { enabled: false, my_device, denied, same_peer };
-        let mut session = Session::new(Some("A".into()));
-        let trusted = || grant(true, false, true);
-        assert_eq!(session.access(trusted(), "A", || Some("user".into())), UnlockAccess::Trusted { name: "user".into(), initial: true });
-        assert!(matches!(session.access(trusted(), "A", || Some("user".into())), UnlockAccess::Trusted { initial: false, .. }));
-        assert_eq!(session.access(grant(false, true, true), "A", || panic!()), UnlockAccess::NotGranted);
-        assert_eq!(session.access(grant(false, false, true), "A", || panic!()), UnlockAccess::Unknown);
-        assert_eq!(session.access(grant(true, false, false), "A", || panic!()), UnlockAccess::Unknown);
-        assert_eq!(session.access(trusted(), "A", || None), UnlockAccess::Unknown);
-        let mut changed = Session::new(Some("A".into()));
-        assert!(matches!(changed.access(trusted(), "B", || Some("other".into())), UnlockAccess::Trusted { initial: false, .. }));
     }
 
     #[test]

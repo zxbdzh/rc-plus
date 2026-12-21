@@ -1,20 +1,20 @@
 use std::{
     ffi::c_void,
     mem::{size_of, size_of_val},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{self, NonNull},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI32, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 use windows::{
     Win32::{
         Foundation::{
             CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOTIMPL,
-            E_OUTOFMEMORY, E_POINTER, HANDLE, HLOCAL, NTSTATUS, S_FALSE, WAIT_OBJECT_0,
+            E_OUTOFMEMORY, E_POINTER, HANDLE, HLOCAL, NTSTATUS, S_FALSE,
         },
         Graphics::Gdi::HBITMAP,
         Security::{
@@ -31,7 +31,6 @@ use windows::{
             COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize,
             IClassFactory, IClassFactory_Impl,
         },
-        System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
         UI::Shell::*,
     },
     core::{
@@ -41,7 +40,7 @@ use windows::{
 };
 use zeroize::Zeroizing;
 
-use crate::handoff::{Incoming, SignInResult, create_notify, verify_logonui};
+use crate::handoff::{Incoming, SignInResult, request_signaled, verify_logonui};
 
 const CLSID: GUID = GUID::from_u128(0x33cb3cf4_be30_42ae_8541_44a68c7c57cb);
 const LABEL: PCWSTR = w!("Remote Control");
@@ -100,76 +99,28 @@ extern "system" fn DllCanUnloadNow() -> HRESULT {
     S_FALSE
 }
 
-// 每次 Advise 只持有本次回调。取消时只发停止信号，不在 LogonUI 的 COM 线程等待回调返回。
-struct Subscription {
-    stop: Arc<OwnedHandle>,
-    events: Arc<AgileReference<ICredentialProviderEvents>>,
-}
-
-impl Subscription {
-    fn start(events: &ICredentialProviderEvents, context: usize) -> Result<Self> {
-        let events = Arc::new(AgileReference::new(events)?);
-        let notify = create_notify()?;
-        let stop = unsafe { CreateEventW(None, true, false, PCWSTR::null())? };
-        let subscription = Self {
-            stop: Arc::new(unsafe { OwnedHandle::from_raw_handle(stop.0) }),
-            events,
-        };
-        let stop = subscription.stop.clone();
-        let events = Arc::downgrade(&subscription.events);
-        thread::Builder::new()
-            .name("rc-logon-notify".into())
-            .spawn(move || {
-                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.is_err() {
-                    crate::trace!("notify: COM init failed");
-                    return;
-                }
-                let handles = [HANDLE(stop.as_raw_handle()), HANDLE(notify.as_raw_handle())];
-                loop {
-                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                    if wait == WAIT_OBJECT_0 {
-                        break;
-                    }
-                    if wait.0 != WAIT_OBJECT_0.0 + 1 {
-                        crate::trace!("notify: wait failed");
-                        break;
-                    }
-                    // 事件只要求重新枚举，读取和校验由 GetCredentialCount 完成。
-                    crate::trace!("notify: refresh requested");
-                    let Some(events) = events.upgrade() else {
-                        break;
-                    };
-                    let result = events
-                        .resolve()
-                        .and_then(|proxy| unsafe { proxy.CredentialsChanged(context) });
-                    if let Err(error) = result {
-                        crate::trace!("notify: refresh failed {:#x}", error.code().0);
-                    }
-                }
-                unsafe { CoUninitialize() };
-            })
-            .map_err(|_| Error::from_hresult(E_FAIL))?;
-        Ok(subscription)
-    }
-}
-
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        let _ = unsafe { SetEvent(HANDLE(self.stop.as_raw_handle())) };
-    }
-}
-
 #[derive(Default)]
-#[implement(ICredentialProvider, ICredentialProviderSetUserArray)]
+#[implement(ICredentialProvider)]
 struct Provider {
     scenario: AtomicI32,
-    subscription: Mutex<Option<Subscription>>,
-    enumerated: Mutex<Option<([u8; 32], String)>>,
+    notifier: Mutex<Option<Arc<AtomicBool>>>,
+    enumerated: Mutex<Option<[u8; 32]>>,
 }
 
 impl Provider {
+    fn stop_notifier(&self) -> Result<()> {
+        if let Some(stop) = self
+            .notifier
+            .lock()
+            .map_err(|_| Error::from_hresult(E_FAIL))?
+            .take()
+        {
+            stop.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     fn message_type(&self) -> Result<KERB_LOGON_SUBMIT_TYPE> {
-        // 沿用 Windows 指定的提交场景；已登录不代表系统选择了 UNLOCK_WORKSTATION。
         match CREDENTIAL_PROVIDER_USAGE_SCENARIO(self.scenario.load(Ordering::Acquire)) {
             CPUS_LOGON => Ok(KerbInteractiveLogon),
             CPUS_UNLOCK_WORKSTATION => Ok(KerbWorkstationUnlockLogon),
@@ -178,10 +129,9 @@ impl Provider {
     }
 }
 
-impl ICredentialProviderSetUserArray_Impl for Provider_Impl {
-    fn SetUserArray(&self, _: Ref<ICredentialProviderUserArray>) -> Result<()> {
-        // 只关联已验证的锁屏账号，不从用户列表中另选账号。
-        Ok(())
+impl Drop for Provider {
+    fn drop(&mut self) {
+        let _ = self.stop_notifier();
     }
 }
 
@@ -201,44 +151,69 @@ impl ICredentialProvider_Impl for Provider_Impl {
     }
 
     fn Advise(&self, events: Ref<ICredentialProviderEvents>, context: usize) -> Result<()> {
-        self.UnAdvise()?;
-        let subscription = Subscription::start(events.as_ref().ok_or(E_POINTER)?, context)
-            .inspect_err(|e| crate::trace!("notify: subscribe failed {:#x}", e.code().0))?;
-        *self
-            .subscription
-            .lock()
-            .map_err(|_| Error::from_hresult(E_FAIL))? = Some(subscription);
         crate::trace!("advise");
+        self.stop_notifier()?;
+        let events = AgileReference::new(events.as_ref().ok_or(E_POINTER)?)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("rc-logon-notify".into())
+            .spawn(move || {
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.is_err() {
+                    return;
+                }
+                let mut last = None;
+                let mut beat = 0u32;
+                while !worker_stop.load(Ordering::Acquire) {
+                    beat = beat.wrapping_add(1);
+                    if beat % 300 == 0 {
+                        crate::trace!("notifier alive");
+                    }
+                    let nonce = if request_signaled() {
+                        Incoming::open().ok().map(|r| r.nonce())
+                    } else {
+                        None
+                    };
+                    if nonce.is_some() && nonce != last {
+                        crate::trace!("notifier: request signaled");
+                        if let Ok(proxy) = events.resolve() {
+                            let _ = unsafe { proxy.CredentialsChanged(context) };
+                        }
+                    }
+                    last = nonce;
+                    thread::sleep(Duration::from_millis(100));
+                }
+                drop(events);
+                unsafe { CoUninitialize() };
+            })
+            .map_err(|_| Error::from_hresult(E_FAIL))?;
+        *self
+            .notifier
+            .lock()
+            .map_err(|_| Error::from_hresult(E_FAIL))? = Some(stop);
         Ok(())
     }
 
     fn UnAdvise(&self) -> Result<()> {
-        if self
-            .subscription
-            .lock()
-            .map_err(|_| Error::from_hresult(E_FAIL))?
-            .take()
-            .is_some()
-        {
-            crate::trace!("unadvise");
-        }
+        // 不停通知线程：LogonUI 常在枚举后立刻 UnAdvise，停掉它就再也收不到新邀请。
+        crate::trace!("unadvise (notifier kept)");
         Ok(())
     }
 
     fn GetFieldDescriptorCount(&self) -> Result<u32> {
-        Ok(2)
+        Ok(1)
     }
 
     fn GetFieldDescriptorAt(
         &self,
         index: u32,
     ) -> Result<*mut CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR> {
-        if index > 1 {
+        if index != 0 {
             return Err(E_INVALIDARG.into());
         }
         let out = task_alloc(size_of::<CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR>())?
             .cast::<CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR>();
-        let label = match unsafe { SHStrDupW(if index == 0 { LABEL } else { w!("OK") }) } {
+        let label = match copy_label() {
             Ok(label) => label,
             Err(error) => {
                 unsafe { CoTaskMemFree(Some(out.as_ptr().cast())) };
@@ -247,12 +222,8 @@ impl ICredentialProvider_Impl for Provider_Impl {
         };
         unsafe {
             out.as_ptr().write(CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR {
-                dwFieldID: index,
-                cpft: if index == 0 {
-                    CPFT_LARGE_TEXT
-                } else {
-                    CPFT_SUBMIT_BUTTON
-                },
+                dwFieldID: 0,
+                cpft: CPFT_LARGE_TEXT,
                 pszLabel: label,
                 guidFieldType: GUID::zeroed(),
             })
@@ -269,9 +240,9 @@ impl ICredentialProvider_Impl for Provider_Impl {
         if count.is_null() || default.is_null() || automatic.is_null() {
             return Err(E_POINTER.into());
         }
-        let tile = match self.message_type() {
+        let nonce = match self.message_type() {
             Ok(_) => match Incoming::open() {
-                Ok(request) => Some((request.nonce(), request.sid())),
+                Ok(request) => Some(request.nonce()),
                 Err(error) => {
                     crate::trace!("count: open failed {:#x}", error.code().0);
                     None
@@ -282,16 +253,15 @@ impl ICredentialProvider_Impl for Provider_Impl {
                 None
             }
         };
-        let present = tile.is_some();
-        crate::trace!("count={}", u32::from(present));
+        crate::trace!("count={}", u32::from(nonce.is_some()));
         *self
             .enumerated
             .lock()
-            .map_err(|_| Error::from_hresult(E_FAIL))? = tile;
+            .map_err(|_| Error::from_hresult(E_FAIL))? = nonce;
         unsafe {
-            count.write(u32::from(present));
-            default.write(if present { 0 } else { u32::MAX });
-            automatic.write(present.into());
+            count.write(u32::from(nonce.is_some()));
+            default.write(if nonce.is_some() { 0 } else { u32::MAX });
+            automatic.write(nonce.is_some().into());
         }
         Ok(())
     }
@@ -300,35 +270,25 @@ impl ICredentialProvider_Impl for Provider_Impl {
         if index != 0 {
             return Err(E_INVALIDARG.into());
         }
-        let (nonce, sid) = self
+        let nonce = self
             .enumerated
             .lock()
             .map_err(|_| Error::from_hresult(E_FAIL))?
-            .clone()
             .ok_or(E_INVALIDARG)?;
-        let tile: ICredentialProviderCredential2 = Credential {
+        Ok(Credential {
             nonce,
-            sid,
             message: self.message_type()?,
             in_flight: AtomicBool::new(false),
         }
-        .into();
-        Ok(tile.into())
+        .into())
     }
 }
 
-#[implement(ICredentialProviderCredential2)]
+#[implement(ICredentialProviderCredential)]
 struct Credential {
     nonce: [u8; 32],
-    sid: String,
     message: KERB_LOGON_SUBMIT_TYPE,
     in_flight: AtomicBool,
-}
-
-impl ICredentialProviderCredential2_Impl for Credential_Impl {
-    fn GetUserSid(&self) -> Result<PWSTR> {
-        unsafe { SHStrDupW(&HSTRING::from(self.sid.as_str())) }
-    }
 }
 
 impl ICredentialProviderCredential_Impl for Credential_Impl {
@@ -339,10 +299,7 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
         Ok(())
     }
     fn SetSelected(&self) -> Result<BOOL> {
-        // 重新选中旧磁贴时不能提交新请求或已过期的请求。
-        let current = !self.in_flight.load(Ordering::Acquire)
-            && Incoming::open().is_ok_and(|r| r.nonce() == self.nonce && r.sid() == self.sid);
-        Ok(current.into())
+        Ok(false.into())
     }
     fn SetDeselected(&self) -> Result<()> {
         Ok(())
@@ -354,14 +311,14 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
         state: *mut CREDENTIAL_PROVIDER_FIELD_STATE,
         interactive: *mut CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE,
     ) -> Result<()> {
-        if index > 1 {
+        if index != 0 {
             return Err(E_INVALIDARG.into());
         }
         if state.is_null() || interactive.is_null() {
             return Err(E_POINTER.into());
         }
         unsafe {
-            state.write(CPFS_DISPLAY_IN_SELECTED_TILE);
+            state.write(CPFS_DISPLAY_IN_BOTH);
             interactive.write(CPFIS_NONE);
         }
         Ok(())
@@ -371,7 +328,7 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
         if index != 0 {
             return Err(E_INVALIDARG.into());
         }
-        unsafe { SHStrDupW(LABEL) }
+        copy_label()
     }
 
     fn GetBitmapValue(&self, _: u32) -> Result<HBITMAP> {
@@ -380,11 +337,8 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
     fn GetCheckboxValue(&self, _: u32, _: *mut BOOL, _: *mut PWSTR) -> Result<()> {
         Err(E_NOTIMPL.into())
     }
-    fn GetSubmitButtonValue(&self, index: u32) -> Result<u32> {
-        if index != 1 {
-            return Err(E_INVALIDARG.into());
-        }
-        Ok(0)
+    fn GetSubmitButtonValue(&self, _: u32) -> Result<u32> {
+        Err(E_NOTIMPL.into())
     }
     fn GetComboBoxValueCount(&self, _: u32, _: *mut u32, _: *mut u32) -> Result<()> {
         Err(E_NOTIMPL.into())
@@ -416,7 +370,7 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
             return Err(E_POINTER.into());
         }
         unsafe {
-            response.write(CPGSR_NO_CREDENTIAL_FINISHED);
+            response.write(CPGSR_NO_CREDENTIAL_NOT_FINISHED);
             out.write(Default::default());
             text.write(PWSTR::null());
             icon.write(CPSI_NONE);
@@ -429,8 +383,8 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
                 return Ok(());
             }
         };
-        if request.nonce() != self.nonce || request.sid() != self.sid {
-            crate::trace!("serialize: stale tile");
+        if request.nonce() != self.nonce {
+            crate::trace!("serialize: stale nonce");
             return Ok(());
         }
         let secret = match request.claim() {
@@ -449,8 +403,8 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
                     response.write(CPGSR_RETURN_CREDENTIAL_FINISHED);
                 }
             }
-            Err(error) => {
-                crate::trace!("serialize: failed {:#x}", error.code().0);
+            Err(_) => {
+                crate::trace!("serialize: failed");
                 request.report(SignInResult::Unavailable)
             }
         }
@@ -481,6 +435,18 @@ impl ICredentialProviderCredential_Impl for Credential_Impl {
 
 fn task_alloc(size: usize) -> Result<NonNull<u8>> {
     NonNull::new(unsafe { CoTaskMemAlloc(size) }.cast()).ok_or_else(|| E_OUTOFMEMORY.into())
+}
+
+fn copy_label() -> Result<PWSTR> {
+    let label = unsafe { LABEL.as_wide() };
+    let ptr = task_alloc(size_of_val(label) + size_of::<u16>())?
+        .cast::<u16>()
+        .as_ptr();
+    unsafe {
+        ptr.copy_from_nonoverlapping(label.as_ptr(), label.len());
+        ptr.add(label.len()).write(0);
+    }
+    Ok(PWSTR(ptr))
 }
 
 fn negotiate_package() -> Result<u32> {
@@ -558,7 +524,7 @@ fn serialize(
         .position(|&c| c == 0)
         .filter(|&n| n > 0)
         .ok_or(E_INVALIDARG)?;
-    request.validate(true)?;
+    request.validate()?;
 
     let mut logon = KERB_INTERACTIVE_UNLOCK_LOGON::default();
     logon.Logon.MessageType = message;
@@ -594,104 +560,4 @@ fn serialize(
         cbSerialization: total as u32,
         rgbSerialization: buffer,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{sync::mpsc, time::Duration};
-
-    #[implement(ICredentialProviderEvents)]
-    struct Refresh(mpsc::Sender<usize>);
-
-    impl ICredentialProviderEvents_Impl for Refresh_Impl {
-        fn CredentialsChanged(&self, context: usize) -> Result<()> {
-            self.0
-                .send(context)
-                .map_err(|_| Error::from_hresult(E_FAIL))
-        }
-    }
-
-    #[test]
-    fn refresh_without_a_readable_request_never_offers_a_credential() -> Result<()> {
-        // 只触发测试用事件，不创建登录请求，不加载到系统登录界面。
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-        let result = test_refresh();
-        unsafe { CoUninitialize() };
-        result
-    }
-
-    fn test_refresh() -> Result<()> {
-        let (tx, rx) = mpsc::channel();
-        let events: ICredentialProviderEvents = Refresh(tx).into();
-        let provider: ICredentialProvider = Provider::default().into();
-        unsafe {
-            provider.SetUsageScenario(CPUS_LOGON, 0)?;
-            provider.Advise(&events, 17)?;
-            assert!(Incoming::open().is_err());
-            crate::handoff::signal_notify()?;
-            assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(17));
-            provider.UnAdvise()?;
-            provider.Advise(&events, 23)?;
-            crate::handoff::signal_notify()?;
-            assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(23));
-            provider.UnAdvise()?;
-            let (mut count, mut default, mut automatic) = (1, 0, BOOL::from(true));
-            provider.GetCredentialCount(&mut count, &mut default, &mut automatic)?;
-            assert_eq!((count, default, automatic.as_bool()), (0, u32::MAX, false));
-            assert!(provider.GetCredentialAt(0).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn provider_supports_account_tiles_with_a_submit_button() -> Result<()> {
-        let provider: ICredentialProvider = Provider::default().into();
-        provider.cast::<ICredentialProviderSetUserArray>()?;
-        unsafe {
-            assert_eq!(provider.GetFieldDescriptorCount()?, 2);
-            let button = provider.GetFieldDescriptorAt(1)?;
-            assert_eq!((*button).dwFieldID, 1);
-            assert_eq!((*button).cpft, CPFT_SUBMIT_BUTTON);
-            CoTaskMemFree(Some((*button).pszLabel.0.cast()));
-            CoTaskMemFree(Some(button.cast()));
-            assert!(provider.GetFieldDescriptorAt(2).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn stale_tile_preserves_its_sid_but_cannot_submit() -> Result<()> {
-        let sid = "S-1-5-21-1-2-3-1001";
-        let provider = Provider::default();
-        assert!(provider.message_type().is_err());
-        for (scenario, expected) in [
-            (CPUS_LOGON, KerbInteractiveLogon),
-            (CPUS_UNLOCK_WORKSTATION, KerbWorkstationUnlockLogon),
-        ] {
-            provider.scenario.store(scenario.0, Ordering::Release);
-            assert_eq!(provider.message_type()?, expected);
-        }
-        // 模拟 Windows 已枚举过磁贴，但在选中前请求已经失效。
-        *provider.enumerated.lock().unwrap() = Some(([7; 32], sid.into()));
-        let provider: ICredentialProvider = provider.into();
-        let tile =
-            unsafe { provider.GetCredentialAt(0)? }.cast::<ICredentialProviderCredential2>()?;
-        unsafe {
-            let user = tile.GetUserSid()?;
-            assert_eq!(user.to_string().unwrap(), sid);
-            CoTaskMemFree(Some(user.0.cast()));
-            assert_eq!(tile.GetSubmitButtonValue(1)?, 0);
-            assert!(tile.GetSubmitButtonValue(0).is_err());
-            assert!(!tile.SetSelected()?.as_bool());
-            let mut response = CPGSR_RETURN_CREDENTIAL_FINISHED;
-            let mut packed = CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION::default();
-            let mut text = PWSTR::null();
-            let mut icon = CPSI_NONE;
-            tile.GetSerialization(&mut response, &mut packed, &mut text, &mut icon)?;
-            assert_eq!(response, CPGSR_NO_CREDENTIAL_FINISHED);
-            assert!(packed.rgbSerialization.is_null());
-        }
-        Ok(())
-    }
 }

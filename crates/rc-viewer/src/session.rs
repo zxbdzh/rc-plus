@@ -78,7 +78,7 @@ pub trait Callback: Send + Sync + 'static {
     fn on_touch_capability(&self, _token: u64, _supported: bool) {}
     /// The host is a Mac (`Streaming::host_mac`): the viewer shows its Mac controls.
     fn on_host_mac(&self, _token: u64, _mac: bool) {}
-    fn on_unlock_offer(&self, _token: u64, _nonce: &[u8], _recipient: &[u8], _account: &[u8], _binding: &[u8], _access: &rc_proto::proto::UnlockAccess) {}
+    fn on_unlock_offer(&self, _token: u64, _nonce: &[u8], _recipient: &[u8], _account: &[u8], _binding: &[u8]) {}
     fn on_unlock_result(&self, _token: u64, _nonce: &[u8], _status: u8) {}
     fn on_power_reply(&self, _token: u64, _request_id: u32, _accepted: bool, _reason: &str) {}
     fn on_vdriver_status(&self, session_token: u64, status: i32, error: &str);
@@ -2145,8 +2145,8 @@ async fn run_session(
                     (peer.vdisplay.on_vdisplay_error)();
                     cb.on_vdisplay_error(token, &message);
                 }
-                Msg::UnlockOffer { nonce, recipient, account, binding, access } if caps.lock().unwrap().negotiated().0 => {
-                    cb.on_unlock_offer(token, &nonce, &recipient, &account, &binding, &access);
+                Msg::UnlockOffer { nonce, recipient, account, binding } if caps.lock().unwrap().negotiated().0 => {
+                    cb.on_unlock_offer(token, &nonce, &recipient, &account, &binding);
                 }
                 Msg::UnlockResult { nonce, status } if caps.lock().unwrap().negotiated().0 => {
                     cb.on_unlock_result(token, &nonce, status);
@@ -3044,9 +3044,9 @@ mod tests {
         fn on_ime_target(&self, token: u64, seq: u32, field: u32) {
             self.ime_targets.lock().unwrap().push((token, seq, field));
         }
-        fn on_unlock_offer(&self, token: u64, nonce: &[u8], recipient: &[u8], account: &[u8], binding: &[u8], access: &rc_proto::proto::UnlockAccess) {
+        fn on_unlock_offer(&self, token: u64, nonce: &[u8], recipient: &[u8], account: &[u8], binding: &[u8]) {
             self.sensitive_messages.lock().unwrap().push((token, Msg::UnlockOffer {
-                nonce: nonce.to_vec(), recipient: recipient.to_vec(), account: account.to_vec(), binding: binding.to_vec(), access: access.clone(),
+                nonce: nonce.to_vec(), recipient: recipient.to_vec(), account: account.to_vec(), binding: binding.to_vec(),
             }));
         }
         fn on_unlock_result(&self, token: u64, nonce: &[u8], status: u8) {
@@ -3295,7 +3295,7 @@ mod tests {
                 let (mut send, mut recv) = remote.accept_bi().await.unwrap();
                 assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { .. }));
                 let messages = vec![
-                    Msg::UnlockOffer { nonce: vec![1; 32], recipient: vec![2; 32], account: vec![0, 5], binding: vec![3; 32], access: rc_proto::proto::UnlockAccess::Trusted { name: "test".into(), initial: true } },
+                    Msg::UnlockOffer { nonce: vec![1; 32], recipient: vec![2; 32], account: vec![0, 5], binding: vec![3; 32] },
                     Msg::UnlockResult { nonce: vec![1; 32], status: 0 },
                     Msg::PowerReply { request_id: 7, accepted: true, reason: String::new() },
                 ];

@@ -290,29 +290,14 @@ fn stage_dll(exe: &Path, dest: &Path) -> Result<()> {
         file.sync_all()?;
         verify_locked(HANDLE(file.as_raw_handle()))?;
         drop(file);
-        match fs::rename(&stage, dest) {
-            Ok(()) => {}
-            // LogonUI 映射着已注册的 DLL 时无法替换；旧副本仍受保护且已注册，等下次启动再刷新。
-            Err(e) if in_use(&e) && verify_path(dest, false).is_ok() => {
-                let _ = fs::remove_file(&stage);
-                crate::log!(
-                    "installed logon component is in use; keeping the current copy until it can be replaced"
-                );
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        }
+        fs::rename(&stage, dest)?;
+        verify_path(dest, false)?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&stage);
     }
     result
-}
-
-// 映射中的 DLL 无法覆盖（访问被拒/占用）；此时当前副本仍是已注册的受保护文件。
-fn in_use(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(5 | 32))
 }
 
 pub(crate) fn register(exe: &Path) -> Result<()> {
@@ -410,19 +395,4 @@ pub(crate) fn unregister() -> Result<()> {
     drop(record);
     delete_tree(HKEY_LOCAL_MACHINE, INSTALL_RECORD)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::in_use;
-
-    #[test]
-    fn only_locked_or_shared_targets_keep_the_installed_copy() {
-        for code in [5, 32] {
-            assert!(in_use(&std::io::Error::from_raw_os_error(code)));
-        }
-        for code in [2, 87] {
-            assert!(!in_use(&std::io::Error::from_raw_os_error(code)));
-        }
-    }
 }

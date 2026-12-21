@@ -2320,13 +2320,6 @@ impl App {
             }
         }
         if can_term && d.listed {
-            #[cfg(windows)]
-            if d.platform == rc_proto::proto::PLATFORM_WINDOWS && d.ask == Ask::None
-                && menu_item(ui, Some(ic::SHIELD), tr("Windows 解锁", "Windows unlock"), None, false, false).clicked()
-            {
-                ui.close();
-                self.open_unlock_settings(d);
-            }
             let upd_sub = if d.version.is_empty() {
                 None
             } else if crate::update::is_newer(crate::update::APP_VERSION, &d.version) {

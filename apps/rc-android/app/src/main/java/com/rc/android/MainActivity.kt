@@ -108,7 +108,6 @@ import com.rc.android.ui.QrScannerScreen
 import com.rc.android.ui.ReleaseNotesOverlay
 import com.rc.android.ui.TextPreviewSheet
 import com.rc.android.ui.UnlockPowerDialogs
-import com.rc.android.ui.UnlockSettingsDialog
 import com.rc.android.update.ReleaseNotesPayload
 import com.rc.android.update.ReleaseNotesStore
 import com.rc.android.ui.RcTheme
@@ -858,7 +857,6 @@ class MainActivity : FragmentActivity() {
                         onDismiss = { vm.textPreview.value = null },
                     )
 
-                    UnlockSettingsDialog(vm, ::verifyOwner)
                     UnlockPowerDialogs(vm.unlockPower, state.activeDevice?.name.orEmpty(), ::authenticateUnlock)
 
                     // Floating Liquid Glass Toast
@@ -934,7 +932,6 @@ class MainActivity : FragmentActivity() {
         vm.clipboardFocus(false)
         gameMouse.releaseTransient()
         gameMouse.releaseByUser()
-        vm.unlockPower.disarm()
         super.onPause()
         if (!isChangingConfigurations) {
             vm.onGamepadPause()
@@ -959,7 +956,6 @@ class MainActivity : FragmentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) vm.unlockPower.disarm()
         vm.clipboardFocus(hasFocus && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
         if (hasFocus) {
             applySystemBars(vm.ui.value.layer, isEffectiveDark())

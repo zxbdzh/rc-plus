@@ -27,39 +27,12 @@ internal class UnlockAttempt(
     val account: ByteArray,
     val binding: ByteArray,
     val expiresAt: Long = SystemClock.elapsedRealtime() + UNLOCK_WINDOW_MS,
-    val accountName: String = "",
-    val initial: Boolean = false,
-    val denied: Boolean = false,
 ) {
     val credentialKey = unlockCredentialKey(endpoint, account)
     var secret: ByteArray? = null
     var submitted = false
     var retryHint: String? = null
-    var source: String? = null
-    var canRemember = false
-    var remember = false
-    var saveOnAccept = false
-    var automatic = false
-    val saved: Boolean get() = source != null
-
-    fun selectSaved(records: List<UnlockRecord>, legacy: Boolean): Boolean {
-        val bound = records.firstOrNull { it.key == credentialKey }
-        source = when {
-            denied -> null
-            bound != null -> bound.key.takeIf { bound.active || canRemember }
-            legacy -> credentialKey
-            canRemember && records.any { it.key == UNBOUND } -> UNBOUND
-            else -> null
-        }
-        remember = canRemember && saved && (!legacy || bound != null)
-        return canRemember && !denied && bound?.active == true
-    }
-    // 设置页改密或忘记后，旧回执不能再覆盖同一账号；清旧版只影响未迁移的密码。
-    fun affectedByEdit(peer: String, key: String?): Boolean = if (key == null) {
-        source == credentialKey && !remember
-    } else {
-        endpoint == peer && (source == key || credentialKey == key)
-    }
+    var saved = false
 
     fun matches(token: Long, nonce: ByteArray): Boolean =
         submitted && this.token == token && this.nonce.contentEquals(nonce)
@@ -77,8 +50,6 @@ internal class PendingActions {
     var power: Pair<Long, Int>? = null
 
     fun defer(next: UnlockAttempt): Boolean {
-        // 撤权必须立即处理，否则旧请求的成功回执可能丢掉撤权通知并重新保存密码。
-        if (next.denied) return false
         val current = unlock ?: return false
         if (current.nonce.contentEquals(next.nonce)) return true
         if (!current.submitted) return false
@@ -112,41 +83,12 @@ internal fun canAuthenticateUnlock(context: Context): Boolean = if (Build.VERSIO
 internal class UnlockPowerController(
     private val isCurrent: (Long) -> Boolean,
     private val isForeground: () -> Boolean,
-    private val remembered: (String) -> Boolean,
     private val isEn: () -> Boolean,
     private val toast: (String) -> Unit,
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private val random = SecureRandom()
     private var store: UnlockCredentialStore? = null
-    private var keyguard: KeyguardManager? = null
-    private var intent: UnlockIntent? = null
-    private var quiet = false
-    val settingsPeer = MutableStateFlow<String?>(null)
-
-    fun arm(token: Long, peer: String) {
-        intent = if (remembered(peer)) UnlockIntent(token, peer, SystemClock.elapsedRealtime()) else null
-    }
-
-    fun disarm() { intent = null }
-
-    fun storage(context: Context): UnlockCredentialStore? = runCatching {
-        store ?: UnlockCredentialStore(context.applicationContext).also { store = it }
-    }.getOrElse { storageFailure(); null }
-
-    fun beforeEdit(peer: String, key: String?) {
-        if (intent?.endpoint == peer) disarm()
-        if (attempt?.affectedByEdit(peer, key) == true) clearUnlock()
-    }
-
-    fun forget(context: Context, peer: String): Boolean {
-        if (settingsPeer.value == peer) settingsPeer.value = null
-        if (intent?.endpoint == peer) disarm()
-        val known = attempt?.takeIf { it.endpoint == peer }
-        if (known != null) reset()
-        return runCatching { checkNotNull(storage(context)).forget(peer, known?.credentialKey) }
-            .onFailure { storageFailure() }.isSuccess
-    }
     private val pending = PendingActions()
     private val attempt get() = pending.unlock
     private var failure: Pair<String, String>? = null
@@ -160,14 +102,11 @@ internal class UnlockPowerController(
     val powerConfirmation = _powerConfirmation.asStateFlow()
 
     fun configure(context: Context) {
-        keyguard = context.getSystemService(KeyguardManager::class.java)
-        storage(context)
+        store = runCatching { store ?: UnlockCredentialStore(context.applicationContext) }.getOrNull()
         RcNative.nativeSetViewerCaps(store != null && canAuthenticateUnlock(context), true)
     }
 
-    fun reset(connecting: Boolean = false) {
-        if (connecting) intent?.onConnecting() else disarm()
-        quiet = false
+    fun reset() {
         clearUnlock()
         failure = null
         _powerConfirmation.value = null
@@ -182,13 +121,12 @@ internal class UnlockPowerController(
         return next
     }
 
-    fun offer(token: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray, accountName: String, initial: Boolean, denied: Boolean) {
+    fun offer(token: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray) {
         if (store == null || !isCurrent(token) ||
             nonce.size != 32 || recipient.size != 32 || binding.size != 32 || account.isEmpty()
         ) return
         val endpoint = RcNative.nativeUnlockEndpoint(token, binding).takeIf { it.isNotEmpty() } ?: return
-        val next = UnlockAttempt(token, endpoint, nonce, recipient, account, binding,
-            accountName = accountName, initial = initial, denied = denied)
+        val next = UnlockAttempt(token, endpoint, nonce, recipient, account, binding)
         if (!pending.defer(next)) showOffer(next)
     }
 
@@ -198,32 +136,14 @@ internal class UnlockPowerController(
         if (remaining <= 0 || !isCurrent(next.token) ||
             RcNative.nativeUnlockEndpoint(next.token, next.binding) != next.endpoint
         ) return
-        val automatic = intent?.take(next, SystemClock.elapsedRealtime(), isForeground()) == true
-        disarm()
-        val eligible = runCatching {
-            val vault = checkNotNull(store)
-            if (next.denied) {
-                if (settingsPeer.value == next.endpoint) settingsPeer.value = null
-                vault.forget(next.endpoint, next.credentialKey)
-                toast(if (isEn()) "This PC does not grant unattended access. Saved unlocks cleared." else "电脑未授权免确认连接，已清除本机对应解锁记录")
-            }
-            next.canRemember = remembered(next.endpoint) && !next.denied && next.accountName.isNotBlank()
-            next.selectSaved(vault.records(next.endpoint), vault.hasLegacy(next.endpoint, next.credentialKey))
-        }.getOrElse {
+        next.saved = runCatching { store?.contains(next.credentialKey) == true }.getOrElse {
             storageFailure()
             return
         }
         next.retryHint = failure?.takeIf { it.first == next.credentialKey }?.second
         failure = null
         pending.unlock = next
-        when {
-            !isForeground() || quiet -> _canReopen.value = true
-            automatic && eligible && deviceUnlocked() -> {
-                next.automatic = true
-                authenticated(next)
-            }
-            else -> _unlockPrompt.value = next
-        }
+        if (isForeground()) _unlockPrompt.value = next else _canReopen.value = true
         handler.postDelayed({
             if (attempt === next && !next.submitted) {
                 val visible = !_canReopen.value
@@ -233,14 +153,6 @@ internal class UnlockPowerController(
         }, remaining)
     }
 
-    fun forgetPassword(challenge: UnlockAttempt) {
-        if (attempt !== challenge || challenge.submitted) return
-        val source = challenge.source ?: return
-        runCatching { checkNotNull(store).delete(challenge.endpoint, source) }.onFailure { storageFailure(); return }
-        challenge.source = null
-        challenge.remember = false
-        cancel(challenge)
-    }
     fun reopen() {
         val current = attempt ?: return
         if (!_canReopen.value || !isCurrent(current.token) || !isForeground()) return
@@ -270,8 +182,7 @@ internal class UnlockPowerController(
             toast(if (isEn()) "Enter a valid Windows account password" else "请输入有效的 Windows 账号密码")
             return false
         }
-        challenge.automatic = false
-        if (secret != null) challenge.source = null
+        if (secret != null) challenge.saved = false
         challenge.secret = secret
         _unlockPrompt.value = null
         return true
@@ -285,7 +196,6 @@ internal class UnlockPowerController(
         }
     }
 
-    private fun deviceUnlocked(): Boolean = keyguard?.let { it.isDeviceSecure && !it.isDeviceLocked && !it.isKeyguardLocked } == true
     fun authenticated(challenge: UnlockAttempt) {
         if (attempt !== challenge || challenge.submitted || _canReopen.value || _unlockPrompt.value != null) return
         if (SystemClock.elapsedRealtime() >= challenge.expiresAt) {
@@ -301,11 +211,7 @@ internal class UnlockPowerController(
             return
         }
         if (challenge.saved) {
-            if ((challenge.canRemember && !remembered(challenge.endpoint)) || (challenge.automatic && !deviceUnlocked())) {
-                cancel(challenge)
-                return
-            }
-            challenge.secret = runCatching { store?.read(challenge.endpoint, checkNotNull(challenge.source)) }.getOrElse {
+            challenge.secret = runCatching { store?.read(challenge.credentialKey) }.getOrElse {
                 storageFailure()
                 cancel(challenge)
                 return
@@ -313,15 +219,14 @@ internal class UnlockPowerController(
         }
         val secret = challenge.secret ?: run {
             storageFailure()
-            challenge.source = null
+            challenge.saved = false
             cancel(challenge)
             return
         }
         challenge.submitted = RcNative.nativeSubmitUnlock(
             challenge.token, challenge.nonce, challenge.recipient, challenge.account, challenge.binding, secret,
         )
-        // 只有首次绑定需要将密码保留到回执；已授权的连接发出后立即清空。
-        if (!challenge.saveOnAccept || challenge.automatic) challenge.clearSecret()
+        if (challenge.saved) challenge.clearSecret()
         if (!challenge.submitted) {
             clearUnlock()
             toast(if (isEn()) "Unlock request was not sent; the connection or capability changed" else "解锁请求未发送：连接或能力已变化")
@@ -331,7 +236,7 @@ internal class UnlockPowerController(
         handler.postDelayed({
             if (attempt === challenge && challenge.submitted) {
                 finish(challenge, false, if (isEn()) "No reply. Check the remote screen before reconnecting."
-                    else "未收到解锁结果，请先查看远程画面，仍锁屏可重新连接", timedOut = true)
+                    else "未收到解锁结果，请先查看远程画面，仍锁屏可重新连接")
             }
         }, REPLY_MS)
     }
@@ -340,13 +245,9 @@ internal class UnlockPowerController(
         val current = attempt?.takeIf { isCurrent(token) && it.matches(token, nonce) } ?: return
         val storageUpdated = runCatching {
             if (status == 0) {
-                if (current.saveOnAccept && current.canRemember && remembered(current.endpoint)) {
-                    current.secret?.let { store?.save(current.endpoint, current.credentialKey, current.accountName, it,
-                        active = true, bindPending = current.source == UNBOUND) }
-                }
+                if (!current.saved) current.secret?.let { store?.save(current.credentialKey, it) }
             } else if (status == 1) {
-                // 本次临时输入被拒不应删除另一个已保存的密码。
-                current.source?.let { store?.delete(current.endpoint, it) }
+                store?.delete(current.credentialKey)
             }
         }.isSuccess
         val result = if (isEn()) when (status) {
@@ -369,10 +270,9 @@ internal class UnlockPowerController(
         })
     }
 
-    private fun finish(current: UnlockAttempt, accepted: Boolean, message: String, timedOut: Boolean = false) {
+    private fun finish(current: UnlockAttempt, accepted: Boolean, message: String) {
         val next = clearUnlock()
         failure = if (accepted) null else current.credentialKey to message
-        quiet = !accepted && (current.automatic || timedOut)
         toast(message)
         if (!accepted && next != null) showOffer(next)
     }

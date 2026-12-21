@@ -552,13 +552,6 @@ pub struct WindowDesc {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UnlockAccess {
-    Unknown,
-    NotGranted,
-    Trusted { name: String, initial: bool },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
     /// Viewer -> host, first message. caps: CAN_HEVC. `proof`: an `rcd1`
     /// device proof when the viewer connects with a session key of its own
@@ -618,7 +611,7 @@ pub enum Msg {
     Desktop { name: String },
     /// 主控端 → 被控端，仅在 Info 声明支持后发送。
     ViewerCaps { unlock: bool, power: bool },
-    UnlockOffer { nonce: Vec<u8>, recipient: Vec<u8>, account: Vec<u8>, binding: Vec<u8>, access: UnlockAccess },
+    UnlockOffer { nonce: Vec<u8>, recipient: Vec<u8>, account: Vec<u8>, binding: Vec<u8> },
     UnlockSubmit { nonce: Vec<u8>, enc: Vec<u8>, ciphertext: Vec<u8> },
     /// status：0 已解锁，1 登录被拒，2 邀请过期，3 无效，4 Windows 未确认，5 登录组件未就绪。
     UnlockResult { nonce: Vec<u8>, status: u8 },
@@ -1235,14 +1228,8 @@ impl Msg {
             Msg::ViewerCaps { unlock, power } => {
                 w.u8(*unlock as u8).u8(*power as u8);
             }
-            Msg::UnlockOffer { nonce, recipient, account, binding, access } => {
+            Msg::UnlockOffer { nonce, recipient, account, binding } => {
                 w.bytes(nonce).bytes(recipient).bytes(account).bytes(binding);
-                // 旧端读完 binding 就结束；无扩展不代表已授权，也不代表撤权。
-                match access {
-                    UnlockAccess::Unknown => {}
-                    UnlockAccess::NotGranted => { w.u8(1); }
-                    UnlockAccess::Trusted { name, initial } => { w.u8(if *initial { 3 } else { 2 }).str(name); }
-                }
             }
             Msg::UnlockSubmit { nonce, enc, ciphertext } => {
                 w.bytes(nonce).bytes(enc).bytes(ciphertext);
@@ -1526,23 +1513,7 @@ impl Msg {
             50 => Msg::SendSas,
             51 => Msg::Desktop { name: r.str()? },
             52 => Msg::ViewerCaps { unlock: r.u8()? != 0, power: r.u8()? != 0 },
-            53 => {
-                let (nonce, recipient, account, binding) = (r.bytes()?, r.bytes()?, r.bytes()?, r.bytes()?);
-                let access = if r.0.is_empty() { UnlockAccess::Unknown } else {
-                    match r.u8()? {
-                        1 if r.0.is_empty() => UnlockAccess::NotGranted,
-                        flag @ (2 | 3) => {
-                            let name = r.str()?;
-                            if !r.0.is_empty() || name.trim().is_empty() || name.chars().any(char::is_control) {
-                                bail!("invalid unlock account label");
-                            }
-                            UnlockAccess::Trusted { name, initial: flag == 3 }
-                        }
-                        _ => bail!("invalid unlock access"),
-                    }
-                };
-                Msg::UnlockOffer { nonce, recipient, account, binding, access }
-            }
+            53 => Msg::UnlockOffer { nonce: r.bytes()?, recipient: r.bytes()?, account: r.bytes()?, binding: r.bytes()? },
             54 => Msg::UnlockSubmit { nonce: r.bytes()?, enc: r.bytes()?, ciphertext: r.bytes()? },
             55 => Msg::UnlockResult { nonce: r.bytes()?, status: r.u8()? },
             56 => Msg::PowerRequest { action: r.u8()?, request_id: r.u32()? },
@@ -1743,25 +1714,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unlock_access_is_optional_and_never_inferred_from_a_partial_extension() {
-        let offer = |access| Msg::UnlockOffer { nonce: vec![1; 32], recipient: vec![2; 32],
-            account: vec![3; 12], binding: vec![4; 32], access };
-        let legacy = offer(UnlockAccess::Unknown).encode();
-        assert_eq!(Msg::decode(&legacy[4..]).unwrap(), offer(UnlockAccess::Unknown));
-        for access in [UnlockAccess::NotGranted, UnlockAccess::Trusted { name: "家里".into(), initial: false },
-            UnlockAccess::Trusted { name: "Work".into(), initial: true }] {
-            let msg = offer(access);
-            let wire = msg.encode();
-            assert!(wire[4..].starts_with(&legacy[4..]));
-            assert_eq!(Msg::decode(&wire[4..]).unwrap(), msg);
-            for end in legacy.len()+1..wire.len() { assert!(Msg::decode(&wire[4..end]).is_err()); }
-        }
-        for suffix in [&[4u8][..], &[1, 0], &[3, 0], &[2, 1, 10]] {
-            assert!(Msg::decode(&[&legacy[4..], suffix].concat()).is_err());
-        }
-    }
-
-    #[test]
     fn unlock_and_power_messages_round_trip_with_binary_fields() {
         let nonce = vec![0, 255, 128, 1];
         let recipient = vec![2; 32];
@@ -1770,7 +1722,7 @@ mod tests {
         let enc = vec![4; 32];
         let ciphertext = vec![5; 1040];
         let mut messages = vec![
-            (53, Msg::UnlockOffer { nonce: nonce.clone(), recipient, account, binding, access: UnlockAccess::Unknown }),
+            (53, Msg::UnlockOffer { nonce: nonce.clone(), recipient, account, binding }),
             (54, Msg::UnlockSubmit { nonce: nonce.clone(), enc, ciphertext }),
         ];
         for unlock in [false, true] {

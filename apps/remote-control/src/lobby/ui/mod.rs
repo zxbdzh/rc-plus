@@ -55,8 +55,6 @@ mod plugins;
 mod remote_admin;
 mod settings;
 mod widgets;
-#[cfg(windows)]
-mod windows_unlock;
 
 use self::{
     card_files::TextSendModal,
@@ -290,8 +288,6 @@ pub struct App {
     pub(super) why: Option<EndpointId>,
     confirm: Option<Confirm>,
     text_send: Option<TextSendModal>,
-    #[cfg(windows)]
-    unlock_settings: Option<windows_unlock::Settings>,
     incoming_text: Option<(String, String)>,
     /// The name in the settings while it is edited.
     pub(super) name: String,
@@ -380,7 +376,6 @@ impl App {
             confirm: None,
             text_send: None,
             #[cfg(windows)]
-            unlock_settings: None,
             incoming_text: None,
             name: String::new(),
             saved: None,
@@ -496,8 +491,6 @@ impl host::LobbyApp for App {
 
     fn on_focus_lost(&mut self) {
         self.cancel_hotkey_recording();
-        #[cfg(windows)]
-        self.b.lobby_lost_focus();
     }
 
     fn on_exit(&mut self) {
@@ -685,7 +678,7 @@ impl host::LobbyApp for App {
             }
         }
         #[cfg(windows)]
-        let unlock_open = self.unlock_settings.is_some();
+        let unlock_open = false;
         #[cfg(not(windows))]
         let unlock_open = false;
         if !unlock_open && self.confirm.is_none() && self.text_send.is_none() {
@@ -812,8 +805,6 @@ impl host::LobbyApp for App {
                 self.spring_expand_at = None;
             }
         }
-        #[cfg(windows)]
-        self.unlock_dialog(&ctx, &snap);
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 }
@@ -846,8 +837,6 @@ impl App {
         self.dragging_group = None;
         self.spring_expand_at = None;
         self.confirm = None;
-        #[cfg(windows)]
-        { self.unlock_settings = None; }
         if self.text_send.take().is_some() {
             card_files::clear_text_input(ctx);
         }
@@ -1376,7 +1365,7 @@ mod tests {
                 let egui::Shape::Text(t) = &s.shape else { return None };
                 Some((t.galley.text(), t.visual_bounding_rect(), s.clip_rect))
             }).collect();
-            for label in [tr("文件", "Files"), tr("Windows 解锁", "Windows unlock"),
+            for label in [tr("文件", "Files"),
                 tr("远程升级", "Remote Update"), tr("关机", "Shut down"),
                 tr("重启", "Restart"), tr("连入后确认", "After connecting"), tr("删除", "Remove")] {
                 assert!(labels.iter().any(|(s, rect, clip)| *s == label && screen.intersect(*clip).contains_rect(*rect)),

@@ -400,7 +400,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     internal val unlockPower = UnlockPowerController(
         isCurrent = { token -> !cleared && sessionGen.get() == token },
         isForeground = { appInForeground && _ui.value.sessionPhase == SessionPhase.Connected },
-        remembered = { peer -> _devices.value.any { it.id == peer && it.remembered } },
         isEn = { fileStrings.isEn },
         toast = ::showToast,
     )
@@ -835,8 +834,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     )
 
     private var gamepadController: GamepadController? = null
-    @Volatile
-    private var autoUnlockSent: Boolean = false
 
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
@@ -1129,7 +1126,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     /** The app left the screen: the picture pauses; after 3 minutes the engine ends the session. */
     fun onBackground() {
         appInForeground = false
-        unlockPower.disarm()
         unlockPower.dismissPower()
         mainHandler.removeCallbacks(launchScan)
         if (_ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
@@ -1228,8 +1224,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun forgetDevice(idHex: String) {
-        val context = appContext ?: return
-        if (!unlockPower.forget(context, idHex)) return
         ioExecutor.execute { RcNative.nativeForgetDevice(idHex) }
     }
 
@@ -1428,10 +1422,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHeightPx: Int,
         screenHz: Int = 60,
     ) {
-        autoUnlockSent = false
         val gen = beginSessionGeneration()
-        appContext?.let(unlockPower::configure)
-        unlockPower.arm(gen, device.id)
         clipboardSync?.session(null)
         decoder.resetSession(gen)
         audioPlayer.stopAndRelease()
@@ -1797,7 +1788,6 @@ class RcViewModel : ViewModel(), NativeCallback {
             }
         }
         if (next.relayOnly != prev.relayOnly) {
-            unlockPower.disarm()
             ioExecutor.execute { RcNative.nativeSetRelayOnly(next.relayOnly) }
         }
         if (next.resPreset != prev.resPreset ||
@@ -2440,10 +2430,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         // 同一个引擎的完整快照保留所有离线设备；对端删除配对后可能直接消失，也可能退成临时设备。
         if (localId.isNotEmpty() && localId == _ui.value.localDeviceId && list.size == arr.length()) {
             val retained = list.filter { it.remembered }.mapTo(hashSetOf()) { it.id }
-            val removed = _devices.value.filter { it.remembered && it.id !in retained }
-            if (removed.isNotEmpty()) mainHandler.post {
-                appContext?.let { ctx -> removed.forEach { unlockPower.forget(ctx, it.id) } }
-            }
         }
         _devices.value = list
         _ui.update { st ->
@@ -2514,8 +2500,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         mainHandler.post {
             if (phase != SessionPhase.Connected) releaseVirtualKbm(false)
             if (sessionGen.get() == sessionToken) {
-                if (resetGamepad) unlockPower.reset(connecting = phase == SessionPhase.Connecting)
-                if (phase == SessionPhase.Paused) unlockPower.disarm()
+                if (resetGamepad) unlockPower.reset()
                 clipboardSync?.session(sessionToken.takeIf {
                     phase == SessionPhase.Connected || phase == SessionPhase.Paused
                 })
@@ -2570,8 +2555,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onUnlockOffer(sessionToken: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray, accountName: String, initial: Boolean, denied: Boolean) {
-        mainHandler.post { unlockPower.offer(sessionToken, nonce, recipient, account, binding, accountName, initial, denied) }
+    override fun onUnlockOffer(sessionToken: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray) {
+        mainHandler.post { unlockPower.offer(sessionToken, nonce, recipient, account, binding) }
     }
 
     override fun onUnlockResult(sessionToken: Long, nonce: ByteArray, status: Int) {
@@ -2965,24 +2950,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update {
             if (sessionGen.get() != sessionToken) it
             else it.copy(remoteLocked = locked, remoteCanUnlock = canUnlock)
-        }
-        if (!locked) {
-            autoUnlockSent = false
-            return
-        }
-        if (canUnlock && !autoUnlockSent) {
-            val ctx = appContext ?: return
-            val devId = _ui.value.activeDevice?.id ?: return
-            val entry = UnlockVault.decrypt(ctx, devId) ?: return
-            val (secret, meta) = entry
-            if (meta.auto) {
-                autoUnlockSent = true
-                sessionCtrlExecutor.execute {
-                    if (sessionGen.get() == sessionToken) {
-                        RcNative.nativeSendUnlock(secret, meta.isPin, true)
-                    }
-                }
-            }
         }
     }
 

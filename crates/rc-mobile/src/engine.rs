@@ -699,13 +699,13 @@ impl Callback for DesktopCallback {
         self.ui.on_ime_target(token, seq, field);
     }
 
-    fn on_unlock_offer(&self, token: u64, nonce: &[u8], recipient: &[u8], account: &[u8], binding: &[u8], access: &rc_proto::proto::UnlockAccess) {
+    fn on_unlock_offer(&self, token: u64, nonce: &[u8], recipient: &[u8], account: &[u8], binding: &[u8]) {
         let Some(inner) = self.inner.upgrade() else { return };
         let valid = inner.with_session(token, |s| {
             s.generation == self.generation && binding_matches(s, binding)
         });
         if valid == Some(true) {
-            self.ui.on_unlock_offer(token, nonce, recipient, account, binding, access);
+            self.ui.on_unlock_offer(token, nonce, recipient, account, binding);
         }
     }
 

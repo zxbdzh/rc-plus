@@ -1189,7 +1189,6 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_APP_UPDATE => {
                 changed();
-                crate::viewer_unlock::try_auto();
                 if let Some(message) = crate::viewer_unlock::take_notice() {
                     let owner = HWND(window::this_window() as *mut _);
                     window::release_mouse_capture();

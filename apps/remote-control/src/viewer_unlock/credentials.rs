@@ -49,14 +49,14 @@ impl Credentials for SystemCredentials {
 }
 
 #[cfg(windows)]
-pub(super) mod win {
+mod win {
     use super::*;
     use windows::{
         Win32::{
             Foundation::ERROR_NOT_FOUND,
             Security::Credentials::{
                 CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
-                CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW,
+                CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
             },
         },
         core::{PCWSTR, PWSTR},
@@ -69,57 +69,6 @@ pub(super) mod win {
             .collect()
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct Record {
-        pub target: String,
-        pub name: String,
-        pub active: bool,
-        pub(in crate::viewer_unlock) version: u64,
-    }
-
-    // 设置页只取本应用该设备的记录标识与标签，不复制密码。旧版清理另按精确格式过滤。
-    pub(crate) fn records(prefix: &str) -> Result<Vec<Record>> {
-        let filter = target(&format!("{prefix}*"));
-        let mut count = 0;
-        let mut raw = std::ptr::null_mut();
-        match unsafe { CredEnumerateW(PCWSTR(filter.as_ptr()), None, &mut count, &mut raw) } {
-            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-            Ok(()) => {}
-        }
-        let mut entries = Vec::new();
-        let root = format!("{SERVICE}:");
-        for i in 0..count as usize {
-            let cred = unsafe { &**raw.add(i) };
-            if cred.Type != CRED_TYPE_GENERIC { continue; }
-            let string = |s: PWSTR| if s.is_null() { String::new() } else { unsafe { s.to_string() }.unwrap_or_default() };
-            let target = string(cred.TargetName);
-            let Some(key) = target.strip_prefix(&root).filter(|k| k.starts_with(prefix)) else { continue };
-            let time = cred.LastWritten;
-            entries.push(Record {
-                target: key.to_owned(), name: string(cred.UserName), active: string(cred.Comment) == "rc-plus:auto:v2",
-                version: (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime),
-            });
-        }
-        unsafe { CredFree(raw.cast()) };
-        entries.sort_by(|a, b| a.target.cmp(&b.target));
-        Ok(entries)
-    }
-
-    pub(crate) fn save(key: &str, name: &str, active: bool, secret: &[u8]) -> Result<()> {
-        anyhow::ensure!(secret.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize);
-        let mut target = target(key);
-        let mut label: Vec<_> = name.encode_utf16().chain([0]).collect();
-        let mut mode: Vec<_> = if active { "rc-plus:auto:v2" } else { "rc-plus:manual:v2" }.encode_utf16().chain([0]).collect();
-        // 状态与密码原子替换，改密时不会沿用旧的自动授权。
-        let cred = CREDENTIALW {
-            Type: CRED_TYPE_GENERIC, TargetName: PWSTR(target.as_mut_ptr()),
-            UserName: PWSTR(label.as_mut_ptr()), Comment: PWSTR(mode.as_mut_ptr()),
-            CredentialBlobSize: secret.len() as u32, CredentialBlob: secret.as_ptr().cast_mut(),
-            Persist: CRED_PERSIST_LOCAL_MACHINE, ..Default::default()
-        };
-        Ok(unsafe { CredWriteW(&cred, 0) }?)
-    }
     impl Credentials for SystemCredentials {
         fn contains(&self, name: &str) -> Result<bool> {
             let mut raw = std::ptr::null_mut();
@@ -155,7 +104,17 @@ pub(super) mod win {
         }
 
         fn write(&self, name: &str, secret: &[u8]) -> Result<()> {
-            save(name, "", false, secret)
+            anyhow::ensure!(secret.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize);
+            let mut target = target(name);
+            let cred = CREDENTIALW {
+                Type: CRED_TYPE_GENERIC,
+                TargetName: PWSTR(target.as_mut_ptr()),
+                CredentialBlobSize: secret.len() as u32,
+                CredentialBlob: secret.as_ptr().cast_mut(),
+                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                ..Default::default()
+            };
+            Ok(unsafe { CredWriteW(&cred, 0) }?)
         }
 
         fn delete(&self, name: &str) -> Result<()> {

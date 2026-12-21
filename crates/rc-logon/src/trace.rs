@@ -11,9 +11,6 @@ const PATH: &str = r"C:\ProgramData\Remote Control\logon.log";
 const CAP: u64 = 512 * 1024;
 
 pub fn log(line: &str) {
-    if cfg!(test) {
-        return;
-    }
     let path = Path::new(PATH);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);

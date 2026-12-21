@@ -453,27 +453,15 @@ struct SessionEntry {
     power: PowerPrompt,
     #[cfg(windows)]
     viewer: Option<crate::window::ViewerWindowHandle>,
-    #[cfg(windows)]
-    unlock_click: Option<Instant>,
     cancelled: bool,
 }
 
 impl SessionEntry {
     fn update_state(&mut self, next: SessionState) {
         // 窗口启动先回报一次 connecting；已连上后再回到 connecting 才是重连。
-        #[cfg(windows)]
-        if self.state != SessionState::Connecting || !matches!(next, SessionState::Connecting | SessionState::Connected) {
-            self.unlock_click = None;
-        }
         self.state = next;
         self.since = Instant::now();
         if next == SessionState::Connecting { self.route = None; }
-    }
-
-    #[cfg(windows)]
-    fn take_unlock_click(&mut self) -> bool {
-        self.unlock_click.take().is_some_and(|t| t.elapsed() < Duration::from_secs(15))
-            && !self.cancelled && self.state == SessionState::Connected
     }
 
     #[cfg(windows)]
@@ -846,7 +834,6 @@ mod admin_reply_tests {
             child_pid: None,
             #[cfg(windows)] power: PowerPrompt { initial: None, ready: None },
             #[cfg(windows)] viewer: None,
-            #[cfg(windows)] unlock_click: None,
             cancelled: false,
         };
         for (event, expected) in [(Waiting, SessionState::Waiting), (Connected, SessionState::Connected), (Paused, SessionState::Paused)] {
@@ -1214,19 +1201,7 @@ impl Sh {
 
     // 主动刷新和后台轮询都可能先看到删除。离线仍在列表中，空响应不代表撤权。
     fn replace_snapshot(&self, mut cur: std::sync::MutexGuard<'_, Arc<Snap>>, next: Arc<Snap>) {
-        let old = std::mem::replace(&mut *cur, Arc::clone(&next));
-        #[cfg(windows)]
-        let removed: Vec<_> = old.devs.iter().filter(|d| d.listed && !cur.me.is_empty() && cur.me == old.me
-            && !cur.devs.iter().any(|n| n.id == d.id && n.listed)).map(|d| d.id).collect();
-        drop(cur);
-        #[cfg(not(windows))]
-        drop(old);
-        #[cfg(windows)]
-        for peer in removed {
-            if !PREVIEW && crate::viewer_unlock::forget_peer(peer, None).is_err() {
-                self.note(Tone::Warn, crate::i18n::tr("配对已解除，但清除本机解锁记录失败", "Unpaired, but local unlock entries could not be cleared"));
-            }
-        }
+        *cur = next;
     }
     fn snapshot_query(&self) -> String {
         let verb = if self.visible.load(Ordering::SeqCst) { "snapshot" } else { "peek" };
@@ -1504,8 +1479,6 @@ impl Backend {
                     viewer: None,
                     #[cfg(windows)]
                     power: PowerPrompt::default(),
-                    #[cfg(windows)]
-                    unlock_click: None,
                 };
                 let mut s = sh.sessions.lock().unwrap();
                 s.insert(id(1), entry("笔记本", SessionState::Connected));
@@ -1995,26 +1968,16 @@ impl Backend {
 
     /// Opens a session window to `id` (one per device).
     pub fn control(&self, id: EndpointId, name: &str, prompt: Option<PowerAction>) {
-        self.open_control(id, name, prompt, false);
+        self.open_control(id, name, prompt);
     }
 
     // 只有设备卡片上的主动点击有这次意愿；本地 ctl、菜单里的电源请求都不算。
     pub fn control_card(&self, device: &Dev) {
-        self.open_control(device.id, &device.name, None, device.listed && !device.phone && device.ask == Ask::None);
+        self.open_control(device.id, &device.name, None);
     }
 
     #[cfg(windows)]
-    pub(super) fn lobby_lost_focus(&self) {
-        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-        // 大厅把焦点交给刚打开的那一个远控窗口不算离开应用。
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)); }
-        for entry in self.sh.sessions.lock().unwrap().values_mut() {
-            if pid == 0 || entry.child_pid != Some(pid) { entry.unlock_click = None; }
-        }
-    }
-
-    fn open_control(&self, id: EndpointId, name: &str, prompt: Option<PowerAction>, from_card: bool) {
+    fn open_control(&self, id: EndpointId, name: &str, prompt: Option<PowerAction>) {
         if PREVIEW {
             if prompt.is_some() { return self.preview_only(); }
             let Ok(exe) = std::env::current_exe() else { return };
@@ -2029,13 +1992,9 @@ impl Backend {
             }
             return;
         }
-        #[cfg(not(windows))]
-        let _ = from_card;
         let click_at = Instant::now();
         {
             let mut s = self.sh.sessions.lock().unwrap();
-            #[cfg(windows)]
-            for entry in s.values_mut() { entry.unlock_click = None; }
             if let Some(entry) = s.get_mut(&id) {
                 #[cfg(not(windows))]
                 let _ = entry;
@@ -2068,8 +2027,6 @@ impl Backend {
                     viewer: None,
                     #[cfg(windows)]
                     power: PowerPrompt { initial: prompt, ..Default::default() },
-                    #[cfg(windows)]
-                    unlock_click: from_card.then_some(click_at),
                     cancelled: false,
                 },
             );
@@ -2667,13 +2624,6 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
         }
         #[cfg(windows)]
         if word == "power_ready" {
-            let clicked = sh.sessions.lock().unwrap().get_mut(&id).is_some_and(SessionEntry::take_unlock_click);
-            if clicked && sh.visible.load(Ordering::SeqCst)
-                && sh.snap.lock().unwrap().devs.iter().any(|d| d.id == id && d.listed)
-            {
-                // 只走已有的父子匿名管道，不给 CLI 或网络消息增加自动解锁入口。
-                let _ = (&*prompt_pipe).write_all(b"U");
-            }
             sh.power_ready(id, &prompt_pipe);
             continue;
         }
@@ -2894,26 +2844,6 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
-    #[test]
-    fn unlock_click_survives_initial_connecting_only_once() {
-        use SessionState::*;
-        for (states, expected) in [
-            (&[Connecting, Connected][..], true),
-            (&[Waiting, Connected], false),
-            (&[Connected, Paused, Connected], false),
-            (&[Connected, Connecting, Connected], false),
-        ] {
-            let now = Instant::now();
-            let mut entry = SessionEntry {
-                name: String::new(), state: Connecting, since: now, route: None, child_pid: None,
-                power: PowerPrompt::default(), unlock_click: Some(now), viewer: None, cancelled: false,
-            };
-            for &state in states { entry.update_state(state); }
-            assert_eq!(entry.take_unlock_click(), expected, "{states:?}");
-            assert!(!entry.take_unlock_click());
-        }
-    }
     #[cfg(all(windows, not(feature = "preview")))]
     #[test]
     fn lobby_power_prompt_targets_one_session_once_per_ready() {
@@ -2942,7 +2872,6 @@ mod tests {
             route: None, child_pid: None, cancelled: false,
             power: PowerPrompt { initial: Some(Shutdown), ready: None },
             viewer: None,
-            unlock_click: None,
         });
 
         b.sh.power_ready(other, &pipe); // another device: nothing happens
