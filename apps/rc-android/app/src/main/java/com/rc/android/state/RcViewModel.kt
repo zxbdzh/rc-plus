@@ -383,6 +383,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     internal val unlockPower = UnlockPowerController(
         isCurrent = { token -> !cleared && sessionGen.get() == token },
         isForeground = { appInForeground && _ui.value.sessionPhase == SessionPhase.Connected },
+        remembered = { peer -> _devices.value.any { it.id == peer && it.remembered } },
         isEn = { fileStrings.isEn },
         toast = ::showToast,
     )
@@ -1085,6 +1086,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     /** The app left the screen: the picture pauses; after 3 minutes the engine ends the session. */
     fun onBackground() {
         appInForeground = false
+        unlockPower.disarm()
         unlockPower.dismissPower()
         mainHandler.removeCallbacks(launchScan)
         if (_ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
@@ -1183,6 +1185,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun forgetDevice(idHex: String) {
+        val context = appContext ?: return
+        if (!unlockPower.forget(context, idHex)) return
         ioExecutor.execute { RcNative.nativeForgetDevice(idHex) }
     }
 
@@ -1293,6 +1297,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     ) {
         val gen = beginSessionGeneration()
         appContext?.let(unlockPower::configure)
+        unlockPower.arm(gen, device.id)
         clipboardSync?.session(null)
         decoder.resetSession(gen)
         audioPlayer.stopAndRelease()
@@ -1650,6 +1655,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             }
         }
         if (next.relayOnly != prev.relayOnly) {
+            unlockPower.disarm()
             ioExecutor.execute { RcNative.nativeSetRelayOnly(next.relayOnly) }
         }
         if (next.resPreset != prev.resPreset ||
@@ -2223,7 +2229,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val ownRelays = (0 until relayArr.length()).mapNotNull { i ->
             relayArr.optJSONObject(i)?.let { OwnRelay(it.optString("url"), it.optString("host"), it.optBoolean("primary")) }
         }
-        val arr = parsed.optJSONArray("devices") ?: JSONArray()
+        val arr = parsed.optJSONArray("devices") ?: return
         val list = ArrayList<DeviceItem>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -2243,6 +2249,14 @@ class RcViewModel : ViewModel(), NativeCallback {
                     error = o.optString("error"),
                 ),
             )
+        }
+        // 同一个引擎的完整快照保留所有离线设备；对端删除配对后可能直接消失，也可能退成临时设备。
+        if (localId.isNotEmpty() && localId == _ui.value.localDeviceId && list.size == arr.length()) {
+            val retained = list.filter { it.remembered }.mapTo(hashSetOf()) { it.id }
+            val removed = _devices.value.filter { it.remembered && it.id !in retained }
+            if (removed.isNotEmpty()) mainHandler.post {
+                appContext?.let { ctx -> removed.forEach { unlockPower.forget(ctx, it.id) } }
+            }
         }
         _devices.value = list
         _ui.update { st ->
@@ -2313,7 +2327,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         mainHandler.post {
             if (phase != SessionPhase.Connected) releaseVirtualKbm(false)
             if (sessionGen.get() == sessionToken) {
-                if (resetGamepad) unlockPower.reset()
+                if (resetGamepad) unlockPower.reset(connecting = phase == SessionPhase.Connecting)
+                if (phase == SessionPhase.Paused) unlockPower.disarm()
                 clipboardSync?.session(sessionToken.takeIf {
                     phase == SessionPhase.Connected || phase == SessionPhase.Paused
                 })

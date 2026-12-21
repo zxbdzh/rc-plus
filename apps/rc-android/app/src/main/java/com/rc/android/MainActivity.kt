@@ -108,6 +108,7 @@ import com.rc.android.ui.QrScannerScreen
 import com.rc.android.ui.ReleaseNotesOverlay
 import com.rc.android.ui.TextPreviewSheet
 import com.rc.android.ui.UnlockPowerDialogs
+import com.rc.android.ui.UnlockSettingsDialog
 import com.rc.android.update.ReleaseNotesPayload
 import com.rc.android.update.ReleaseNotesStore
 import com.rc.android.ui.RcTheme
@@ -126,46 +127,53 @@ class MainActivity : FragmentActivity() {
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
-    private var unlockAuthentication: UnlockAttempt? = null
+    private var unlockAuthentication: ((Boolean) -> Unit)? = null
     private var unlockBiometricPrompt: BiometricPrompt? = null
     private val unlockCredentialResult = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         val attempt = unlockAuthentication ?: return@registerForActivityResult
         finishUnlockAuthentication(attempt, it.resultCode == RESULT_OK)
     }
 
-    private fun finishUnlockAuthentication(attempt: UnlockAttempt, success: Boolean) {
+    private fun finishUnlockAuthentication(attempt: (Boolean) -> Unit, success: Boolean) {
         if (unlockAuthentication !== attempt) return
         unlockBiometricPrompt = null
         if (!success) {
             unlockAuthentication = null
-            vm.unlockPower.cancel(attempt)
-            vm.showToast(if (resolveRcStrings(vm.ui.value.appLanguage).isEn)
-                "Phone verification incomplete. Retry from Security & Privacy."
-                else "手机验证未完成，可在「安全与隐私」中重新解锁")
+            attempt(false)
             return
         }
         lifecycleScope.launch {
-            // A lock-screen activity can return its result before this Activity resumes.
+            // 系统密码页可能先返回结果，再恢复当前 Activity。
             lifecycle.withResumed {
                 if (unlockAuthentication === attempt) {
                     unlockAuthentication = null
-                    vm.unlockPower.authenticated(attempt)
+                    attempt(true)
                 }
             }
         }
     }
 
-    @Suppress("DEPRECATION") // API 29 cannot combine strong biometrics and device credentials.
     private fun authenticateUnlock(attempt: UnlockAttempt, secret: ByteArray?) {
+        if (!vm.unlockPower.beginAuthentication(attempt, secret)) return
+        verifyOwner { success ->
+            if (success) vm.unlockPower.authenticated(attempt) else {
+                vm.unlockPower.cancel(attempt)
+                vm.showToast(if (resolveRcStrings(vm.ui.value.appLanguage).isEn)
+                    "Phone verification incomplete. Retry from Security & Privacy."
+                    else "手机验证未完成，可在「安全与隐私」中重新解锁")
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION") // API 29 cannot combine strong biometrics and device credentials.
+    private fun verifyOwner(attempt: (Boolean) -> Unit) {
         if (unlockAuthentication != null || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            secret?.fill(0)
-            vm.unlockPower.cancel(attempt)
+            attempt(false)
             return
         }
-        if (!vm.unlockPower.beginAuthentication(attempt, secret)) return
         unlockAuthentication = attempt
         val s = resolveRcStrings(vm.ui.value.appLanguage)
-        val title = if (s.isEn) "Verify to unlock the remote PC" else "验证身份以解锁远程电脑"
+        val title = if (s.isEn) "Verify for Windows unlock" else "验证身份 · Windows 解锁"
         val credentialLabel = if (s.isEn) "Use screen lock" else "使用手机锁屏密码"
         val keyguard = getSystemService(KeyguardManager::class.java)
         fun launchCredential() {
@@ -815,6 +823,7 @@ class MainActivity : FragmentActivity() {
                         onDismiss = { vm.textPreview.value = null },
                     )
 
+                    UnlockSettingsDialog(vm, ::verifyOwner)
                     UnlockPowerDialogs(vm.unlockPower, state.activeDevice?.name.orEmpty(), ::authenticateUnlock)
 
                     // Floating Liquid Glass Toast
@@ -870,7 +879,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
-        unlockAuthentication?.let(vm.unlockPower::cancel)
+        unlockAuthentication?.invoke(false)
         unlockAuthentication = null
         unlockBiometricPrompt?.cancelAuthentication()
         vm.askNotificationPermission = null
@@ -894,6 +903,7 @@ class MainActivity : FragmentActivity() {
     override fun onPause() {
         vm.clipboardFocus(false)
         gameMouse.releaseByUser()
+        vm.unlockPower.disarm()
         super.onPause()
         if (!isChangingConfigurations) {
             vm.onGamepadPause()
@@ -918,6 +928,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) vm.unlockPower.disarm()
         vm.clipboardFocus(hasFocus && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
         if (hasFocus) {
             // Don't acquire from an old (or background-delivered) host hint just by alt-tabbing back.
