@@ -58,6 +58,7 @@ fn logonui_pid() -> Result<u32> {
 pub fn publish(sid: &str, nonce: [u8; 32], secret: &[u8], deadline: Instant) -> Result<Pending> {
     ensure!(active_account()? == sid, "locked console account changed");
     let pid = logonui_pid()?;
+    crate::log!("credential handoff: target LogonUI pid {pid}");
     let ttl = deadline
         .saturating_duration_since(Instant::now())
         .as_millis()

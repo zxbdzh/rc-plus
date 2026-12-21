@@ -163,7 +163,12 @@ impl ICredentialProvider_Impl for Provider_Impl {
                     return;
                 }
                 let mut last = None;
+                let mut beat = 0u32;
                 while !worker_stop.load(Ordering::Acquire) {
+                    beat = beat.wrapping_add(1);
+                    if beat % 300 == 0 {
+                        crate::trace!("notifier alive");
+                    }
                     let nonce = if request_signaled() {
                         Incoming::open().ok().map(|r| r.nonce())
                     } else {
@@ -190,7 +195,9 @@ impl ICredentialProvider_Impl for Provider_Impl {
     }
 
     fn UnAdvise(&self) -> Result<()> {
-        self.stop_notifier()
+        // 不停通知线程：LogonUI 常在枚举后立刻 UnAdvise，停掉它就再也收不到新邀请。
+        crate::trace!("unadvise (notifier kept)");
+        Ok(())
     }
 
     fn GetFieldDescriptorCount(&self) -> Result<u32> {

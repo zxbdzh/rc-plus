@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.6-9
+
+- Windows 远程解锁：LogonUI 解除通知订阅后组件仍继续监听。此前一次 UnAdvise 就让组件永久听不到手机请求，锁屏上连磁贴都不会出现。
+- Windows 远程解锁日志：增加通知线程心跳、UnAdvise 记录，以及本次写入的目标 LogonUI 进程号。
+
 ## 1.3.6-8
 
 - Windows 远程解锁：凭据组件被系统静默跳过时日志里没有任何线索，现在组件会把加载、枚举、提交各步写进 `C:\ProgramData\Remote Control\logon.log`，便于定位「手机一直等、电脑锁屏没反应」。
