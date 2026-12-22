@@ -21,6 +21,8 @@ Choose a file below or open **Assets** on the [latest release](https://github.co
 > [!IMPORTANT]
 > **If you have the upstream service, do not overwrite its EXE or quit from the tray.** End remote sessions, transfers and remote terminals. If you have paired devices, keep at least one online. RC Plus backs up the original installation before switching, then checks the device ID, pairings, relays and settings. If reconnection fails, it attempts to restore the original program. The release EXE includes the sign-in component; you do not need to install `rc_logon.dll` separately.
 
+The Windows service can start even if an existing sign-in component cannot be updated. Remote unlock requires a matching component. See [troubleshooting](docs/guides/rc-plus.en.md#sign-in-component-update-failed).
+
 ## Connect for the first time
 
 1. Open RC Plus on the host PC. On the same local network, select it under **Available PCs** on your phone.

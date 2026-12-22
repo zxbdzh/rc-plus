@@ -1261,7 +1261,8 @@ impl App {
 
         let retired = self.b.retired();
         let other = !retired && self.b.service_other() && !self.update_later;
-        let suggest = !retired && !other && snap.suggest.is_some() && snap.hosting.is_none();
+        // 旧节点或安装前的快照仍可能带有提示，以本机最新服务状态为准。
+        let suggest = !retired && !other && !self.b.service_installed() && snap.suggest.is_some() && snap.hosting.is_none();
         let idle = self.b.busy().is_none();
         dev_reveal(ui, Id::new("card-suggest"), suggest, GAP, |ui| {
             banner(

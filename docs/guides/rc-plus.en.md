@@ -49,6 +49,12 @@ If A controls B, **B decides what A can do**. The Auto-accept switch for B on A 
 - **Waiting for a result** The phone waits up to 15 seconds. Update both ends to distinguish an unavailable sign-in component, no Windows confirmation within 10 seconds, an expired invitation and a missing reply. If the outcome is unknown, check the remote desktop before reconnecting. The phone never resubmits automatically. Only an explicit sign-in rejection removes the saved password.
 - **Shutdown and restart from Android** Open **Fullscreen → More → Security & Privacy** and check the PC name and action before confirming. Windows can still refuse a request after the PC acknowledges receipt. Check the PC's state before retrying.
 
+### Sign-in component update failed
+
+If Windows holds the old component open or denies replacement, the service keeps running and retries every 60 seconds. Remote unlock is unavailable if the component is missing, fails verification or differs from the bundled version. Reconnect after the update succeeds. Do not reinstall repeatedly. Retries never submit a password or change unlock permissions.
+
+If Settings shows **Installed (not running)**, check the service log for startup errors. Downloading a new EXE alone cannot recover an older service stuck in **Start pending**. Schedule maintenance locally to avoid interrupting a remote session.
+
 ## Android: keep the old app and pair again
 
 Export the desired keymap share codes first. Install `remote-control.apk` from RC Plus releases on Android 10+ arm64. The separate `com.rc.android.plus` package neither overwrites the old app nor imports private app data. Configure relays, pair again, import the keymaps and test a connection before deciding whether to keep the old app. Future upgrades require the same RC Plus signing identity.

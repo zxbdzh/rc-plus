@@ -450,6 +450,11 @@ fn add_firewall_rule(exe: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 只有 SCM 明确返回服务不存在才提示安装；启动中、已停止或无权查询都不算未安装。
+pub(crate) fn service_absent() -> bool {
+    matches!(try_service_exe(), Ok(None))
+}
+
 /// Whether the service is installed (Some) and running. Needs no admin.
 pub fn service_running() -> Option<bool> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
@@ -618,11 +623,21 @@ pub fn stop_service_and_wait_exit() -> Result<Option<u32>> {
 pub fn start_service_fresh() -> Result<u32> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let svc = mgr.open_service(SERVICE_NAME, ServiceAccess::START | ServiceAccess::QUERY_STATUS)?;
+    start_and_wait(&svc)
+}
+
+fn startup_pid(status: &windows_service::service::ServiceStatus) -> Result<Option<u32>> {
+    match status.current_state {
+        ServiceState::Stopped => bail!("service stopped during startup: {:?}", status.exit_code),
+        ServiceState::Running => Ok(status.process_id.filter(|pid| *pid != 0)),
+        _ => Ok(None),
+    }
+}
+
+fn start_and_wait(svc: &windows_service::service::Service) -> Result<u32> {
     svc.start::<&str>(&[]).context("start service")?;
     for _ in 0..50 {
-        if svc.query_status()?.current_state == ServiceState::Running
-            && let Some(pid) = service_pid()
-        {
+        if let Some(pid) = startup_pid(&svc.query_status()?)? {
             return Ok(pid);
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -841,7 +856,7 @@ pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>
     }
     let exe = live_exe()?;
     check_install_target(&exe)?;
-    crate::logon_install::register(&exe).context("install the Windows unlock credential provider")?;
+    crate::logon_install::register_for_service(&exe).context("install the Windows unlock credential provider")?;
     let user_key = user_key.map(Path::to_path_buf).unwrap_or_else(net::default_key_path);
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
     let exes = helper_exes();
@@ -885,14 +900,8 @@ pub fn install(allow: &[EndpointId], user_key: Option<&Path>, lobby: Option<u32>
         s
     };
     run("sc.exe", &["sdset", SERVICE_NAME, SERVICE_SDDL])?;
-    svc.start::<&str>(&[]).context("start the service")?;
-    for _ in 0..25 {
-        if svc.query_status()?.current_state == ServiceState::Running {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    println!("  service state: {:?}", svc.query_status()?.current_state);
+    let pid = start_and_wait(&svc)?;
+    println!("  service running (pid {pid})");
     println!("  the service uses this computer's device key, device list and settings ({})", user_key.display());
     println!("device id {id}");
     println!("logs: {}", user_key.parent().unwrap_or(&user_key).display());
@@ -969,6 +978,28 @@ pub fn status() -> Result<()> {
 mod tests {
     use super::{ERROR_BAD_FILE_TYPE, exe_of, live_exe, retired_image, service_key_of, should_self_heal_service_exe, sync_run_entry};
     use std::{io, path::PathBuf};
+
+    #[test]
+    fn startup_requires_running_and_a_valid_pid() {
+        use windows_service::service::{ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType};
+        let mut status = ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: ServiceState::StartPending,
+            controls_accepted: ServiceControlAccept::empty(),
+            exit_code: ServiceExitCode::Win32(0),
+            checkpoint: 0,
+            wait_hint: std::time::Duration::ZERO,
+            process_id: Some(42),
+        };
+        assert_eq!(super::startup_pid(&status).unwrap(), None);
+        status.current_state = ServiceState::Running;
+        assert_eq!(super::startup_pid(&status).unwrap(), Some(42));
+        status.process_id = Some(0);
+        assert_eq!(super::startup_pid(&status).unwrap(), None);
+        status.current_state = ServiceState::Stopped;
+        status.exit_code = ServiceExitCode::ServiceSpecific(1);
+        assert!(super::startup_pid(&status).is_err());
+    }
 
     #[test]
     fn autostart_enable_only_writes_when_required() {

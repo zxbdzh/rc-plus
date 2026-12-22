@@ -273,7 +273,7 @@ impl Node {
         #[cfg(windows)]
         let suggest = (!opts.service
             && !settings.hide_service_tip
-            && crate::install::service_running() != Some(true))
+            && crate::install::service_absent())
             .then(String::new);
         #[cfg(not(windows))]
         let suggest = None;

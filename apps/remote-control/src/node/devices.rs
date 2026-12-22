@@ -464,7 +464,7 @@ impl Node {
             if on
                 && !self.sh.opts.service
                 && !st.settings.hide_service_tip
-                && crate::install::service_running() != Some(true)
+                && crate::install::service_absent()
             {
                 st.suggest = Some(self.sh.shown_name(&st, &id));
             }

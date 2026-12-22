@@ -247,18 +247,9 @@ fn new_locked_file(path: &Path, sa: &SECURITY_ATTRIBUTES) -> Result<File> {
     Ok(file)
 }
 
-fn stage_dll(exe: &Path, dest: &Path) -> Result<()> {
-    // 自用版更新只有一个已验签的 EXE，内嵌同一构建的 DLL，不依赖旁边的旧文件。
-    #[cfg(plus_bundled_logon)]
-    let bytes = {
-        let _ = exe;
-        &include_bytes!(env!("RC_PLUS_LOGON_DLL"))[..]
-    };
-    #[cfg(not(plus_bundled_logon))]
-    let bytes = fs::read(exe.with_file_name(DLL))
-        .context("read rc_logon.dll beside the service executable")?;
+fn verify_build_pin(bytes: &[u8]) -> Result<()> {
     if let Some(pin) = option_env!("RC_LOGON_DLL_SHA256") {
-        let hash = Sha256::digest(&bytes)
+        let hash = Sha256::digest(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
@@ -271,27 +262,56 @@ fn stage_dll(exe: &Path, dest: &Path) -> Result<()> {
             "rc_logon.dll has no build pin: the DLL and service exe share a trust boundary; anyone who can write the exe directory can already replace the SYSTEM service exe"
         );
     }
+    Ok(())
+}
+
+#[cfg(plus_bundled_logon)]
+fn bundled_dll() -> Result<&'static [u8]> {
+    // 内嵌内容不变，每个进程只校验一次构建摘要；磁盘上的组件仍需逐次核对。
+    static VERIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let bytes = include_bytes!(env!("RC_PLUS_LOGON_DLL"));
+    ensure!(*VERIFIED.get_or_init(|| verify_build_pin(bytes).is_ok()), "invalid embedded logon DLL build pin");
+    Ok(bytes)
+}
+
+fn stage_dll(exe: &Path, dest: &Path) -> Result<()> {
+    #[cfg(plus_bundled_logon)]
+    let bytes = {
+        let _ = exe;
+        bundled_dll()?
+    };
+    #[cfg(not(plus_bundled_logon))]
+    let bytes = {
+        let bytes = fs::read(exe.with_file_name(DLL))
+            .context("read rc_logon.dll beside the service executable")?;
+        verify_build_pin(&bytes)?;
+        bytes
+    };
     let logon = dest.parent().unwrap();
     let app = logon.parent().unwrap();
     let _program_files = open_path(app.parent().unwrap(), true)?;
     let sd = locked_descriptor()?;
     let sa = attributes(&sd);
-    let _app = create_locked(app, &sa)?;
-    let _logon = create_locked(logon, &sa)?;
-    let _ = optional(verify_path(dest, false))?;
+    let _app = create_locked(app, &sa).context("verify logon application directory")?;
+    let _logon = create_locked(logon, &sa).context("verify logon component directory")?;
+    if let Some(_verified) = optional(verify_path(dest, false)).context("verify installed logon DLL")? {
+        #[cfg(plus_bundled_logon)]
+        if matches_bundle(dest, bytes)? { return Ok(()); }
+    }
 
     let stage = dest.with_extension("installing");
-    if optional(verify_path(&stage, false))?.is_some() {
-        fs::remove_file(&stage)?;
+    if optional(verify_path(&stage, false)).context("verify staged logon DLL")?.is_some() {
+        fs::remove_file(&stage).context("remove stale staged logon DLL")?;
     }
-    let mut file = new_locked_file(&stage, &sa)?;
+    let mut file = new_locked_file(&stage, &sa).context("create staged logon DLL")?;
     let result = (|| -> Result<()> {
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        verify_locked(HANDLE(file.as_raw_handle()))?;
+        file.write_all(&bytes).context("write staged logon DLL")?;
+        file.sync_all().context("flush staged logon DLL")?;
+        verify_locked(HANDLE(file.as_raw_handle())).context("verify staged logon DLL permissions")?;
         drop(file);
-        fs::rename(&stage, dest)?;
-        verify_path(dest, false)?;
+        fs::rename(&stage, dest).context("replace installed logon DLL")?;
+        verify_path(dest, false).context("verify replaced logon DLL")?;
+        crate::log!("updated the Windows unlock credential provider");
         Ok(())
     })();
     if result.is_err() {
@@ -329,37 +349,74 @@ pub(crate) fn register(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn installed() -> bool {
+fn registered(path: &Path) -> Result<bool> {
     let (provider, clsid) = registration_keys();
-    let Ok(path) = installed_path() else {
-        return false;
+    // 只有不存在才视为未安装；访问失败要让服务稍后重试，不能误判为无需维护。
+    let value = |key: &str, name: &str| {
+        optional(Key::open(HKEY_LOCAL_MACHINE, key).and_then(|k| k.text(name)).map_err(Into::into))
+            .with_context(|| format!("read logon registration {key}"))
     };
-    Key::open(HKEY_LOCAL_MACHINE, &provider)
-        .and_then(|k| k.text(""))
-        .is_ok_and(|v| v == CP_NAME)
-        && Key::open(HKEY_LOCAL_MACHINE, &format!(r"{clsid}\InprocServer32"))
-            .and_then(|k| k.text(""))
-            .is_ok_and(|v| path.to_str() == Some(&v))
-        && verify_path(&path, false).is_ok()
+    let expected = path.to_str().context("non-Unicode Program Files path")?;
+    #[cfg(plus_bundled_logon)]
+    if value(INSTALL_RECORD, "Path")?.as_deref() != Some(expected) {
+        return Ok(false);
+    }
+    Ok(value(&provider, "")?.as_deref() == Some(CP_NAME)
+        && value(&format!(r"{clsid}\InprocServer32"), "")?.as_deref() == Some(expected))
+}
+
+pub(crate) fn installed() -> bool {
+    let Ok(path) = installed_path() else { return false };
+    if !registered(&path).unwrap_or(false) { return false; }
+    let Ok(_verified) = verify_path(&path, false) else { return false };
+    // 服务和桌面助手是不同进程；助手必须自行确认组件可用，不能只看注册表。
+    #[cfg(plus_bundled_logon)]
+    return bundled_dll().and_then(|bytes| matches_bundle(&path, bytes)).unwrap_or(false);
+    #[cfg(not(plus_bundled_logon))]
+    true
+}
+
+pub(crate) fn register_for_service(exe: &Path) -> Result<()> {
+    // 已注册的自用组件由服务刷新；首次安装和主动开启解锁仍走严格的注册校验。
+    #[cfg(plus_bundled_logon)]
+    if registered(&installed_path()?)? { return Ok(()); }
+    register(exe)
+}
+
+#[cfg(any(plus_bundled_logon, test))]
+fn matches_bundle(path: &Path, expected: &[u8]) -> Result<bool> {
+    let bytes = fs::read(path).context("read installed logon DLL")?;
+    Ok(bytes == expected)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unlock_requires_current_readable_component() {
+        use std::{fs, io::Write, os::windows::fs::OpenOptionsExt};
+        #[cfg(plus_bundled_logon)]
+        let expected = super::bundled_dll().unwrap();
+        #[cfg(not(plus_bundled_logon))]
+        let expected = &b"test component"[..];
+        let path = std::env::temp_dir().join(format!("rc-logon-check-{}.bin", std::process::id()));
+        let mut locked = fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&path).unwrap();
+        locked.write_all(expected).unwrap();
+        let err = super::matches_bundle(&path, expected).unwrap_err();
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(32));
+        drop(locked);
+        assert!(super::matches_bundle(&path, expected).unwrap());
+        assert!(!super::matches_bundle(&path, b"old DLL").unwrap());
+        fs::remove_file(&path).unwrap();
+        assert!(super::matches_bundle(&path, expected).is_err());
+    }
 }
 
 #[cfg(plus_bundled_logon)]
 pub(crate) fn refresh_installed() -> Result<()> {
-    // 仅刷新已注册的自用组件；升级不代替用户安装或授权解锁。
-    // installed() 会验证 DLL 存在，文件丢失时它恒为 false，等于永不修复，所以
-    // 这里改看安装记录：记录在、CLSID 仍指向我们的路径，就说明用户装过、只是文件没了。
-    let (_, clsid) = registration_keys();
     let dest = installed_path()?;
-    let ours = Key::open(HKEY_LOCAL_MACHINE, INSTALL_RECORD).is_ok()
-        && Key::open(HKEY_LOCAL_MACHINE, &format!(r"{clsid}\InprocServer32"))
-            .and_then(|k| k.text(""))
-            .is_ok_and(|v| dest.to_str() == Some(&v));
-    if ours {
-        let bytes = fs::read(&dest).unwrap_or_default();
-        if bytes.as_slice() != &include_bytes!(env!("RC_PLUS_LOGON_DLL"))[..] {
-            stage_dll(&std::env::current_exe()?, &dest)?;
-            crate::log!("restored the Windows unlock credential provider");
-        }
+    // 只维护原有注册，不代替用户安装或授权；损坏、缺失的文件仍可在下次重试修复。
+    if registered(&dest)? {
+        stage_dll(&std::env::current_exe()?, &dest)?;
     }
     Ok(())
 }

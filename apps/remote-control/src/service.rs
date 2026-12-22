@@ -168,8 +168,15 @@ pub fn run(key: Option<PathBuf>) -> Result<()> {
 
 fn service_main(_args: Vec<OsString>) {
     let _ = redirect_output("service");
-    if let Err(e) = run_service() {
+    let result = run_service();
+    if let Err(e) = &result {
         log!("service error: {e:#}");
+    }
+    // 注册处理器后，任何提前返回都要结束 START_PENDING，更新器才能安全回滚。
+    if let Some(handle) = STATUS.get()
+        && let Err(e) = handle.set_service_status(stopped_status(result.is_err()))
+    {
+        log!("report service stopped: {e}");
     }
 }
 
@@ -189,9 +196,17 @@ fn status(state: ServiceState, accept: ServiceControlAccept) -> ServiceStatus {
         exit_code: ServiceExitCode::Win32(0),
         checkpoint: u32::from(pending),
         // Stopping takes up to ~8.5 s (500 ms poll, 3 s for the helper, 5 s after a kill).
-        wait_hint: Duration::from_secs(if pending { 10 } else { 5 }),
+        wait_hint: Duration::from_secs(if pending { 10 } else { 0 }),
         process_id: None,
     }
+}
+
+fn stopped_status(failed: bool) -> ServiceStatus {
+    let mut stopped = status(ServiceState::Stopped, ServiceControlAccept::empty());
+    if failed {
+        stopped.exit_code = ServiceExitCode::ServiceSpecific(1);
+    }
+    stopped
 }
 
 /// Said at once on a stop request: a caller like `Restart-Service` that sees
@@ -239,8 +254,6 @@ fn run_service() -> Result<()> {
         | ServiceControlAccept::SHUTDOWN
         | ServiceControlAccept::PRESHUTDOWN
         | ServiceControlAccept::SESSION_CHANGE;
-    #[cfg(all(plus_bundled_logon, win_mac_desktop))]
-    crate::logon_install::refresh_installed().context("refresh installed RC Plus logon component")?;
     handle.set_service_status(status(ServiceState::Running, accept))?;
 
     std::thread::spawn(|| {
@@ -260,7 +273,6 @@ fn run_service() -> Result<()> {
 
     supervise(&stop, &logoff_session);
     log!("service stopping");
-    handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty()))?;
     Ok(())
 }
 
@@ -386,6 +398,19 @@ fn classify_helper_exit(
     }
 }
 
+#[cfg(any(all(plus_bundled_logon, win_mac_desktop), test))]
+fn refresh_logon_if_due(next: &mut Option<Instant>, now: Instant, refresh: impl FnOnce() -> Result<()>) {
+    if !next.is_some_and(|at| now >= at) { return; }
+    // 登录界面可能仍占用旧 DLL。只重试组件更新，不重启服务，也不重放解锁请求。
+    *next = match refresh() {
+        Ok(()) => None,
+        Err(e) => {
+            log!("logon component refresh deferred; retrying in 60s: {e:#}");
+            Some(now + Duration::from_secs(60))
+        }
+    };
+}
+
 /// Keeps a helper running in the active console session until `stop`. A user
 /// switch or a remote desktop session takes the console to another session;
 /// the helper follows it. A helper that keeps dying is restarted more slowly.
@@ -405,6 +430,8 @@ fn supervise(stop: &AtomicU8, logoff_session: &AtomicU32) {
     let mut next_path_heal = Instant::now();
     let mut no_console_ticks = 0u8;
     let mut logoff_wait: Option<(u32, Instant)> = None;
+    #[cfg(all(plus_bundled_logon, win_mac_desktop))]
+    let mut next_logon_refresh = Some(Instant::now());
     while stop.load(Ordering::SeqCst) == RUN {
         sync_service_exe(&mut last_exe, &mut next_path_heal);
         let console = unsafe { WTSGetActiveConsoleSessionId() };
@@ -480,6 +507,8 @@ fn supervise(stop: &AtomicU8, logoff_session: &AtomicU32) {
                 }
             }
         }
+        #[cfg(all(plus_bundled_logon, win_mac_desktop))]
+        refresh_logon_if_due(&mut next_logon_refresh, Instant::now(), crate::logon_install::refresh_installed);
         std::thread::sleep(Duration::from_millis(500));
     }
     if let Some(h) = helper {
@@ -668,6 +697,31 @@ mod tests {
         HelperExitAction, LOGOFF_WAIT_CAP, classify_helper_exit, should_handoff_console, should_wait_logoff_console,
     };
     use crate::goaway;
+
+    #[test]
+    fn startup_failure_reports_stopped_with_error() {
+        use super::{ServiceExitCode, ServiceState, stopped_status};
+        let failed = stopped_status(true);
+        assert_eq!(failed.current_state, ServiceState::Stopped);
+        assert_eq!(failed.exit_code, ServiceExitCode::ServiceSpecific(1));
+        assert!(failed.controls_accepted.is_empty());
+        assert_eq!(failed.checkpoint, 0);
+        assert!(failed.wait_hint.is_zero());
+        assert_eq!(stopped_status(false).exit_code, ServiceExitCode::Win32(0));
+    }
+
+    #[test]
+    fn denied_logon_refresh_retries_only_after_delay_and_stops_on_success() {
+        use super::{Instant, refresh_logon_if_due};
+        let now = Instant::now();
+        let mut next = Some(now);
+        refresh_logon_if_due(&mut next, now, || Err(std::io::Error::from_raw_os_error(5).into()));
+        assert_eq!(next, Some(now + Duration::from_secs(60)));
+        refresh_logon_if_due(&mut next, now + Duration::from_secs(59), || panic!("early retry"));
+        refresh_logon_if_due(&mut next, now + Duration::from_secs(60), || Ok(()));
+        assert!(next.is_none());
+        refresh_logon_if_due(&mut next, now + Duration::from_secs(120), || panic!("unexpected retry"));
+    }
 
     #[test]
     fn console_handoff_debounces_transient_no_console_and_switches_immediately_on_new_session() {

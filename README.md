@@ -21,6 +21,8 @@ RC Plus 是 [Remote Control](https://github.com/Peteroooooooo/remote-control) �
 > [!IMPORTANT]
 > **已有原版服务，不要覆盖原 EXE，也不要从托盘退出。** 结束远控、传输和远程终端。已有配对时，保持至少一台旧设备在线。正式切换会先备份，再核对设备 ID、配对、中转和设置；重连检查失败时会尝试恢复原程序。正式版 EXE 已内嵌登录组件，无需另外安装 `rc_logon.dll`。
 
+已安装的 Windows 登录组件暂时无法更新时，后台服务仍可启动。远程解锁需要组件与当前版本匹配，详见[故障处理](docs/guides/rc-plus.md#登录组件更新失败)。
+
 ## 第一次连接
 
 1. 在被控电脑打开 RC Plus。手机和电脑在同一局域网时，直接从手机的「可用电脑」里选它。
