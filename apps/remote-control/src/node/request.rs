@@ -267,6 +267,23 @@ impl Node {
             "set-hotkeys" => crate::hotkeys::Hotkeys::parse_fields(&f[1..])
                 .map_err(|err| anyhow!(err))
                 .and_then(|keys| self.sh.set_hotkeys(keys)),
+            #[cfg(all(windows, feature = "desktop"))]
+            "set-shared-folder" => (|| -> Result<String> {
+                let path = f.get(1).copied().context("missing shared folder")?;
+                anyhow::ensure!(f.len() == 2 && !path.contains(['\r', '\n', '\0']), "invalid folder");
+                if !path.is_empty() {
+                    crate::term_proc::as_file_user(self.sh.opts.service, |_| crate::files::shared::check_root(path))?;
+                }
+                // 只有本机设置可开启；保存失败不得把未落盘的授权发布给网络线程。
+                let mut st = self.sh.st.lock().unwrap();
+                let mut next = st.settings.clone();
+                next.shared_folder = (!path.is_empty()).then(|| path.to_owned());
+                next.save_node(&store::settings_path(&self.sh.opts.key))?;
+                st.settings = next;
+                drop(st);
+                self.sh.changed();
+                Ok(String::new())
+            })(),
             "set-file-save-dir" => {
                 let path = f.get(1).copied().unwrap_or("");
                 if f.len() > 2 || path.contains(['\r', '\n', '\0'])
@@ -436,6 +453,8 @@ impl Node {
             s.wake_display_on_connect as u8,
             s.privacy_overlay as u8,
         );
+        #[cfg(all(windows, win_mac_desktop))]
+        out.push_str(&format!("shared-folder\t{}\n", s.shared_folder.as_deref().unwrap_or("")));
         #[cfg(all(windows, win_mac_desktop))]
         out.push_str(&format!("remote-power\t{}\n", s.allow_remote_power as u8));
         #[cfg(all(windows, win_mac_desktop))]

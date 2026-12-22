@@ -461,6 +461,8 @@ pub struct Settings {
     /// Windows key and ⌃ is Ctrl. A Mac host always gets ⌘ as ⌘.
     pub cmd_as_ctrl: bool,
     pub file_save_dir: Option<String>,
+    #[cfg(all(windows, feature = "desktop"))]
+    pub shared_folder: Option<String>,
     pub(crate) hotkeys: hotkeys::Hotkeys,
 }
 
@@ -488,6 +490,8 @@ impl Default for Settings {
             ai_admin: true,
             cmd_as_ctrl: false,
             file_save_dir: None,
+            #[cfg(all(windows, feature = "desktop"))]
+            shared_folder: None,
             hotkeys: hotkeys::Hotkeys::default(),
         }
     }
@@ -549,6 +553,10 @@ impl Settings {
                     Some(("fleet_mode", v)) => s.fleet_mode = v.trim() == "1",
                     Some(("ai_admin", v)) => s.ai_admin = v.trim() != "0",
                     Some(("cmd_as_ctrl", v)) => s.cmd_as_ctrl = v.trim() == "1",
+                    #[cfg(all(windows, feature = "desktop"))]
+                    Some(("shared_folder", v)) if !v.contains(['\t', '\r', '\0']) && Path::new(v).is_absolute() => {
+                        s.shared_folder = Some(v.to_owned());
+                    }
                     Some(("file_save_dir", v)) if !v.contains(['\t', '\r', '\0']) && Path::new(v).is_absolute() => {
                         s.file_save_dir = Some(v.to_owned());
                     }
@@ -602,6 +610,11 @@ impl Settings {
             self.ai_admin as u8,
             self.cmd_as_ctrl as u8,
         );
+        #[cfg(all(windows, feature = "desktop"))]
+        if let Some(dir) = &self.shared_folder {
+            anyhow::ensure!(!dir.contains(['\t', '\r', '\n', '\0']), "invalid shared folder");
+            text += &format!("shared_folder={dir}\n");
+        }
         if let Some(dir) = &self.file_save_dir {
             anyhow::ensure!(!dir.contains(['\t', '\r', '\n', '\0']), "invalid file save directory");
             text += &format!("file_save_dir={dir}\n");
@@ -1095,6 +1108,8 @@ mod tests {
             fleet_mode: true,
             ai_admin: false,
             cmd_as_ctrl: true,
+            #[cfg(all(windows, feature = "desktop"))]
+            shared_folder: Some("D:/共享/资料".into()),
             file_save_dir: Some(if cfg!(windows) { "D:/收到的文件/Receipts=2026" } else { "/tmp/收到的文件/Receipts=2026" }.into()),
             hotkeys: hotkeys::Hotkeys::default()
                 .with(hotkeys::Action::Boss, None).unwrap()

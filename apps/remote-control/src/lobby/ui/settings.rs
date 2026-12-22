@@ -486,6 +486,23 @@ impl App {
                             b.act("set-file-save-dir\t");
                         }
                     });
+                #[cfg(windows)]
+                {
+                    let shared = !snap.shared_folder.is_empty();
+                    let description = if shared { snap.shared_folder.as_str() } else {
+                        tr("默认关闭。开启后，“我的设备”可浏览、下载和上传文件", "Off by default. My Devices can browse, download and upload files.")
+                    };
+                    Item::new(Lead::Icon(ic::FOLDER), tr("共享文件夹 · 仅我的设备", "Shared folder · My Devices only"))
+                        .desc(description).right_width(200.0).show(ui, |ui| {
+                            if Btn::new(if shared { tr("更改", "Change") } else { tr("选择并共享", "Choose and share") })
+                                .enabled(self.shared_files.picker.is_none()).show(ui).clicked() {
+                                self.shared_files.picker = Some(card_files::start_picker(ui, true));
+                            }
+                            if shared && Btn::new(tr("关闭共享", "Stop sharing")).look(Look::Ghost).show(ui).clicked() {
+                                b.act("set-shared-folder\t");
+                            }
+                        });
+                }
             });
         }
         if !backend::PREVIEW { self.hotkey_settings(ui); }

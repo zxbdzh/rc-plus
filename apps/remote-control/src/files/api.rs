@@ -23,12 +23,16 @@ pub enum FileCommand {
     Send { peer: EndpointId, sources: Vec<PathBuf> },
     SendText { peer: EndpointId, text: String },
     Refresh { peer: EndpointId },
+    #[cfg(all(windows, feature = "desktop"))]
+    Shared { peer: EndpointId, #[serde(skip)] work: Option<super::shared::Work> },
     Cancel { peer: EndpointId, job: u128 },
 }
 
 impl FileCommand {
     pub(crate) fn peer(&self) -> EndpointId {
         match *self {
+            #[cfg(all(windows, feature = "desktop"))]
+            Self::Shared { peer, .. } => peer,
             Self::Send { peer, .. } | Self::SendText { peer, .. } | Self::Refresh { peer } | Self::Cancel { peer, .. } => peer,
         }
     }

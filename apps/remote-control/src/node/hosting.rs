@@ -314,6 +314,12 @@ impl Node {
         let own = outbound == Ok(FileAccess::Own);
         let online = outbound.is_ok() && live.is_some_and(|p| matches!(p.status, Status::Online { .. }));
         let phone = saved.is_some_and(|d| d.phone) || live.is_some_and(|p| p.phone);
+        #[cfg(windows)]
+        if matches!(cmd, FileCommand::Shared { .. }) {
+            // 本机的“我的设备”是反向授权，最终读写权限必须由对方判定。
+            anyhow::ensure!(!st.settings.host_only && saved.is_some() && online && !phone, "设备不可用");
+            return Ok(None);
+        }
         let outcome = sh.files.action(sh.me, sh.opts.service, cmd, own, online, phone)?;
         if !matches!(cmd, FileCommand::Refresh { .. }) && outcome.is_some() && let Some(p) = live {
             p.wake.notify_one();
@@ -733,12 +739,14 @@ async fn accept_text(_: &Shared, _: &Connection, _: EndpointId, _: String) -> Re
 }
 
 #[derive(Debug, PartialEq)]
-enum FileIntent { Upload, Pending, Text }
+enum FileIntent { Upload, Pending, Text, Shared }
 
 async fn file_device(conn: &Connection) -> Result<(EndpointId, FileIntent)> {
     let proof = net::read_file_identity(conn).await?;
     let (identity, intent) = if let Some(s) = proof.strip_prefix("pending:") {
         (s, FileIntent::Pending)
+    } else if let Some(s) = proof.strip_prefix("shared:") {
+        (s, FileIntent::Shared)
     } else if let Some(s) = proof.strip_prefix("text:") {
         (s, FileIntent::Text)
     } else {
@@ -781,6 +789,36 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         Ok(peer) => peer,
         Err(_) => return reject(conn.remote_id(), net::CLOSE_NOT_MET, "invalid file identity"),
     };
+    if intent == FileIntent::Shared {
+        #[cfg(not(all(windows, feature = "desktop")))]
+        return reject(peer, net::CLOSE_DENIED, "no shared folder");
+        #[cfg(all(windows, feature = "desktop"))]
+        {
+            let (root, _tracked) = {
+                let st = sh.st.lock().unwrap();
+                let Some(root) = st.settings.shared_folder.clone().filter(|_| file_grant(&sh, &st, peer) == Ok(FileAccess::Own)) else {
+                    return reject(peer, net::CLOSE_DENIED, "shared folder unavailable");
+                };
+                if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
+                let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), false, true);
+                sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
+                (root, tracked)
+            };
+            sh.changed();
+            let service = sh.opts.service;
+            let node = sh.clone();
+            let expected = root.clone();
+            let valid = move || {
+                let st = node.st.lock().unwrap();
+                st.settings.shared_folder.as_ref() == Some(&expected) && file_grant(&node, &st, peer) == Ok(FileAccess::Own)
+            };
+            if let Err(e) = crate::files::shared::serve(conn.clone(), service, root, valid).await {
+                log!("shared folder for {}: {e:#}", peer.fmt_short());
+                reject(peer, net::CLOSE_DENIED, "shared folder unavailable");
+            }
+            return;
+        }
+    }
     if intent == FileIntent::Text {
         let _tracked = {
             let _st = match file_access(&sh, peer).await {

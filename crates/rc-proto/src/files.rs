@@ -23,6 +23,9 @@ pub enum Kind {
     Reply = 9,
     Error = 10,
     PutText = 11,
+    ListShared = 12,
+    ReadShared = 13,
+    WriteShared = 14,
 }
 
 impl TryFrom<u8> for Kind {
@@ -41,6 +44,9 @@ impl TryFrom<u8> for Kind {
             9 => Self::Reply,
             10 => Self::Error,
             11 => Self::PutText,
+            12 => Self::ListShared,
+            13 => Self::ReadShared,
+            14 => Self::WriteShared,
             _ => anyhow::bail!("unknown file frame kind {value}"),
         })
     }
@@ -155,6 +161,9 @@ pub enum Request {
     PutInit { id: u128, file: FilePath, len: u64, modified_ms: i64, kind: EntryKind },
     PutText { id: u128, text: String },
     GetInit { id: u128, offset: u64 },
+    ListShared(FilePath),
+    ReadShared(FilePath),
+    WriteShared { file: FilePath, len: u64 },
     Cancel { id: u128 },
 }
 
@@ -163,6 +172,9 @@ impl Request {
         let mut out = BytesMut::new();
         let kind = match self {
             Self::Pending => Kind::Pending,
+            Self::ListShared(path) => { put_path(&mut out, path)?; Kind::ListShared }
+            Self::ReadShared(path) => { put_path(&mut out, path)?; Kind::ReadShared }
+            Self::WriteShared { file, len } => { put_path(&mut out, file)?; out.put_u64(*len); Kind::WriteShared }
             Self::Ack { id } => { out.put_u128(*id); Kind::Ack }
             Self::Decline { id } => { out.put_u128(*id); Kind::Decline }
             Self::PutText { id, text } => {
@@ -197,6 +209,9 @@ impl Request {
         let mut p = frame.payload;
         let request = match frame.kind {
             Kind::Pending => Self::Pending,
+            Kind::ListShared => Self::ListShared(get_path(&mut p)?),
+            Kind::ReadShared => Self::ReadShared(get_path(&mut p)?),
+            Kind::WriteShared => Self::WriteShared { file: get_path(&mut p)?, len: p.try_get_u64()? },
             Kind::Ack => Self::Ack { id: p.try_get_u128()? },
             Kind::Decline => Self::Decline { id: p.try_get_u128()? },
             Kind::PutInit => Self::PutInit {
@@ -257,6 +272,7 @@ pub struct Offer {
 pub enum Reply {
     Pending(Vec<Offer>),
     Incoming(Vec<Offer>),
+    Listing(Vec<Offer>),
     Ready { len: u64, modified_ms: i64, resume_offset: u64 },
     Stored { file: FilePath },
     Done,
@@ -268,8 +284,8 @@ impl Reply {
     pub fn encode(&self) -> Result<Frame> {
         let mut out = BytesMut::new();
         match self {
-            Self::Pending(items) | Self::Incoming(items) => {
-                out.put_u8(if matches!(self, Self::Pending(_)) { 1 } else { 2 });
+            Self::Pending(items) | Self::Incoming(items) | Self::Listing(items) => {
+                out.put_u8(match self { Self::Pending(_) => 1, Self::Incoming(_) => 2, _ => 7 });
                 put_count(&mut out, items.len())?;
                 for offer in items {
                     offer.validate()?;
@@ -311,7 +327,7 @@ impl Reply {
         let reply = match frame.kind {
             Kind::Error => Self::Error { code: p.try_get_u16()?, message: get_text(&mut p)? },
             Kind::Reply => match p.try_get_u8()? {
-                tag @ (1 | 2) => {
+                tag @ (1 | 2 | 7) => {
                     let items = (0..get_count(&mut p)?).map(|_| {
                         let id = p.try_get_u128()?;
                         let name = get_text(&mut p)?;
@@ -320,7 +336,7 @@ impl Reply {
                         offer.validate()?;
                         Ok(offer)
                     }).collect::<Result<_>>()?;
-                    if tag == 1 { Self::Pending(items) } else { Self::Incoming(items) }
+                    match tag { 1 => Self::Pending(items), 2 => Self::Incoming(items), _ => Self::Listing(items) }
                 }
                 3 => {
                     let len = p.try_get_u64()?;
@@ -370,6 +386,18 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_folder_requests_are_relative() {
+        let file = FilePath { relative: "docs/报告.txt".into() };
+        for req in [Request::ListShared(FilePath { relative: String::new() }),
+            Request::ReadShared(file.clone()), Request::WriteShared { file, len: 7 }] {
+            assert_eq!(Request::decode(req.encode().unwrap()).unwrap(), req);
+        }
+        for bad in ["../foo", "x/..", "C:/private", "a//b", "x:y", r"a\b"] {
+            assert!(Request::ReadShared(FilePath { relative: bad.into() }).encode().is_err());
+        }
+    }
 
     #[test]
     fn split_input_and_consecutive_frames() {

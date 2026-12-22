@@ -2229,6 +2229,12 @@ impl App {
             } else {
                 None
             };
+            #[cfg(windows)]
+            if can_term && d.is_windows_plus() && menu_item_enabled(ui, Some(ic::FOLDER), tr("双栏文件管理", "File manager"),
+                None, false, false, online).clicked() {
+                ui.close();
+                self.shared_files.open(d, &self.b);
+            }
             if let Some(choice) = menu_send_tiles(
                 ui,
                 [

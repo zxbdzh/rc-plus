@@ -66,10 +66,27 @@ pub(crate) async fn run<F>(
         let check = policy.clone();
         let result = tokio::task::spawn_blocking(move || (check(&cmd), cmd)).await;
         match result {
+            #[cfg(all(windows, feature = "desktop"))]
+            Ok((Err(e), FileCommand::Shared { work: Some(work), .. })) => { let _ = work.reply.send(Err(e)); }
             Ok((Ok(Some(items)), _)) => {
                 let empty = items.is_empty();
                 let old = std::mem::replace(&mut *client.pending.lock().unwrap(), items);
                 if !empty || !old.is_empty() { client.notify(); }
+            }
+            #[cfg(all(windows, feature = "desktop"))]
+            Ok((Ok(None), FileCommand::Shared { work, .. })) => {
+                // IPC 只判断设备权限，文件路径和结果通道始终留在大厅进程。
+                let Some(work) = work else { continue };
+                let rt = tokio::runtime::Handle::current();
+                tokio::task::spawn_blocking(move || {
+                    let result = rt.block_on(async {
+                        let link = (client.dial)(peer).await?;
+                        ensure!(link.remote_id() == peer && link.alpn() == FILES_ALPN, "wrong file peer");
+                        crate::net::send_file_identity(&link, &format!("shared:{}", link.proof)).await?;
+                        shared::execute(&link, work.action).await
+                    });
+                    let _ = work.reply.send(result);
+                });
             }
             Ok((Ok(None), cmd)) => {
                 if let Err(e) = client.enqueue(cmd) { client.error(e); }
@@ -148,7 +165,7 @@ impl Client {
     }
 }
 
-async fn start(c: &Connection, request: Request) -> Result<(SendStream, RecvStream, Reply)> {
+pub(super) async fn start(c: &Connection, request: Request) -> Result<(SendStream, RecvStream, Reply)> {
     let (mut out, mut input) = timeout(IO_WAIT, c.open_bi()).await??;
     send(&mut out, request.encode()?).await?;
     let response = Reply::decode(read(&mut input).await?)?;

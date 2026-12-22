@@ -328,6 +328,8 @@ impl Host {
                 }
                 FileCommand::Cancel { job, .. } => queue.remove(peer, *job)?,
                 FileCommand::Refresh { .. } => {}
+                #[cfg(windows)]
+                FileCommand::Shared { .. } => bail!("shared files are online only"),
             }
             let items = queue.items.iter().filter(|p| p.peer == peer).map(|p| {
                 let offer = p.offer()?;

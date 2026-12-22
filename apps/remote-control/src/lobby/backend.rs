@@ -52,6 +52,8 @@ pub struct Snap {
     /// Show fleet management & batch deployment UI (enabled via `remote-control set fleet on`).
     pub fleet_mode: bool,
     pub file_save_dir: String,
+    #[cfg(windows)]
+    pub shared_folder: String,
     pub files_active: bool,
     pub files_supported: bool,
     /// Own relays, tried in turn.
@@ -296,6 +298,8 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
             #[cfg(windows)]
             "remote-unlock" => s.allow_remote_unlock = g(1) == "1",
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
+            #[cfg(windows)]
+            "shared-folder" => s.shared_folder = g(1),
             "files-active" => s.files_active = true,
             "files-supported" => s.files_supported = true,
             "hosting" => s.hosting = Some(g(2)),

@@ -47,6 +47,8 @@ mod chrome;
 mod devices;
 mod doctor;
 mod card_files;
+#[cfg(windows)]
+mod shared_files;
 #[cfg(target_os = "macos")]
 #[path = "../../mac/lobby_permissions.rs"]
 mod mac_permissions;
@@ -303,6 +305,8 @@ pub struct App {
     pub(super) theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     pub(super) hosting_active: bool,
     file_picker: Option<(Option<EndpointId>, card_files::PickResult)>,
+    #[cfg(windows)]
+    shared_files: shared_files::State,
     file_jobs: std::collections::HashMap<EndpointId, Vec<TransferSnapshot>>,
     remote_cfg: Option<RemoteConfigModal>,
     pub(super) remote_cfg_generation: u64,
@@ -383,6 +387,8 @@ impl App {
             theme_save_due: None,
             hosting_active: false,
             file_picker: None,
+            #[cfg(windows)]
+            shared_files: Default::default(),
             file_jobs: Default::default(),
             remote_cfg: None,
             remote_cfg_generation: 0,
@@ -720,6 +726,8 @@ impl host::LobbyApp for App {
         self.confirm_dialog(&ctx);
         self.text_send_dialog(&ctx);
         self.remote_config_dialog(&ctx, &snap);
+        #[cfg(windows)]
+        if let Some(err) = self.shared_files.show(&ctx, &self.b) { self.toast(Tone::Err, err); }
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 }
@@ -1038,7 +1046,7 @@ mod tests {
         assert_eq!(unknown, phone);
     }
 
-    fn test_device(phone: bool, status: Status) -> Dev {
+    pub(super) fn test_device(phone: bool, status: Status) -> Dev {
         Dev {
             id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
             listed: true,
