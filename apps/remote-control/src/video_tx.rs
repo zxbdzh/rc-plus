@@ -1195,6 +1195,9 @@ mod tests {
         let t1 = t0 + Duration::from_secs(3);
         s.last_bw_bps = 10_000_000;
         s.ledger.set_path(0, 10_000_000, t1);
+        // 单个数据包排队不能让低带宽估值触发连续降速。
+        s.on_native_bw(100_000, 1_200, 200_000, t1);
+        assert_eq!(s.effective_bps(t1), 8_000_000);
         for step in 1..=10 {
             let now = t1 + Duration::from_millis(step * 100);
             let tx_bps = s.last_bw_bps * 65 / 100;
