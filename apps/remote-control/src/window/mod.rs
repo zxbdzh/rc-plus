@@ -15,7 +15,7 @@ use std::{
     cell::Cell,
     sync::{
         Arc, LazyLock, Mutex, OnceLock, RwLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -111,6 +111,8 @@ pub struct WindowState {
     /// Whether the viewer window currently has input focus (gates gamepad polling).
     pub focused: Arc<AtomicBool>,
     input: bool,
+    // 原始 input 仍控制完整桌面功能；接管不能开启隐私屏、剪贴板、关机等权限。
+    takeover: AtomicU8,
     /// Keyboard and mouse go to the host (until Ctrl+Alt+Shift+Z).
     captured: AtomicBool,
     /// The keyboard hook also takes injected events marked `HOOK_TEST_MARK`, and logs (for tests).
@@ -126,6 +128,7 @@ impl WindowState {
             stream: Mutex::new(stream),
             closed: AtomicBool::new(false),
             focused: Arc::new(AtomicBool::new(input)),
+            takeover: AtomicU8::new(OFF),
             input,
             captured: AtomicBool::new(input),
             hook_test,
@@ -134,6 +137,9 @@ impl WindowState {
         })
     }
 
+    fn keyboard_mouse(&self) -> bool {
+        self.input || self.takeover.load(Ordering::Acquire) == GRANTED
+    }
     // A reconnect must never drain a move while leaving its coordinate-less button behind.
     fn queue_pointer(&self, pos: LastPos, button: Option<Msg>) -> bool {
         let mut last = self.last_pos.lock().unwrap();
@@ -208,6 +214,11 @@ const WM_APP_GAME_MOUSE: u32 = WM_APP + 5;
 const WM_APP_LOCK_KEYS: u32 = WM_APP + 6;
 const WM_APP_PICK_MONITOR: u32 = WM_APP + 7;
 const WM_APP_SESSION_SHORTCUT: u32 = WM_APP + 8;
+const WM_APP_INPUT_CHANGED: u32 = WM_APP + 9;
+const OFF: u8 = 0;
+const WATCH: u8 = 1;
+const PENDING: u8 = 2;
+const GRANTED: u8 = 3;
 
 // Shared registered-message and profile contract with the lobby tray.
 use crate::hotkeys::win as hotkey_win;
@@ -368,6 +379,15 @@ pub fn name() -> String {
     if game_mouse::active() {
         return format!("{base} · {}", game_mouse::how_to_leave());
     }
+    if let Some(s) = STATE.get() && !s.input {
+        use crate::i18n::tr;
+        let label = match s.takeover.load(Ordering::Acquire) {
+            PENDING => tr("等待接管确认", "Waiting for approval"),
+            GRANTED => tr("已接管键鼠", "In control"),
+            _ => tr("仅观看", "View only"),
+        };
+        return format!("{base} · {label}");
+    }
     if detached()
         && let Some(disp) = active_display_label()
     {
@@ -392,11 +412,61 @@ fn show_title(hwnd: HWND) {
     crate::toolbar::refresh();
 }
 
-/// Keyboard and mouse may go to the host (not watching only).
+// 仅原有的完整控制连接可显示桌面管理功能。
 pub fn input() -> bool {
     STATE.get().is_some_and(|s| s.input)
 }
 
+pub fn watch_connected(connected: bool) {
+    let Some(s) = STATE.get().filter(|s| !s.input) else { return };
+    let supported = connected && !detached() && crate::quality::streaming().is_some_and(|(_, v)| v.session_actions);
+    let old = s.takeover.swap(if supported { WATCH } else { OFF }, Ordering::AcqRel);
+    if old == GRANTED {
+        s.captured.store(false, Ordering::Release);
+        unsafe { let _ = PostMessageW(Some(hwnd()), WM_APP_INPUT_CHANGED, WPARAM(0), LPARAM(0)); }
+    }
+    crate::toolbar::refresh();
+}
+
+pub fn takeover_pending() -> Option<bool> {
+    match STATE.get()?.takeover.load(Ordering::Acquire) {
+        WATCH => Some(false),
+        PENDING => Some(true),
+        _ => None,
+    }
+}
+
+pub fn request_input() {
+    let Some(s) = STATE.get() else { return };
+    if s.takeover.compare_exchange(WATCH, PENDING, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
+    if !try_send_ctrl(Msg::RequestInput) { input_decision(false); }
+    show_title(hwnd());
+}
+
+pub fn input_decision(allowed: bool) {
+    let Some(s) = STATE.get() else { return };
+    let next = if allowed { GRANTED } else { WATCH };
+    if s.takeover.compare_exchange(PENDING, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        unsafe { let _ = PostMessageW(Some(hwnd()), WM_APP_INPUT_CHANGED, WPARAM(next as usize), LPARAM(0)); }
+    }
+}
+
+fn apply_input_change(result: u8) {
+    use crate::i18n::tr;
+    let Some(s) = STATE.get().filter(|s| !s.input) else { return };
+    let current = s.takeover.load(Ordering::Acquire);
+    if result == OFF && current != GRANTED {
+        release();
+        set_focused(false);
+    } else if current == result && result == GRANTED {
+        set_focused(unsafe { GetFocus() } == picture());
+        capture();
+        notice::show(tr("已接管键鼠", "In control"), tr("仅本次连接有效", "For this connection only"), Duration::from_secs(3));
+    } else if current == result && result == WATCH {
+        notice::show(tr("接管未获同意", "Control not granted"), tr("仍为仅观看", "Still view only"), Duration::from_secs(3));
+    }
+    show_title(hwnd());
+}
 /// Closes the session window (any thread).
 pub fn close() {
     unsafe {
@@ -413,7 +483,7 @@ fn send(m: Msg) {
         game_mouse::flush();
     }
     if let Some(s) = STATE.get()
-        && s.input
+        && s.keyboard_mouse()
     {
         game_mouse::record_sent(&m);
         let _ = s.ctrl.send(m);

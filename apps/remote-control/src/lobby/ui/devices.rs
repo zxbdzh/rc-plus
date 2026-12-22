@@ -2217,6 +2217,12 @@ impl App {
     pub(super) fn row_menu(&mut self, ui: &mut egui::Ui, d: &Dev, _session: Option<SessionState>) {
         let online = matches!(d.status, Status::Online { .. });
         let can_term = !self.host_only && !d.phone;
+        #[cfg(windows)]
+        if can_term && d.is_windows_plus() && menu_item_enabled(ui, Some(ic::DESKTOP), tr("仅观看", "View only"),
+            None, false, false, online && _session.is_none() && d.ask == Ask::None).clicked() {
+            ui.close();
+            self.b.watch(d.id, &d.name);
+        }
         if self.b.file_transfer().is_some() {
             let can_send = d.send_online().is_some();
             let can_file = self.file_picker.is_none() && can_send;

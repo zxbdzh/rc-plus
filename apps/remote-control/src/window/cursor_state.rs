@@ -416,7 +416,7 @@ pub(super) fn refresh_cursor(hwnd: HWND) {
 pub(super) fn set_cursor(lparam: LPARAM) -> bool {
     // Inactive or released input means the pointer is the local one again; watching
     // only (no input) still shows the host's cursor.
-    let local = STATE.get().is_some_and(|s| s.input) && !active();
+    let local = STATE.get().is_some_and(|s| s.keyboard_mouse()) && !active();
     if (lparam.0 & 0xffff) as u32 != HTCLIENT
         || local
         || crate::toolbar::has_modal_popup()

@@ -233,7 +233,7 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
             if !releasing_capture() {
                 game_mouse::stop("capture changed");
             }
-            if !releasing_capture() && STATE.get().is_some_and(|s| s.input) {
+            if !releasing_capture() && STATE.get().is_some_and(|s| s.keyboard_mouse()) {
                 send(Msg::ReleaseAll);
                 clear_router();
                 bump_gamepad_resync();
@@ -399,6 +399,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             // Keys go to the picture.
             let _ = SetFocus(Some(picture()));
         },
+        super::WM_APP_INPUT_CHANGED => super::apply_input_change(wparam.0 as u8),
         WM_APP_GAME_MOUSE => match wparam.0 {
             1 => game_mouse::start_manual(true),
             2 | 3 => game_mouse::apply_hint(lparam.0 as u32, wparam.0 == 2),

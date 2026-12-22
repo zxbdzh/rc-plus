@@ -474,6 +474,7 @@ fn more_menu_shows_unlock_only_when_connection_has_an_available_offer() {
         look.unlock_available = available;
         let hits = paint_hits(&more_menu_layout(&|v| v, &st, &look, &PAL_DARK), &st);
         assert_eq!(hits.iter().any(|(action, _)| *action == MonAction::MoreUnlock), input && available);
+        assert_eq!(hits.iter().any(|(action, _)| *action == MonAction::MoreTerminal), input);
     }
 }
 

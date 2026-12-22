@@ -1410,8 +1410,17 @@ impl Backend {
 
     /// Opens a session window to `id` (one per device).
     pub fn control(&self, id: EndpointId, name: &str, prompt: Option<PowerAction>) {
+        self.open_desktop(id, name, prompt, false);
+    }
+
+    #[cfg(windows)]
+    pub fn watch(&self, id: EndpointId, name: &str) {
+        self.open_desktop(id, name, None, true);
+    }
+
+    fn open_desktop(&self, id: EndpointId, name: &str, prompt: Option<PowerAction>, view_only: bool) {
         if PREVIEW {
-            if prompt.is_some() { return self.preview_only(); }
+            if view_only || prompt.is_some() { return self.preview_only(); }
             let Ok(exe) = std::env::current_exe() else { return };
             let mut cmd = std::process::Command::new(exe);
             cmd.arg("preview-view").arg("--name").arg(name);
@@ -1465,7 +1474,7 @@ impl Backend {
         let sh = self.sh.clone();
         let name = name.to_string();
         let r = std::thread::Builder::new().name("session".into()).spawn(move || {
-            if let Err(e) = session(&sh, id, &name, click_at) {
+            if let Err(e) = session(&sh, id, &name, click_at, view_only) {
                 let msg = if crate::i18n::is_en() {
                     format!("Could not control \"{name}\": {e:#}")
                 } else {
@@ -1903,7 +1912,7 @@ fn cached_hevc_hint(caps: Option<&u8>, extra: &[String]) -> Option<u8> {
 
 /// Runs `view` with a session key of its own and the node's proof for it,
 /// following its `@status` lines. Errors are what the user is told.
-fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
+fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant, view_only: bool) -> Result<()> {
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     let dial = sh.request(&format!("dial\t{id}"))?;
@@ -1934,6 +1943,9 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
         args.extend(["--hevc-caps".into(), caps.to_string()]);
     }
     args.extend(sh.view_args.iter().cloned());
+    if view_only && !args.iter().any(|a| a == "--view-only") {
+        args.push("--view-only".into());
+    }
     let log_path = sh.key.with_file_name(format!("session-{}.log", id.fmt_short()));
     log!("lobby: session to {name}: {}", args.join(" "));
     if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) {

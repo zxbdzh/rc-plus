@@ -405,6 +405,7 @@ pub(super) enum MonAction {
     ToggleAutoPrivacy,
     ToggleLockOnDisconnect,
     ToggleRememberVdisplays,
+    RequestInput,
     MoreGameMouse,
     MoreSendSas,
     MorePower(crate::view::power::PowerAction),

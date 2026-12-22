@@ -57,6 +57,9 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
                 main.into()
             }
         }
+        Part::More if !look.input => return Some(if window::takeover_pending().is_some() {
+            tr("更多：接管键鼠、指南", "More: take control, guide").into()
+        } else { tr("更多：使用指南", "More: user guide").into() }),
         Part::More => {
             if window::detached() {
                 tr("更多：Ctrl+Alt+Del、终端、指南", "More: Ctrl+Alt+Del, terminal, guide").into()
@@ -146,7 +149,7 @@ fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, e
     }
     // A new window can freely switch displays on its own, while session-wide
     // audio stays on the main window so audio is never duplicated.
-    let icons: &[Part] = if window::detached() {
+    let icons: &[Part] = if window::detached() || !look.input {
         &[Part::Monitor, Part::Quality, Part::More, Part::Full]
     } else {
         &[Part::Monitor, Part::Quality, Part::Audio, Part::More, Part::Full]

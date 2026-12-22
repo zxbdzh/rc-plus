@@ -1287,21 +1287,19 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
             game_mouse.as_deref(),
             MonAction::MoreGameMouse,
         ));
-    }
-    if look.input {
         items.push((
             ActionIconKind::SendSas,
             tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
             sas.as_deref(),
             MonAction::MoreSendSas,
         ));
+        items.push((
+            ActionIconKind::Terminal,
+            tr("打开远程终端", "Open remote terminal"),
+            Some("PowerShell"),
+            MonAction::MoreTerminal,
+        ));
     }
-    items.push((
-        ActionIconKind::Terminal,
-        tr("打开远程终端", "Open remote terminal"),
-        Some("PowerShell"),
-        MonAction::MoreTerminal,
-    ));
     items.push((
         ActionIconKind::Guide,
         tr("使用指南", "User guide"),
@@ -1489,6 +1487,15 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
     }
 
     let rh = px(34);
+    if let Some(pending) = window::takeover_pending() {
+        let label = if pending { tr("等待对方同意…", "Waiting for approval…") } else { tr("接管键鼠", "Take control") };
+        elems.push(MonElem::Button {
+            r: rect(pad, y, w - pad, y + rh), radius: px(8), text: label.into(),
+            action: MonAction::RequestInput, style: BtnStyle::Primary, active: false,
+            disabled: pending, font: MonFont::Regular,
+        });
+        y += rh;
+    }
     for (icon_kind, title, hint, action) in items {
         elems.push(MonElem::Button {
             r: rect(pad, y, w - pad, y + rh),

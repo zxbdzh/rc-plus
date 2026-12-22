@@ -1128,7 +1128,8 @@ mod tests {
                 let egui::Shape::Text(t) = &s.shape else { return None };
                 Some((t.galley.text(), t.visual_bounding_rect(), s.clip_rect))
             }).collect();
-            for label in [tr("文件", "Files"), tr("远程升级", "Remote Update"), tr("关机", "Shut down"),
+            for label in [tr("仅观看", "View only"), tr("双栏文件管理", "File manager"),
+                tr("文件", "Files"), tr("远程升级", "Remote Update"), tr("关机", "Shut down"),
                 tr("重启", "Restart"), tr("连入后确认", "After connecting"), tr("删除", "Remove")] {
                 assert!(labels.iter().any(|(s, rect, clip)| *s == label && screen.intersect(*clip).contains_rect(*rect)),
                     "{button:?}: {label} missing or clipped: {labels:?}");

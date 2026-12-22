@@ -217,6 +217,8 @@ impl PauseStatus {
         let mut reader = self.reader.lock().unwrap();
         *reader += 1;
         self.on.store(false, Ordering::SeqCst);
+        #[cfg(windows)]
+        window::watch_connected(false);
         emit("connecting");
     }
 

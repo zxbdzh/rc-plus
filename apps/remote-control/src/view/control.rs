@@ -83,6 +83,12 @@ pub(super) fn spawn_ctrl_read(
                 window::invalidate_absolute_position();
             }
             match m {
+                #[cfg(windows)]
+                Msg::InputDecision { allowed } if !input => {
+                    // 旧流即使在 abort 后又读完一帧，也不能批准新连接的请求。
+                    let current = sh.paused.reader.lock().unwrap();
+                    if *current == reader { window::input_decision(allowed); }
+                }
                 Msg::LockKeysReady => ack.store(true, Ordering::Release),
                 Msg::Info { width, height, encoder, streaming: s } => {
                     power.info(input && s.power_supported, &mut power_caps_sent);
@@ -335,7 +341,7 @@ pub(super) fn drain_stale_inputs_for_reconnect(
 ) {
     kept.clear();
     while let Ok(item) = ctrl_rx.try_recv() {
-        if item.tick_ms.is_none() && !is_input_msg(&item.msg) {
+        if item.tick_ms.is_none() && !is_input_msg(&item.msg) && !matches!(item.msg, Msg::RequestInput) {
             kept.push(item);
         }
     }
@@ -518,6 +524,7 @@ mod tests {
         ctrl.send(Msg::RequestKeyframe).unwrap();
         ctrl.send(Msg::Wheel { delta: 120, horizontal: false }).unwrap();
         ctrl.send(Msg::ReleaseAll).unwrap();
+        ctrl.send(Msg::RequestInput).unwrap();
 
         let mut kept = Vec::new();
         drain_stale_inputs_for_reconnect(&mut rx, &mut kept);

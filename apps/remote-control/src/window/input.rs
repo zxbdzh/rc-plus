@@ -147,7 +147,7 @@ pub fn disconnect() {
 }
 
 pub fn captured() -> bool {
-    STATE.get().is_some_and(|s| s.input && s.captured.load(Ordering::Relaxed))
+    STATE.get().is_some_and(|s| s.keyboard_mouse() && s.captured.load(Ordering::Relaxed))
 }
 
 pub(super) fn active() -> bool {
@@ -276,7 +276,7 @@ pub fn gamepad_focus_state(self_focused: &AtomicBool) -> (bool, bool, u64) {
 
 pub(super) fn set_focused(on: bool) {
     if let Some(s) = STATE.get() {
-        s.focused.store(on && s.input, Ordering::Release);
+        s.focused.store(on && s.keyboard_mouse(), Ordering::Release);
     }
 }
 
@@ -310,7 +310,7 @@ pub(super) fn deactivate() {
     remove_hook();
     release_mouse_capture();
     if let Some(s) = STATE.get()
-        && s.input
+        && s.keyboard_mouse()
     {
         s.captured.store(true, Ordering::Relaxed);
     }
@@ -547,7 +547,7 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         return;
     }
     let was_captured = captured();
-    if pressed && STATE.get().is_some_and(|s| s.input) {
+    if pressed && STATE.get().is_some_and(|s| s.keyboard_mouse()) {
         // Deactivation restores ordinary capture on Alt+Tab, not the game capture.
         if !was_captured { capture(); }
         let restarted = game_mouse::rearm_on_click();

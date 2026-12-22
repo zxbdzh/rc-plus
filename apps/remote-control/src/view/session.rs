@@ -166,6 +166,8 @@ pub(super) fn run_connected(
             }
         }
     });
+    #[cfg(windows)]
+    let watch_only = a.view_only;
     let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Option<(SendStream, bool, mpsc::UnboundedReceiver<Msg>, mpsc::UnboundedReceiver<Msg>)>>();
     rt.spawn(async move {
         // Coalesce high-polling-rate mouse moves (e.g. 500–1000 Hz gaming mice)
@@ -213,6 +215,8 @@ pub(super) fn run_connected(
                         power_rx = Some(new_power_rx);
                         unlock_rx = Some(new_unlock_rx);
                         window::enable_lock_keys(lock_keys);
+                        #[cfg(windows)]
+                        if watch_only { window::watch_connected(true); }
                     }
                     Some(None) => {
                         window::enable_lock_keys(false);
@@ -434,7 +438,7 @@ pub(super) fn run_connected(
             sh.waiting.store(false, Ordering::SeqCst);
             window::set_privacy_screen(false, String::new(), true);
             let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
-            let clip = if !primary { None } else {
+            let clip = if !primary || a.view_only { None } else {
                 let _rt = rt.enter();
                 match ClipSync::start_clip(&conn, plain_tx.clone(), false, false) {
                     Ok(c) => Some(c),
@@ -579,6 +583,8 @@ pub(super) fn run_connected(
     #[cfg(windows)]
     window::set_inject_loop_guard(crate::keys::inject_tag(&id, route.ep.id().as_bytes()));
     let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((sw, sh_)))?;
+    #[cfg(windows)]
+    if a.view_only { window::watch_connected(true); }
     #[cfg(windows)]
     let hwnd_raw = hwnd.0 as isize;
     #[cfg(windows)]
@@ -892,7 +898,7 @@ pub(super) fn run_connected(
                     sh.waiting.store(false, Ordering::SeqCst);
                     window::set_privacy_screen(false, String::new(), true);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
-                    let new_clip = if !primary { None } else { match ClipSync::start_clip(&new_conn, plain_tx.clone(), false, false) {
+                    let new_clip = if !primary || view_only { None } else { match ClipSync::start_clip(&new_conn, plain_tx.clone(), false, false) {
                         Ok(c) => Some(c),
                         Err(e) => {
                             log!("clipboard sharing off: {e:#}");

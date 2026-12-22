@@ -741,6 +741,10 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             st.mon_hover = None;
             st.mon_pressed = None;
         }
+        MonAction::RequestInput => {
+            st.more_menu = false;
+            window::request_input();
+        }
         MonAction::MoreGameMouse => {
             st.more_menu = false;
             st.more_guide = false;
