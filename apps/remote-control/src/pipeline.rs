@@ -106,6 +106,8 @@ pub struct PipeShared {
     pub viewer_away: AtomicBool,
     /// Optional single-window exclusive capture HWND (`0` = stream full monitor).
     pub target_window: AtomicU64,
+    /// 会话级投送约束不可随显示器或隐私模式切换清空。
+    pub(crate) projection: Option<crate::proto::WindowTarget>,
     pub target_window_changed: AtomicBool,
     /// Session start timestamp + last controller pointer-injection timestamp (ms since epoch),
     /// so `cursor::watch` can distinguish host-local mouse motion from controller-driven moves.
@@ -136,6 +138,7 @@ impl Default for PipeShared {
             throttle_fps: AtomicU8::new(0),
             viewer_away: AtomicBool::new(false),
             target_window: AtomicU64::new(0),
+            projection: None,
             target_window_changed: AtomicBool::new(false),
             session_epoch: Instant::now(),
             last_inject_ms: AtomicU64::new(0),
@@ -1001,6 +1004,11 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             display_wake_attempts = 0;
             continue;
         };
+        if sh.projection.is_some() {
+            log!("window capture stopped: {e:#}");
+            result = Err(CaptureFailed(crate::i18n::tr("窗口已关闭、最小化或不可采集", "Window closed, minimized or unavailable")).into());
+            break;
+        }
         if e.is::<OverlayPrivacyBroken>() {
             result = Err(e);
             break;
@@ -1144,6 +1152,12 @@ fn allow_dxgi_fp16(
     users_desktop && suppressed != Some(current_key)
 }
 
+fn projection_guard(target: &crate::proto::WindowTarget, hwnd: u64, user: bool, restricted: bool) -> Result<()> {
+    if !user || restricted || hwnd == 0 || target.hwnd != hwnd {
+        return Err(CaptureFailed("Window capture target unavailable").into());
+    }
+    Ok(())
+}
 fn capture_backend(retry: Option<Backend>, users_desktop: bool, warp: bool, exact: bool) -> Backend {
     if let Some(b) = retry { return b; }
     if warp && !exact { Backend::Gdi }
@@ -1658,13 +1672,10 @@ fn run_once(
     sh.no_display.store(false, Ordering::Relaxed);
     *sh.display.lock().unwrap() = rect;
     let _ = info.send(snapshot);
-    let mut backend = if !exact && target_hwnd != 0 && users_desktop {
-        if !crate::winlist::is_window_capturable(target_hwnd) {
-            if recovery.restricted { return Err(CaptureFailed("Window no longer accessible").into()); }
-            sh.target_window.store(0, Ordering::Release);
-            recovery.retry = None;
-            return Ok(());
-        }
+    let mut backend = if let Some(target) = &sh.projection {
+        // 必须先判定专属会话，不能因锁屏、隐私屏或目标被清空而进入整屏后备分支。
+        projection_guard(target, target_hwnd, users_desktop && crate::desktop::user_desktop_shown(), exact || overlay_on)?;
+        if !crate::winlist::matches_projection(target) { return Err(CaptureFailed("Window unavailable").into()); }
         Backend::Window
     } else {
         capture_backend(recovery.retry, users_desktop, gpu.is_warp, exact || recovery.restricted || overlay_on)
@@ -1749,6 +1760,9 @@ fn run_once(
             None => return Err(e),
         }
     };
+    if let Some(target) = &sh.projection && !crate::winlist::matches_projection(target) {
+        return Err(CaptureFailed("Window changed while opening").into());
+    }
     if backend == Backend::Window
         && let Some(wr) = crate::winlist::window_rect_matching_size(target_hwnd, cap.width, cap.height) {
         *sh.display.lock().unwrap() = wr;
@@ -2036,11 +2050,10 @@ fn stream(
                 }
             }
             let target_hwnd = sh.target_window.load(Ordering::Acquire);
-            if target_hwnd != 0 {
+            if let Some(target) = &sh.projection {
+                projection_guard(target, target_hwnd, crate::desktop::user_desktop_shown(), overlay_active(sh))?;
                 if !crate::winlist::is_window_capturable(target_hwnd) {
-                    log!("single-window 0x{target_hwnd:x} closed or minimized; returning to full display");
-                    sh.target_window.store(0, Ordering::Release);
-                    return Ok(Next::Capture);
+                    return Err(CaptureFailed("Window closed or minimized").into());
                 }
                 if let Some(wr) = crate::winlist::window_rect_matching_size(target_hwnd, cap.width, cap.height) {
                     *sh.display.lock().unwrap() = wr;
@@ -2522,6 +2535,15 @@ fn should_change(current: u32, wanted: u32, since_last: Duration, expensive: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_guard_rejects_desktop_fallback() {
+        let target = crate::proto::WindowTarget { hwnd: 42, app_key: "editor".into() };
+        assert!(projection_guard(&target, 42, true, false).is_ok());
+        for (hwnd, user, private) in [(0, true, false), (43, true, false), (42, false, false), (42, true, true)] {
+            assert!(projection_guard(&target, hwnd, user, private).is_err());
+        }
+    }
 
     #[test]
     fn first_frame_nudge_is_only_for_interactive_dxgi() {

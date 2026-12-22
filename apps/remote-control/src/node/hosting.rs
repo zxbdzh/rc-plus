@@ -124,6 +124,11 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             return;
         }
     };
+    #[cfg(not(windows))]
+    if hello.0.vdisplay.window.is_some() {
+        conn.close(net::CLOSE_NOT_MET.into(), b"window capture not supported");
+        return;
+    }
     let device = match ident::identify(remote, &hello.1) {
         Ok(d) => d,
         Err(e) => {
@@ -135,6 +140,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     let allow_preempt = manual_primary_request(&hello.0);
     let (name, auto_accept, token, new_slot) = match admit_inner(
         &sh, device, &conn, &mut send, &Msg::Waiting.encode(), Access::Desktop, allow_preempt,
+        hello.0.vdisplay.read_only,
     ).await {
         Ok(a) => a,
         Err(code) => {
@@ -215,8 +221,12 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
                     && Store::load(&store::devices_path(&sh.opts.key)).is_ok_and(|disk| {
                         disk.get(&device).is_some_and(|d| d.auto_accept)
                     });
-                let enabled = Settings::load(&store::settings_path(&sh.opts.key)).allow_remote_power;
-                host::PowerGrant { enabled, my_device, same_peer }
+                let settings = Settings::load(&store::settings_path(&sh.opts.key));
+                host::SessionGrant {
+                    power_enabled: settings.allow_remote_power, my_device, same_peer,
+                    #[cfg(windows)]
+                    lock_control: settings.lock_control && st.settings.lock_control,
+                }
             }
         }),
         floor,
@@ -1176,7 +1186,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     };
     let access = Access::terminal(open.what);
     let (name, _, token, _) =
-        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access, false).await {
+        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access, false, false).await {
             Ok(a) => a,
             Err(code) => {
                 log!("refused a terminal request from {} (close code {code})", device.fmt_short());
@@ -1259,7 +1269,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                             // saved permissions and lock policy for every new stream.
                             let (name, _, token, _) = match admit_inner(
                                 &sh, device, &conn, &mut s2, &term::frame(term::WAITING, &[]),
-                                Access::terminal(open2.what), false,
+                                Access::terminal(open2.what), false, false,
                             ).await {
                                 Ok(a) => a,
                                 Err(code) => {
@@ -1365,6 +1375,7 @@ async fn admit_inner(
     waiting: &[u8],
     access: Access,
     allow_preempt: bool,
+    _view_only: bool,
 ) -> Result<(String, bool, HostingToken, bool), u32> {
     #[cfg(win_mac_desktop)]
     let prompt;
@@ -1490,6 +1501,9 @@ async fn admit_inner(
             }
             st.asking = Some(name.clone());
             let visibility = (kind == Kind::New { via_code: false }).then(|| sh.lan_visibility.subscribe());
+            // 保留原来的局域网可见性检查，只改变弹窗说明的授权范围。
+            #[cfg(windows)]
+            let kind = if _view_only { Kind::ViewOnly } else { kind };
             prompt = (kind, name, visibility);
         }
     }

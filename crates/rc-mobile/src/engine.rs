@@ -614,6 +614,11 @@ fn other_desktop(desktop: Option<Desktop>, id: EndpointId) -> bool {
 
 // Observe the desktop connection itself, not its independent lobby/meet connection.
 // Keep platform callbacks intact, including optional audio, input and clipboard events.
+pub enum DesktopMode {
+    Control,
+    Watch,
+    Window(rc_proto::proto::WindowTarget),
+}
 struct DesktopCallback {
     ui: Arc<dyn Callback>,
     activity: watch::Sender<Option<Desktop>>,
@@ -644,6 +649,7 @@ macro_rules! forward_ui {
 }
 
 impl Callback for DesktopCallback {
+    fn supports_hevc444(&self) -> bool { self.ui.supports_hevc444() }
     fn on_session_state(&self, token: u64, state: &str, message: &str) {
         self.update(|s| {
             s.active = matches!(state, "connected" | "paused");
@@ -715,6 +721,9 @@ impl Callback for DesktopCallback {
         on_cursor_pos(session_token: u64, visible: bool, x: i32, y: i32);
         on_relative_mouse(session_token: u64, active: bool);
         on_touch_capability(token: u64, supported: bool);
+        on_chroma(token: u64, available: bool, active: bool);
+        on_session_actions(token: u64, supported: bool);
+        on_input_decision(token: u64, allowed: bool);
         on_host_mac(token: u64, mac: bool);
         on_vdriver_status(session_token: u64, status: i32, error: &str);
         on_vdisplay_error(session_token: u64, message: &str);
@@ -1374,6 +1383,16 @@ impl Engine {
         session_token: u64,
         display_override: Option<String>,
     ) -> Result<()> {
+        self.connect_desktop(id_hex, fit_w, fit_h, fps, relay_only, screen_w, screen_h, screen_hz,
+            watch_windows, session_token, display_override, DesktopMode::Control)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_desktop(
+        &self, id_hex: &str, fit_w: u16, fit_h: u16, fps: u8, relay_only: bool,
+        screen_w: u16, screen_h: u16, screen_hz: u16, watch_windows: u8,
+        session_token: u64, display_override: Option<String>, mode: DesktopMode,
+    ) -> Result<()> {
         let target: EndpointId = id_hex
             .trim()
             .parse()
@@ -1454,6 +1473,7 @@ impl Engine {
         let target_active = target_str;
         let inner_mon = self.inner.clone();
         let inner_vd_err = self.inner.clone();
+        let read_only = !matches!(mode, DesktopMode::Control);
         let vdisplay = VdisplayHook {
             save_monitor_dpi: Arc::new(move |id, dpi| {
                 {
@@ -1494,6 +1514,11 @@ impl Engine {
                 }
             }),
             build_hello: Arc::new(move || {
+                if read_only {
+                    // 观看或投送不恢复虚拟屏、隐私模式；重拨仍带原始窗口约束。
+                    let window = match &mode { DesktopMode::Window(w) => Some(w.clone()), _ => None };
+                    return VdisplayHello { read_only: true, window, ..Default::default() };
+                }
                 let pref = current_vdisplay_pref(&inner_hello, &inner_hello.store.lock().unwrap(), &target_hello);
                 let auto_mode = if !pref.has_auto {
                     0
@@ -1515,6 +1540,7 @@ impl Engine {
                     read_only: false,
                     auto_privacy: pref.auto_privacy,
                     rejoin: false,
+                    window: None,
                 }
             }),
             on_active_display_id: Arc::new(move |disp_id| {
@@ -1670,8 +1696,7 @@ impl Engine {
             Arc::new(DesktopCallback {
                 ui: self.inner.cb.clone(), activity: self.inner.desktop.clone(), generation,
                 inner: Arc::downgrade(&self.inner),
-                // Mobile desktop connections request a writable session (VdisplayHello).
-                viewer_caps: *self.inner.viewer_caps.lock().unwrap(),
+                viewer_caps: if read_only { (false, false) } else { *self.inner.viewer_caps.lock().unwrap() },
             }),
             watch_windows,
             session_token,
@@ -2059,6 +2084,9 @@ impl Engine {
         }
     }
 
+    pub fn request_input(&self, token: u64) {
+        self.inner.with_session(token, |s| s.send(Msg::RequestInput));
+    }
     pub fn focus_window(&self, hwnd: u64) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::FocusWindow { hwnd });

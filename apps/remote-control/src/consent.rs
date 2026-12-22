@@ -45,6 +45,8 @@ pub enum Kind {
     /// Not in the device list: met with a connection code, or on the LAN.
     New { via_code: bool },
     Trusted,
+    ViewOnly,
+    TakeInput,
     /// Headless / closed-lobby request to remember each other (`meet::EVENT_ASK`).
     Remember,
     Files,
@@ -651,6 +653,10 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
         (Kind::Remember, false) => format!("{} 请求互相记住本机", p.name),
         (Kind::Text, true) => format!("{} wants to send text · {}s", p.name, p.left_s),
         (Kind::Text, false) => format!("{} 想发送文字 · {} 秒后自动拒绝", p.name, p.left_s),
+        (Kind::ViewOnly, true) => format!("{} wants to view this PC", p.name),
+        (Kind::ViewOnly, false) => format!("{} 请求仅观看本机画面", p.name),
+        (Kind::TakeInput, true) => format!("{} wants keyboard and mouse control", p.name),
+        (Kind::TakeInput, false) => format!("{} 申请接管键鼠", p.name),
         (Kind::Files, true) => format!("{} wants to send files", p.name),
         (Kind::Files, false) => format!("{} 想给本机发送文件", p.name),
         (_, true) => format!("{} wants to control this PC", p.name),
@@ -659,6 +665,8 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
     // 20 from the top; lines 20.25 and 19.5 high, 4 apart.
     c.text(&g.rect([PAD, 20.0, WIDTH - PAD, 40.25]), &heading, title, look.title, false);
     let what = match p.kind {
+        Kind::ViewOnly => tr("仅观看，接管键鼠需另行同意", "Viewing only; control needs separate approval"),
+        Kind::TakeInput => tr("只允许本次连接，拒绝后仍能观看", "This connection only; denying keeps view-only"),
         Kind::Trusted => tr("信任设备", "Trusted device"),
         Kind::New { via_code: true } => tr("临时设备 · 经连接码", "Temporary device · via code"),
         Kind::New { via_code: false } => tr("临时设备 · 来自局域网", "Temporary device · on LAN"),

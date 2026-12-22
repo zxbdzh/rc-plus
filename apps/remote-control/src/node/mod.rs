@@ -319,7 +319,7 @@ pub struct Node {
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 const CODE_LIFETIME: Duration = Duration::from_secs(3600);
 #[cfg(win_mac_desktop)]
-const ASK_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const ASK_WAIT: Duration = Duration::from_secs(30);
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()

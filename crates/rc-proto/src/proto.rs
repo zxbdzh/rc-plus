@@ -98,7 +98,7 @@ const F_444: u8 = 4;
 
 /// Hello capability bits: what the viewer can decode besides H.264.
 pub const CAN_HEVC: u8 = 1;
-/// HEVC Main 4:4:4, decoded to AYUV and drawn (文字清晰).
+/// HEVC Main 4:4:4 (文字清晰). Advertise only after probing the decoder, not merely HEVC Main.
 pub const CAN_HEVC444: u8 = 2;
 /// Viewer never consumes host window list/thumbnails (desktop PC viewer);
 /// host skips spawning `watch_windows` entirely.
@@ -247,6 +247,8 @@ pub struct Streaming {
     pub host_mac: bool,
     pub unlock_supported: bool,
     pub power_supported: bool,
+    /// 可选尾字节；旧主机不发时，不展示投送或接管入口。
+    pub session_actions: bool,
 }
 
 pub const MAX_TOUCH_CONTACTS: usize = 10;
@@ -439,6 +441,12 @@ impl VdisplaySpec {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowTarget {
+    pub hwnd: u64,
+    pub app_key: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VdisplayHello {
     pub auto_spec: VdisplaySpec,
     /// `0` = first time (prompt if no displays), `1` = use `auto_spec`, `2` = use `saved_spec`.
@@ -450,6 +458,7 @@ pub struct VdisplayHello {
     pub auto_privacy: bool,
     /// Automatic background reconnect/rejoin (never preempts another active device).
     pub rejoin: bool,
+    pub window: Option<WindowTarget>,
 }
 
 impl VdisplayHello {
@@ -485,6 +494,7 @@ impl VdisplayHello {
             read_only,
             auto_privacy,
             rejoin,
+            window: None,
         })
     }
 }
@@ -646,6 +656,8 @@ pub enum Msg {
     Windows { list: Vec<WindowDesc> },
     /// Viewer -> host: stream only window `hwnd`, restored and focused (0 = the whole display again).
     FocusWindow { hwnd: u64 },
+    RequestInput,
+    InputDecision { allowed: bool },
     /// Host -> viewer: real Windows process/window icon as PNG bytes, keyed by `app_key`.
     AppIcon { app_key: String, png: Vec<u8> },
     /// Host -> viewer: real live thumbnail screenshot of `hwnd` as PNG bytes.
@@ -992,8 +1004,18 @@ impl R<'_> {
 }
 
 impl Msg {
+    /// 接管仅开放键鼠。IME 的抬起消息由被控端先归一为鼠标左键抬起。
+    pub fn is_keyboard_mouse(&self) -> bool {
+        matches!(self, Msg::InputTick { .. } | Msg::MouseMove { .. } | Msg::MouseDelta { .. }
+            | Msg::MouseButton { .. } | Msg::ImeTapUp { .. } | Msg::Wheel { .. } | Msg::Key { .. }
+            | Msg::TextInput { .. } | Msg::ReleaseAll)
+    }
     fn tag(&self) -> u8 {
         match self {
+            // 单窗口必须使用独立首包，旧主机不认识就拒绝，不能当成普通桌面。
+            Msg::Hello { vdisplay, .. } if vdisplay.window.is_some() => 98,
+            Msg::RequestInput => 99,
+            Msg::InputDecision { .. } => 100,
             Msg::Hello { .. } | Msg::HelloWithVdisplayMemory { .. } => 1,
             Msg::PrivateHello { .. } => 89,
             Msg::MouseMove { .. } => 2,
@@ -1099,6 +1121,9 @@ impl Msg {
         match self {
             Msg::Hello { caps, proof, quality, vdisplay } | Msg::HelloWithVdisplayMemory { caps, proof, quality, vdisplay, .. }
             | Msg::PrivateHello { caps, proof, quality, vdisplay, .. } => {
+                if let Msg::Hello { .. } = self && let Some(target) = &vdisplay.window {
+                    w.u64(target.hwnd).str(&target.app_key);
+                }
                 if let Msg::PrivateHello { grant, .. } = self { w.str(grant); }
                 w.u8(*caps).long_str(proof);
                 quality.write(&mut w);
@@ -1108,7 +1133,8 @@ impl Msg {
                 });
             }
             Msg::Quality(q) => q.write(&mut w),
-            Msg::Waiting | Msg::LockKeysReady => {}
+            Msg::Waiting | Msg::LockKeysReady | Msg::RequestInput => {}
+            Msg::InputDecision { allowed } => { w.u8(*allowed as u8); }
             Msg::LockKeys { mask } => { w.u8(*mask); }
             Msg::Paused { on } => {
                 w.u8(*on as u8);
@@ -1179,6 +1205,7 @@ impl Msg {
                 let unlock = if s.unlock_supported { INFO_UNLOCK } else { 0 };
                 let power = if s.power_supported { INFO_POWER } else { 0 };
                 w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac | unlock | power);
+                if s.session_actions { w.u8(1); }
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1380,11 +1407,23 @@ impl Msg {
         let (&tag, body) = b.split_first().ok_or_else(|| anyhow::anyhow!("empty message"))?;
         let mut r = R(body);
         Ok(match tag {
-            1 => {
+            1 | 98 => {
+                let window = if tag == 98 {
+                    let target = WindowTarget { hwnd: r.u64()?, app_key: r.str()? };
+                    if target.hwnd == 0 { bail!("invalid window target"); }
+                    Some(target)
+                } else { None };
                 let caps = r.u8()?;
                 let proof = r.long_str()?;
                 let quality = Quality::read(&mut r)?;
-                let vdisplay = VdisplayHello::read(&mut r)?;
+                let mut vdisplay = VdisplayHello::read(&mut r)?;
+                if window.is_some() {
+                    if !vdisplay.read_only || vdisplay.auto_privacy || vdisplay.auto_mode != 0
+                        || caps & (CAN_VDISPLAY_MEMORY | CAN_DETACHED_DISPLAY) != 0 || !r.0.is_empty() {
+                        bail!("invalid window session");
+                    }
+                    vdisplay.window = window;
+                }
                 if caps & CAN_VDISPLAY_MEMORY != 0 || !r.0.is_empty() {
                     let count = if r.0.is_empty() { 0 } else { r.u8()? as usize };
                     if count > MAX_REMEMBERED_VDISPLAYS { bail!("too many remembered virtual displays: {count}"); }
@@ -1433,6 +1472,7 @@ impl Msg {
                     host_mac: f & INFO_HOST_MAC != 0,
                     unlock_supported: f & INFO_UNLOCK != 0,
                     power_supported: f & INFO_POWER != 0,
+                    session_actions: r.0.first().is_some_and(|flags| flags & 1 != 0),
                 } }
             }
             11 => Msg::Stats(HostStats {
@@ -1551,6 +1591,10 @@ impl Msg {
                 Msg::Windows { list }
             }
             73 => Msg::FocusWindow { hwnd: r.u64()? },
+            99 => Msg::RequestInput,
+            100 => Msg::InputDecision { allowed: match r.u8()? {
+                0 => false, 1 => true, _ => bail!("invalid input decision"),
+            } },
             74 => Msg::AppIcon { app_key: r.str()?, png: r.bytes()? },
             75 => Msg::WindowThumb { hwnd: r.u64()?, png: r.bytes()? },
             76 => Msg::VirtualDisplayCreate {
@@ -1641,6 +1685,26 @@ impl Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_first_packet_cannot_fall_back_to_a_desktop() {
+        let mut hello = Msg::Hello { caps: CAN_HEVC, proof: "proof".into(), quality: Default::default(),
+            vdisplay: VdisplayHello { window: Some(WindowTarget { hwnd: 42, app_key: "editor".into() }),
+                read_only: true, ..Default::default() } };
+        let wire = hello.encode();
+        assert_eq!(wire[4], 98);
+        assert_eq!(Msg::decode(&wire[4..]).unwrap(), hello);
+        let Msg::Hello { vdisplay, .. } = &mut hello else { unreachable!() };
+        vdisplay.read_only = false;
+        assert!(Msg::decode(&hello.encode()[4..]).is_err());
+        assert!(Msg::decode(&[100, 2]).is_err());
+        let info = Msg::Info { width: 32, height: 16, encoder: String::new(),
+            streaming: Streaming { session_actions: true, ..Default::default() } };
+        let mut bytes = info.encode();
+        assert_eq!(Msg::decode(&bytes[4..]).unwrap(), info);
+        bytes.pop();
+        assert!(matches!(Msg::decode(&bytes[4..]), Ok(Msg::Info { streaming, .. }) if !streaming.session_actions));
+    }
 
     #[test]
     fn unlock_and_power_messages_round_trip_with_binary_fields() {
@@ -1793,6 +1857,7 @@ mod tests {
                     read_only: true,
                     auto_privacy: false,
                     rejoin: true,
+                    window: None,
                 },
             },
             Msg::Quality(Quality { fit_w: 0, fit_h: 0, short: 1080, fps: 30, kbps: 5_000, yuv444: false, auto_fps: false }),
@@ -1900,6 +1965,9 @@ mod tests {
                 }],
             },
             Msg::FocusWindow { hwnd: 0x0012_3456 },
+            Msg::RequestInput,
+            Msg::InputDecision { allowed: false },
+            Msg::InputDecision { allowed: true },
             Msg::AppIcon { app_key: "code".into(), png: vec![0x89, b'P', b'N', b'G', 1, 2, 3] },
             Msg::WindowThumb { hwnd: 0x0012_3456, png: vec![0x89, b'P', b'N', b'G', 4, 5, 6] },
             Msg::Audio(AudioCfg::default()),

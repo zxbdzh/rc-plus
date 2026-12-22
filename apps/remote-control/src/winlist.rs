@@ -80,6 +80,13 @@ pub fn enumerate(monitors: &[MonitorDesc]) -> Vec<WindowDesc> {
     ctx.out
 }
 
+/// 打开采集前后都核对导播台所选的应用，避免失效的 HWND 被复用于另一应用。
+pub fn matches_projection(target: &crate::proto::WindowTarget) -> bool {
+    let hwnd = HWND(target.hwnd as usize as *mut _);
+    is_window_capturable(target.hwnd) && inspect_window(hwnd, &[]).is_some_and(|window| {
+        !window.minimized && window.hwnd == target.hwnd && window.app_key == target.app_key
+    })
+}
 /// Returns true if `hwnd_raw` is currently a valid, visible, non-minimized window
 /// large enough to capture with WGC.
 pub fn is_window_capturable(hwnd_raw: u64) -> bool {

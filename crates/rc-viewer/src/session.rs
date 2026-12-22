@@ -75,6 +75,10 @@ pub trait Callback: Send + Sync + 'static {
     // Optional on platforms that do not implement game mouse (e.g. the iOS C callback).
     fn on_relative_mouse(&self, _session_token: u64, _active: bool) {}
     fn on_touch_capability(&self, _token: u64, _supported: bool) {}
+    fn supports_hevc444(&self) -> bool { false }
+    fn on_chroma(&self, _token: u64, _available: bool, _active: bool) {}
+    fn on_session_actions(&self, _token: u64, _supported: bool) {}
+    fn on_input_decision(&self, _token: u64, _allowed: bool) {}
     /// The host is a Mac (`Streaming::host_mac`): the viewer shows its Mac controls.
     fn on_host_mac(&self, _token: u64, _mac: bool) {}
     fn on_unlock_offer(&self, _token: u64, _nonce: &[u8], _recipient: &[u8], _account: &[u8], _binding: &[u8]) {}
@@ -91,7 +95,7 @@ pub trait Callback: Send + Sync + 'static {
     fn on_gamepad_driver_status(&self, _session_token: u64, _status: i32, _error: &str) {}
     /// Remote clipboard payload received from host (`format`: 1 = UTF-8 text, 2 = PNG image).
     fn on_clipboard(&self, _session_token: u64, _format: u8, _data: &[u8]) {}
-    /// `codec`: 0 = H.264, 1 = HEVC
+    /// `codec`: 0 = H.264, 1 = HEVC, 2 = HEVC 4:4:4 (opt-in decoders only).
     fn on_video_frame(
         &self,
         session_token: u64,
@@ -358,6 +362,7 @@ impl ActiveSession {
                 target,
                 candidates,
                 on_poisoned_addrs,
+                hevc444: cb.supports_hevc444(),
                 view_state: view_state.clone(),
                 lobby,
                 vdisplay,
@@ -639,6 +644,7 @@ fn hint_text_for(what: u8, en: bool) -> &'static str {
 
 /// Whom this session dials and with what; the same for every 线路 and redial.
 struct Peer {
+    hevc444: bool,
     device_secret: SecretKey,
     /// 只走中转's key, one for the whole session (as the device key is on
     /// 自动), so the host can tell a redial from another device's session and
@@ -921,7 +927,8 @@ impl Peer {
             vdisplay.auto_mode = 0;
         }
         let hello = Msg::Hello {
-            caps: CAN_HEVC | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
+            caps: CAN_HEVC | if self.hevc444 { rc_proto::proto::CAN_HEVC444 } else { 0 }
+                | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
             proof: line.proof.clone(),
             quality: vs.quality,
             vdisplay,
@@ -1558,6 +1565,7 @@ async fn run_session(
     let _frame_q_guard = FrameQueueCloseGuard(frame_q.clone());
     let frame_q_rx = frame_q.clone();
     let cb_frame = cb.clone();
+    let hevc444 = peer.hevc444;
     let cancel_frame = cancel.clone();
     if let Err(err) = std::thread::Builder::new()
         .name("rc-frame-cb".into())
@@ -1568,7 +1576,11 @@ async fn run_session(
                 if cancel_frame.load(Ordering::Relaxed) {
                     break;
                 }
-                let codec = if d.header.hevc { 1 } else { 0 };
+                let codec = match (d.header.hevc, hevc444 && d.header.yuv444) {
+                    (true, true) => 2,
+                    (true, false) => 1,
+                    _ => 0,
+                };
                 cb_frame.on_video_frame(
                     token,
                     codec,
@@ -1617,6 +1629,10 @@ async fn run_session(
     );
     caps.lock().unwrap().out_tx = Some(tasks.out_tx.clone());
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
+    let mode = (peer.vdisplay.build_hello)();
+    let mut input_granted = !mode.read_only;
+    let mut input_pending = false;
+    let mut actions = false;
     let mut connected_notified = false;
     let mut touch_supported = false;
     let mut seen_dpi = HashSet::new();
@@ -1680,6 +1696,15 @@ async fn run_session(
         let mut lost: Option<Rejoin> = None;
         let mut fresh = None;
         match ev {
+            LoopEvent::Outbound(Some(Msg::RequestInput)) => {
+                if actions && live && !input_granted && !input_pending && mode.window.is_none() {
+                    input_pending = tasks.out_tx.send(Msg::RequestInput).is_ok();
+                }
+            }
+            LoopEvent::Outbound(Some(ref msg)) if mode.read_only
+                && !matches!(msg, Msg::Quality(_) | Msg::Throttle { .. } | Msg::RequestKeyframe)
+                && !(mode.window.is_none() && matches!(msg, Msg::SelectMonitor { .. }))
+                && !(input_granted && msg.is_keyboard_mouse()) => {}
             LoopEvent::Outbound(Some(Msg::ViewerCaps { unlock, power })) => {
                 let mut caps = caps.lock().unwrap();
                 caps.viewer = (unlock, power);
@@ -1702,6 +1727,7 @@ async fn run_session(
             }
             LoopEvent::Outbound(None) => break,
             LoopEvent::Clipboard(Some((format, data))) => {
+                if mode.read_only { continue; }
                 if live {
                     tasks.clip.send_local(format, data);
                 }
@@ -1855,9 +1881,12 @@ async fn run_session(
                         caps.host = (s.unlock_supported, s.power_supported);
                         caps.advertise();
                     }
+                    actions = s.session_actions;
                     touch_supported = s.multi_touch_supported;
                     cb.on_touch_capability(token, touch_supported);
                     cb.on_host_mac(token, s.host_mac);
+                    cb.on_chroma(token, s.can444 && peer.hevc444, s.yuv444 && peer.hevc444);
+                    cb.on_session_actions(token, s.session_actions);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;
@@ -1868,6 +1897,11 @@ async fn run_session(
                         connected_notified = true;
                         cb.on_session_state(token, "connected", "");
                     }
+                }
+                Msg::InputDecision { allowed } if input_pending => {
+                    input_pending = false;
+                    input_granted = allowed;
+                    cb.on_input_decision(token, allowed);
                 }
                 Msg::Monitors { list, current } => {
                     let active = list.get(current as usize).map(|m| m.id.as_str()).filter(|id| !id.is_empty());
@@ -2058,7 +2092,7 @@ async fn run_session(
                         cb.on_stats(token, last_fps, last_kbps, rtt, &last_path_kind);
                     }
                 }
-                Msg::ClipOffer { seq, .. } => {
+                Msg::ClipOffer { seq, .. } if !mode.read_only => {
                     tasks.clip.on_offer(seq);
                 }
                 _ => {}
@@ -2135,6 +2169,11 @@ async fn run_session(
         if let Err(err) = (&mut tasks.uni_tasks).await && !err.is_cancelled() {
             tracing::error!(%err, "old uni-stream receiver failed during takeover");
         }
+        // 切线后旧授权失效。先收回主控 UI，再给新连接发送任何消息。
+        input_pending = false;
+        input_granted = !mode.read_only;
+        actions = false;
+        cb.on_session_actions(token, false);
         frame_q.clear();
         reset_takeover_ui(cb.as_ref(), token, &mut hint);
         conn = new_conn;
@@ -2221,7 +2260,7 @@ fn flush_takeover_ctrl(
         match msg {
             ref input if is_common_input(input) => {}
             // 能力声明和敏感操作只属于原连接，切线后必须重新协商与确认。
-            Msg::ViewerCaps { .. } | Msg::UnlockSubmit { .. } | Msg::PowerRequest { .. } => {}
+            Msg::RequestInput | Msg::ViewerCaps { .. } | Msg::UnlockSubmit { .. } | Msg::PowerRequest { .. } => {}
             Msg::InputTick { .. } | Msg::TouchFrame(_) | Msg::ReleaseAll | Msg::SetMonitorDpi { .. } => {}
             Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } => {
                 dropped_vdisplay_op = true;
@@ -2600,6 +2639,7 @@ mod tests {
             target: SecretKey::generate().public(),
             candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
             on_poisoned_addrs: Arc::new(|| {}),
+            hevc444: false,
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality,
                 focus_window: None,
@@ -2663,7 +2703,9 @@ mod tests {
         let port = host.bound_sockets().into_iter().find(|addr| addr.is_ipv4()).unwrap().port();
         let host_addr = SocketAddr::from(([127, 0, 0, 1], port));
         let vdisplay_hello = VdisplayHello { auto_mode: 1, ..VdisplayHello::default() };
+        // 导播台的预览先用 4:2:0，进全屏后仍要能切换。
         let peer = Peer {
+            hevc444: true,
             target: host.id(),
             candidates: Arc::new(move || (vec![host_addr], Vec::new(), Vec::new())),
             vdisplay: VdisplayHook {
@@ -2679,8 +2721,8 @@ mod tests {
         let read_initial = async {
             let conn = host.accept().await.unwrap().await.unwrap();
             let (_, mut recv) = conn.accept_bi().await.unwrap();
-            assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { vdisplay, .. }
-                if !vdisplay.rejoin && vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
+            assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { vdisplay, caps, quality, .. }
+                if caps & rc_proto::proto::CAN_HEVC444 != 0 && !quality.yuv444 && !vdisplay.rejoin && vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::WatchWindows { mode: 0 }));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Audio(_)));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Throttle { fps: THROTTLE_AWAY }));
@@ -3062,7 +3104,7 @@ mod tests {
             let redial = rejoin(&peer, &mut line, Rejoin::Lost, Some(false),
                 Instant::now() + REJOIN_FOR, &cancel, &slot, &wake, &cb, 1);
             let (dial, (remote, mut control, mut host_recv)) = tokio::join!(redial, accept);
-            assert!(matches!(read_msg(&mut host_recv).await.unwrap(), Msg::Hello { vdisplay, .. } if vdisplay.rejoin));
+            assert!(matches!(read_msg(&mut host_recv).await.unwrap(), Msg::Hello { vdisplay, caps, .. } if vdisplay.rejoin && caps & rc_proto::proto::CAN_HEVC444 == 0));
             let (conn, send, recv) = dial.unwrap();
             assert!(line.shared && !line.relay_only && slot.lock().unwrap().is_none());
             let (ctrl, _ctrl_rx) = mpsc::unbounded_channel();
@@ -3086,6 +3128,56 @@ mod tests {
             assert!(matches!(reason, ConnectionError::LocallyClosed));
             assert_eq!(active_rejoin(Some(&reason), false), Some(Rejoin::Lost));
             closing.await.unwrap();
+        }).await.unwrap();
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn watch_input_requires_a_current_request_and_approval() {
+        let lobby = local_ep().await;
+        let mut peer = test_peer(Arc::new(move || Some(lobby.clone())));
+        let host = Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap().alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let addr = host.bound_sockets()[0];
+        peer.target = host.id();
+        peer.candidates = Arc::new(move || (vec![addr], vec![], vec![]));
+        peer.vdisplay.build_hello = Arc::new(|| VdisplayHello { read_only: true, ..Default::default() });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
+        let (_route_tx, route_rx) = mpsc::unbounded_channel();
+        let session = run_session(peer, Default::default(), false, tx.clone(), rx, clip_rx, route_rx,
+            Default::default(), Default::default(), Default::default(), Default::default(), Default::default(),
+            Arc::new(RecordingCb::default()), 99);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(session, async {
+                let conn = host.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { vdisplay, .. } if vdisplay.read_only));
+                let info = Msg::Info { width: 640, height: 480, encoder: "test".into(),
+                    streaming: rc_proto::proto::Streaming { session_actions: true, ..Default::default() } };
+                send.write_all(&info.encode()).await.unwrap();
+                // 回声标记保证决定已经处理；第一轮未经请求的同意不能放行。
+                for (step, allowed) in [true, false, true].into_iter().enumerate() {
+                    send.write_all(&Msg::InputDecision { allowed }.encode()).await.unwrap();
+                    send.write_all(&Msg::Ping { t_us: 42 }.encode()).await.unwrap();
+                    while read_msg(&mut recv).await.unwrap() != (Msg::Pong { t_us: 42 }) {}
+                    tx.send(Msg::Key { scan: 30, down: true }).unwrap();
+                    tx.send(Msg::SendSas).unwrap();
+                    tx.send(Msg::RequestInput).unwrap();
+                    tx.send(Msg::RequestKeyframe).unwrap();
+                    let mut sent = Vec::new();
+                    loop {
+                        match read_msg(&mut recv).await.unwrap() {
+                            Msg::RequestKeyframe => break,
+                            m @ (Msg::RequestInput | Msg::Key { .. } | Msg::SendSas) => sent.push(m),
+                            _ => {}
+                        }
+                    }
+                    let expected = if step == 2 { Msg::Key { scan: 30, down: true } } else { Msg::RequestInput };
+                    assert_eq!(sent, [expected]);
+                }
+                conn.close(CLOSE_NOT_MET.into(), b"test finished");
+            });
         }).await.unwrap();
         host.close().await;
     }
@@ -3201,6 +3293,7 @@ mod tests {
             target: SecretKey::generate().public(),
             candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
             on_poisoned_addrs: Arc::new(|| {}),
+            hevc444: false,
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality: quality.clone(),
                 focus_window: Some(42),
@@ -3228,6 +3321,7 @@ mod tests {
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         ctrl_tx.send(Msg::InputTick { ms: 100 }).unwrap();
+        ctrl_tx.send(Msg::RequestInput).unwrap();
         ctrl_tx.send(Msg::MouseDelta { dx: -4, dy: 9 }).unwrap();
         ctrl_tx.send(Msg::ReleaseAll).unwrap();
         ctrl_tx.send(Msg::MouseButton { button: 0, down: true }).unwrap();
@@ -3264,7 +3358,7 @@ mod tests {
             sent.push(m);
         }
         assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. })));
-        assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll | Msg::ImeTapUp { .. })));
+        assert!(!sent.iter().any(|m| matches!(m, Msg::RequestInput | Msg::ReleaseAll | Msg::ImeTapUp { .. })));
         assert!(!sent.iter().any(|m| matches!(m, Msg::ViewerCaps { .. } | Msg::UnlockSubmit { .. } | Msg::PowerRequest { .. })));
         assert!(sent.iter().any(|m| matches!(m, Msg::Audio(a) if a.channels == 1 && a.host_volume == 55)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Quality(q) if q.short == 1080)));

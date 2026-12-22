@@ -118,7 +118,7 @@ impl Wgc {
     pub fn start(gpu: &Gpu, monitor: HMONITOR, want_fp16: bool) -> Result<Wgc> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().context("WGC")?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor) }.context("CreateForMonitor")?;
-        Self::start_item(gpu, item, want_fp16)
+        Self::start_item(gpu, item, want_fp16, true)
     }
 
     /// Captures a single top-level window `hwnd` onto `gpu`'s device via WGC
@@ -126,10 +126,10 @@ impl Wgc {
     pub fn start_window(gpu: &Gpu, hwnd: HWND) -> Result<Wgc> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().context("WGC")?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }.context("CreateForWindow")?;
-        Self::start_item(gpu, item, false)
+        Self::start_item(gpu, item, false, false)
     }
 
-    fn start_item(gpu: &Gpu, item: GraphicsCaptureItem, want_fp16: bool) -> Result<Wgc> {
+    fn start_item(gpu: &Gpu, item: GraphicsCaptureItem, want_fp16: bool, include_secondary: bool) -> Result<Wgc> {
         let size = item.Size().context("item-size")?;
         if size.Width <= 0 || size.Height <= 0 {
             return Err(empty_item());
@@ -170,7 +170,8 @@ impl Wgc {
         let session = pool.CreateCaptureSession(&item).context("CreateCaptureSession")?;
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
-        let _ = session.SetIncludeSecondaryWindows(true);
+        // 窗口投送只采集所选窗口，不连带同应用的其他弹窗。
+        let _ = session.SetIncludeSecondaryWindows(include_secondary);
         // Every composed frame, not at most 60 a second (newer Windows 11 only).
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
         let ev = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.context("CreateEventW")?;

@@ -521,7 +521,7 @@ pub async fn session(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
-    power_grant: Arc<dyn Fn() -> PowerGrant + Send + Sync>,
+    session_grant: Arc<dyn Fn() -> SessionGrant + Send + Sync>,
     floor: crate::cc::Floor,
 ) -> Result<()> {
     let id = conn.stable_id();
@@ -540,7 +540,7 @@ pub async fn session(
         vdisplay.clone(),
         privacy.clone(),
         allow_privacy,
-        power_grant,
+        session_grant,
         floor,
         &mut disconnect_grace,
         &mut cancelled_prepare,
@@ -879,7 +879,7 @@ async fn stream(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
-    power_grant: Arc<dyn Fn() -> PowerGrant + Send + Sync>,
+    session_grant: Arc<dyn Fn() -> SessionGrant + Send + Sync>,
     floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
     cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
@@ -893,6 +893,10 @@ async fn stream(
     let vdisp_hello = hello.vdisplay;
     let private_grant = hello.private_grant.as_deref();
     let read_only = vdisp_hello.read_only;
+    let projecting = vdisp_hello.window.is_some();
+    if projecting && (!cfg!(windows) || !read_only || !shared_services) {
+        anyhow::bail!("invalid window capture mode");
+    }
     let allow_privacy = shared_services && allow_privacy && !read_only;
     #[cfg(windows)]
     let unlock_supported = crate::host_unlock::supported(service && shared_services, read_only, conn);
@@ -900,8 +904,12 @@ async fn stream(
         #[cfg(windows)]
         read_only,
         #[cfg(windows)]
+        projection: vdisp_hello.window.clone(),
+        #[cfg(windows)]
+        target_window: std::sync::atomic::AtomicU64::new(vdisp_hello.window.as_ref().map_or(0, |w| w.hwnd)),
+        #[cfg(windows)]
         power_supported: shared_services.then(|| {
-            let grant = power_grant.clone();
+            let grant = session_grant.clone();
             Box::new(move || authorize_power(0, true, read_only, service_can_shutdown(service), grant()).is_ok())
                 as Box<dyn Fn() -> bool + Send + Sync>
         }),
@@ -1309,11 +1317,13 @@ async fn stream(
                 if matches!(m, Msg::Monitors { .. } | Msg::Info { .. })
                     && crate::monitors::ready(&sh.monitors, sh.output.generation()).is_none()
                 { continue; }
+                if projecting && matches!(m, Msg::Monitors { .. } | Msg::Desktop { .. }) { continue; }
                 if let Msg::Monitors { list, .. } = &m
                     && (sh.output.generation() & 1 != 0 || !crate::monitors::roster_allowed(sh.monitors.requires_exact_output() && !sh.monitors.is_detached(), list))
                 { continue; }
                 if let Msg::Info { streaming, .. } = &mut m {
                     streaming.multi_touch_supported = cfg!(windows) && !read_only;
+                    streaming.session_actions = cfg!(windows) && shared_services && !projecting;
                     #[cfg(windows)]
                     { streaming.unlock_supported = unlock_supported; }
                 }
@@ -1422,7 +1432,7 @@ async fn stream(
             }
         })?;
     }
-    if shared_services {
+    if shared_services && !read_only {
         let (wtx, conn, sh, install_seen) = (
             wtx.clone(),
             conn.clone(),
@@ -1488,8 +1498,10 @@ async fn stream(
     };
     {
         let sh = sh.clone();
-        let caps = if read_only { 0 } else { hello.caps };
-        workers.spawn("cursor", move || cursor::watch(cursor_tx, sh, caps))?;
+        if !projecting {
+            let caps = if read_only { 0 } else { hello.caps };
+            workers.spawn("cursor", move || cursor::watch(cursor_tx, sh, caps))?;
+        }
     }
     let want_windows = shared_services && !read_only && (hello.caps & crate::proto::CAN_NO_WINDOWS) == 0;
     if want_windows {
@@ -1564,7 +1576,7 @@ async fn stream(
         eligible_parent,
         conn,
         allow_privacy,
-        &*power_grant,
+        &*session_grant,
         &power_tx,
         service,
         read_only,
@@ -1971,16 +1983,33 @@ fn touch_wait(now: Instant, poll_at: Instant, flush_at: Option<Instant>, peer_de
     flush_at.unwrap_or(poll_at).min(poll_at).min(peer_deadline).saturating_duration_since(now)
 }
 
-pub(crate) struct PowerGrant {
-    pub enabled: bool,
+pub(crate) struct SessionGrant {
+    pub power_enabled: bool,
     pub my_device: bool,
     pub same_peer: bool,
+    #[cfg(windows)]
+    pub lock_control: bool,
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum InputAccess { Deny, Ask, Allow }
+
+#[cfg(windows)]
+fn input_access(grant: SessionGrant, unlocked: bool) -> InputAccess {
+    if !grant.same_peer || (!unlocked && !(grant.my_device && grant.lock_control)) {
+        InputAccess::Deny
+    } else if grant.my_device {
+        InputAccess::Allow
+    } else {
+        InputAccess::Ask
+    }
 }
 
 type PowerPermission = std::result::Result<(), &'static str>;
 
 fn authorize_power(
-    action: u8, viewer_power: bool, read_only: bool, service: bool, grant: PowerGrant,
+    action: u8, viewer_power: bool, read_only: bool, service: bool, grant: SessionGrant,
 ) -> PowerPermission {
     use crate::i18n::tr;
     if action > 1 { return Err(tr("未知的电源操作", "Unknown power action")); }
@@ -1990,7 +2019,7 @@ fn authorize_power(
     if !viewer_power { return Err(tr("主控端未声明电源能力", "Viewer did not declare power support")); }
     if !grant.same_peer { return Err(tr("会话已更换或断开", "The session changed or disconnected")); }
     if !grant.my_device { return Err(tr("仅「我的设备」可执行电源操作", "Only My Devices can change power state")); }
-    if !grant.enabled { return Err(tr("远程关机和重启已关闭", "Remote shutdown and restart are disabled")); }
+    if !grant.power_enabled { return Err(tr("远程关机和重启已关闭", "Remote shutdown and restart are disabled")); }
     Ok(())
 }
 
@@ -2034,7 +2063,7 @@ async fn control_loop(
     eligible_parent: Option<&Connection>,
     conn: &Connection,
     allow_privacy: bool,
-    power_grant: &(dyn Fn() -> PowerGrant + Send + Sync),
+    session_grant: &(dyn Fn() -> SessionGrant + Send + Sync),
     power_tx: &mpsc::Sender<(u32, tokio::sync::oneshot::Sender<()>)>,
     service: bool,
     read_only: bool,
@@ -2245,19 +2274,44 @@ async fn control_loop(
     #[cfg(windows)]
     let mut unlock = crate::host_unlock::Session::default();
     #[cfg(windows)]
+    let mut input_prompt: Option<(crate::consent::Asking, tokio::time::Instant)> = None;
+    #[cfg(windows)]
+    let mut keyboard_mouse = false;
+    #[cfg(not(windows))]
+    let keyboard_mouse = false;
+    #[cfg(windows)]
+    let current_access = || {
+        if !shared_services || !read_only || sh.projection.is_some() || conn.close_reason().is_some()
+            || sh.stop.load(Ordering::Acquire) || crate::goaway::requested() {
+            return InputAccess::Deny;
+        }
+        input_access(session_grant(), crate::desktop::user_desktop_shown() && !crate::desktop::lock_screen_shown())
+    };
+    #[cfg(windows)]
     let mut unlock_tick = tokio::time::interval(Duration::from_millis(500));
     #[cfg(windows)]
     unlock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = loop {
         #[cfg(windows)]
-        let read = if unlock_supported && unlock.viewer_unlock() {
+        let read = if input_prompt.is_some() || (unlock_supported && unlock.viewer_unlock()) {
             // A timer must not cancel a partially read length-prefixed frame.
             let read = read_msg(recv);
             tokio::pin!(read);
             loop {
                 tokio::select! {
                     biased;
-                    _ = unlock_tick.tick() => unlock.refresh(conn, wtx).await,
+                    // 等待本机答复时仍须处理心跳；不能丢弃读到一半的控制帧。
+                    answer = async {
+                        let (dialog, deadline) = input_prompt.as_mut().unwrap();
+                        tokio::time::timeout_at(*deadline, &mut dialog.rx).await
+                    }, if input_prompt.is_some() => {
+                        let (dialog, _) = input_prompt.take().unwrap();
+                        dialog.cancel();
+                        keyboard_mouse = matches!(answer, Ok(Ok(crate::consent::Answer::Allow)))
+                            && current_access() != InputAccess::Deny;
+                        let _ = wtx.send(Msg::InputDecision { allowed: keyboard_mouse });
+                    }
+                    _ = unlock_tick.tick(), if unlock_supported && unlock.viewer_unlock() => unlock.refresh(conn, wtx).await,
                     msg = &mut read => break msg,
                 }
             }
@@ -2271,10 +2325,31 @@ async fn control_loop(
         let (msg, _ime_seq) = normalize_ime_up(msg);
         // Only a received peer message renews touch liveness, not a local UPDATE.
         *touch_peer_deadline.lock().unwrap() = Instant::now() + TOUCH_PEER_TIMEOUT;
+        #[cfg(windows)]
+        if sh.projection.is_some() && !matches!(msg,
+            Msg::Ping { .. } | Msg::RequestKeyframe | Msg::Quality(_) | Msg::Throttle { .. }) { continue; }
+        #[cfg(windows)]
+        if matches!(msg, Msg::RequestInput) {
+            if input_prompt.is_some() { continue; }
+            if !keyboard_mouse {
+                match current_access() {
+                    InputAccess::Deny => {}
+                    InputAccess::Allow => keyboard_mouse = true,
+                    InputAccess::Ask => {
+                        let wait = crate::node::ASK_WAIT;
+                        let dialog = crate::consent::ask(peer_name, crate::consent::Kind::TakeInput, wait);
+                        input_prompt = Some((dialog, tokio::time::Instant::now() + wait));
+                        continue;
+                    }
+                }
+            }
+            let _ = wtx.send(Msg::InputDecision { allowed: keyboard_mouse });
+            continue;
+        }
         // Power has its own deny-by-default authorization and always returns a reply.
         if let Msg::PowerRequest { action, request_id } = msg {
             let check = || {
-                let mut grant = power_grant();
+                let mut grant = session_grant();
                 grant.same_peer &= shared_services && conn.close_reason().is_none()
                     && !sh.stop.load(Ordering::Acquire) && !crate::goaway::requested();
                 authorize_power(action, viewer_power, read_only, service_can_shutdown(service), grant)
@@ -2317,7 +2392,7 @@ async fn control_loop(
             }
             continue;
         }
-        if !host_message_allowed(&msg, read_only, allow_privacy) {
+        if !host_message_allowed(&msg, read_only, allow_privacy) && !(keyboard_mouse && msg.is_keyboard_mouse()) {
             let error = crate::i18n::tr(
                 "仅「我的设备」的非只读连接可以更改系统设置",
                 "Only a writable connection from My Devices can change system settings",
@@ -3016,6 +3091,8 @@ async fn control_loop(
     };
     #[cfg(windows)]
     ime_session.close();
+    #[cfg(windows)]
+    if let Some((dialog, _)) = input_prompt { dialog.cancel(); }
     drop(inj_tx);
     let _ = tokio::task::spawn_blocking(move || inj_thread.join()).await;
     // The viewer closing its window ends the stream; that is a normal exit.
@@ -3041,13 +3118,33 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn takeover_rechecks_peer_lock_and_keeps_system_messages_read_only() {
+        use super::{InputAccess::*, SessionGrant, input_access};
+        let access = |same_peer, my_device, lock_control, unlocked| input_access(
+            SessionGrant { same_peer, my_device, lock_control, power_enabled: false }, unlocked);
+        assert_eq!(access(true, true, false, true), Allow);
+        assert_eq!(access(true, false, true, true), Ask);
+        assert_eq!(access(true, false, true, false), Deny);
+        assert_eq!(access(true, true, false, false), Deny);
+        assert_eq!(access(true, true, true, false), Allow);
+        assert_eq!(access(false, true, true, true), Deny);
+        assert!(Msg::Key { scan: 1, down: true }.is_keyboard_mouse());
+        assert!(Msg::ReleaseAll.is_keyboard_mouse());
+        for msg in [Msg::SendSas, Msg::SetPrivacyScreen { on: true }, Msg::RequestInput,
+            Msg::PowerRequest { action: 0, request_id: 1 }, Msg::GamepadDriverInstall] {
+            assert!(!msg.is_keyboard_mouse());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn authorize_power_requires_every_grant() {
-        use super::{PowerGrant, authorize_power};
+        use super::{SessionGrant, authorize_power};
 
         for action in [0, 1, 2] {
             for flags in 0u8..64 {
                 let on = |bit: u8| flags & (1 << bit) != 0;
-                let grant = PowerGrant { enabled: on(0), my_device: on(1), same_peer: on(2) };
+                let grant = SessionGrant { power_enabled: on(0), my_device: on(1), same_peer: on(2), lock_control: false };
                 let authorize = authorize_power(action, on(3), !on(4), on(5), grant);
                 assert_eq!(authorize.is_ok(), action < 2 && flags == 63, "action {action}, flags {flags:06b}");
                 assert!(!host_message_allowed(&Msg::PowerRequest { action, request_id: 0 }, !on(4), on(1)));
@@ -3058,7 +3155,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn after_power_reply_waits_for_write_and_rechecks_live_grant() {
-        use super::{PowerGrant, after_power_reply, authorize_power};
+        use super::{SessionGrant, after_power_reply, authorize_power};
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::sync::mpsc;
 
@@ -3066,8 +3163,8 @@ mod tests {
         let rechecked = AtomicBool::new(false);
         let check = || {
             rechecked.store(true, Ordering::Relaxed);
-            authorize_power(1, true, false, true, PowerGrant {
-                enabled: enabled.load(Ordering::Relaxed), my_device: true, same_peer: true,
+            authorize_power(1, true, false, true, SessionGrant {
+                power_enabled: enabled.load(Ordering::Relaxed), my_device: true, same_peer: true, lock_control: false,
             })
         };
         assert!(check().is_ok());
