@@ -20,14 +20,16 @@ Control a Windows, macOS, or Linux computer from an Android phone or tablet (aut
 - **Self-hosted relay**: tap **+** and paste or scan an `rcr1…` relay code to join the relay group; connecting to a new PC still requires a connection code or LAN discovery plus approval. With multiple relays configured, the app automatically picks the best one by RTT and loss; you can also choose an optional **Primary Relay** in Settings (automatically fails over if the primary degrades and switches back after 30 s stable; combining a primary relay with **Relay only** pins traffic to that relay for testing).
 - **Cancel while waiting**: pressing Back once while waiting for approval on the PC cancels immediately and dismisses the prompt on the PC.
 - **Remember**: tap **Remember** on a device card; once the PC agrees, both sides keep each other. From then on, tap to connect whenever the PC is online (also with the lobby window closed, if the background service is installed). The `···` button on a card re-checks the connection or forgets the device.
+- **View only**: open the online PC’s **···** menu and choose **View only**. With a supported Windows RC Plus host, tap **View only · Take control** in the preview or full screen. The host asks again unless it lists you under **My Devices**. A denial or timeout keeps the stream view-only. Reconnecting clears keyboard and mouse access. This does not enable clipboard or system settings.
 - **Device name**: gear → **Device Name**. This is the name the PC shows for this phone; leave it empty to use the phone model.
 
 ## 2. After connecting
 
 You land on the PC's home page (**Liquid Glass PC Hub**): the top bar shows the PC name, connection route & latency (`Direct / Relay · ms`), and a multi-display switcher (with a `+` button to add a virtual display), with a live desktop preview, running window cards, and a macOS-style app Dock below.
 
-- Tap the desktop preview to control the whole desktop full screen.
+- Tap the preview to view the current stream full screen. A regular control session lets you interact with the desktop.
 - Tap a window card or Dock app icon once to bring it to the front in the preview; tap it again (or double-tap) to open it full screen.
+- **Stream this window**: in a regular Windows control session, tap a non-minimized window card once, then **Stream this window** at the top left of the preview. This replaces the desktop connection with a view-only stream of that window. Simply bringing a window to the front still shows the whole desktop. If the window closes, is minimized or cannot be captured, the stream never switches to the desktop. Exit and reconnect normally to control the PC.
 - The system back gesture returns from full screen to the home page. On the home page, back once more shows a hint; swipe again to disconnect and return to the PC list.
 - **Background keep-alive**: while connected, a foreground notification (with a **Disconnect** action when expanded) keeps the session alive when you switch to another app while the PC pauses video. Returning within 3 minutes resumes immediately without reconnecting; staying away for more than 3 minutes disconnects cleanly. On the device list there is no notification and no background redialing.
 
@@ -48,6 +50,8 @@ Long-press and drag the capsule to dock it along screen edges; tap to expand qui
 | ⟳ | Rotate between landscape and portrait |
 | 🎮 | Toggle the on-screen virtual gamepad (layout & haptics configurable in Control Center) |
 | `…` | Control Center: connection stats, quality, Displays & **Privacy Screen** (**My Devices** only, with auto-enable on connect), audio, keyboard customizer, gamepad settings, and **User Guide** |
+
+Check **… → Picture & Connection → Color & Data** for the actual stream format. The Hub uses 4:2:0. In full screen, 4:4:4 is available only if the phone decodes an HEVC 4:4:4 test frame and the PC encoder supports it. A decoding failure switches the stream back to 4:2:0. Unavailable controls are hidden while watching or streaming a single window.
 
 ## 4. Trackpad mode
 

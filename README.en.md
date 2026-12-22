@@ -29,6 +29,14 @@ Choose a file below or open **Assets** on the [latest release](https://github.co
 
 RC Plus tries a direct connection first. Public discovery servers do not relay desktop sessions. If the connection fails, check network diagnostics in Settings, then consider a [self-hosted relay](docs/guides/home-relay.en.md). GitHub download mirrors only serve updates, not desktop traffic.
 
+## Watch, take control or transfer files
+
+These features require a **Windows host** and a version of RC Plus that supports them on both devices.
+
+- **View only**: choose **View only** from the device card’s **···** menu on Windows or Android. Select **Take control** when you need the keyboard and mouse. The host asks again unless it lists you under **My Devices**. Reconnecting returns to view-only mode.
+- **Stream one window**: on Android, connect normally, tap a window card, then **Stream this window**. This stream is view-only and never falls back to the desktop. Full-screen picture settings show the actual 4:2:0 or 4:4:4 stream format. [Android guide](docs/guides/android.en.md)
+- **File manager**: choose a shared folder under **Settings → File transfer** on the host. On an authorized Windows PC, open **File manager** from the device menu and drag files between panes. Sharing is off by default and independent of your download folder. [Permissions and instructions](docs/guides/rc-plus.en.md)
+
 ## Android controls
 
 | Task | Gesture or setting |

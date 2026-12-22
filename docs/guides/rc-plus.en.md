@@ -35,6 +35,19 @@ The protected backup in `%ProgramFiles%\Remote Control\before-plus-<timestamp>` 
 
 <a id="windows-remote-actions"></a>
 
+## Windows: view only and take control
+
+Right-click a saved, online Windows RC Plus PC or open its **···** menu and select **View only**. **Control** still starts a regular control session. For phones, see the [Android guide](android.en.md).
+
+On the top toolbar, select **··· More → Take control**. The host asks for fresh approval unless it lists your PC under **My Devices**. If the host declines or does not approve within 30 seconds, you can still watch. Approval enables only keyboard and mouse input for this connection, not clipboard, file transfer, privacy or power controls. Reconnecting requires a new request. Older hosts do not offer this action.
+
+## Windows: two-pane file manager
+
+1. **On the host**, go to **Settings → File transfer → Shared folder → Choose and share**. Select a local folder, not an entire drive. Sharing is off by default and never enabled by setting a download folder. All devices under the host’s **My Devices** have access. Enable **Auto-accept** only for your own devices: it also grants other remote access privileges.
+2. **On another Windows PC**, right-click the saved, online host in the lobby and choose **File manager**. The left pane is local; the right starts at the shared folder. Click a folder to open it, **Up** to go back, or **Choose** to change the local folder.
+3. Drag a file across, or select it and click **Upload** or **Download**. The copy goes into the opposite pane’s current folder. Name conflicts create a new copy instead of overwriting. You cannot go above the shared folder or drag entire folders. End any view-only session first, even if you took keyboard and mouse control.
+4. To revoke access, select **Stop sharing** on the host. This does not remove files already copied to another PC.
+
 ## Windows: shut down, restart and unlock
 
 If A controls B, **B decides what A can do**. The Auto-accept switch for B on A applies to connections from B to A, not the other way around.
