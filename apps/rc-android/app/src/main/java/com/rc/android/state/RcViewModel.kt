@@ -834,6 +834,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     )
 
     private var gamepadController: GamepadController? = null
+    @Volatile
+    private var autoUnlockSent: Boolean = false
 
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
@@ -1443,6 +1445,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHeightPx: Int,
         screenHz: Int = 60,
     ) {
+        autoUnlockSent = false
         val gen = beginSessionGeneration()
         clipboardSync?.session(null)
         decoder.resetSession(gen)
@@ -2971,6 +2974,24 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update {
             if (sessionGen.get() != sessionToken) it
             else it.copy(remoteLocked = locked, remoteCanUnlock = canUnlock)
+        }
+        if (!locked) {
+            autoUnlockSent = false
+            return
+        }
+        if (canUnlock && !autoUnlockSent) {
+            val ctx = appContext ?: return
+            val devId = _ui.value.activeDevice?.id ?: return
+            val entry = UnlockVault.decrypt(ctx, devId) ?: return
+            val (secret, meta) = entry
+            if (meta.auto) {
+                autoUnlockSent = true
+                sessionCtrlExecutor.execute {
+                    if (sessionGen.get() == sessionToken) {
+                        RcNative.nativeSendUnlock(secret, meta.isPin, true)
+                    }
+                }
+            }
         }
     }
 
