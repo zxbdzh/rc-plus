@@ -22,3 +22,6 @@ when the interface and prefix stay in place.
 On explicit rebind failure, publish the broken state and wake I/O for retry.
 Explicit close cancels retries; `UdpSocket::close_now` releases the preferred
 port from iroh's synchronous abort path without requiring a Tokio runtime.
+
+Windows keeps usable virtual LAN interfaces (including EasyTier `et_` adapters)
+for direct peer paths while continuing to filter proxy TUN interfaces.
