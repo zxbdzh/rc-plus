@@ -471,6 +471,10 @@ class MainActivity : FragmentActivity() {
                                         val (w, h) = currentScreenPixels()
                                         vm.connectToDevice(dev, w, h, currentScreenHz())
                                     },
+                                    onWatchDevice = { dev ->
+                                        val (w, h) = currentScreenPixels()
+                                        vm.connectToDevice(dev, w, h, currentScreenHz(), watchOnly = true)
+                                    },
                                     onRememberDevice = { vm.rememberDevice(it.id) },
                                     onAgreeRemember = { vm.agreeRemember(it.id) },
                                     onRefuseRemember = { vm.refuseRemember(it.id) },
@@ -546,6 +550,11 @@ class MainActivity : FragmentActivity() {
                                     onBackToDevices = { vm.disconnectAndReturnToDevices() },
                                     onEnterFullscreen = { vm.enterFullscreen() },
                                     onFocusWindow = { vm.focusWindow(it) },
+                                    onProjectWindow = {
+                                        val (w, h) = currentScreenPixels()
+                                        vm.projectWindow(w, h, currentScreenHz())
+                                    },
+                                    onRequestInput = vm::requestInput,
                                     onMoveWindowToMonitor = { win, mon -> vm.moveWindowToMonitor(win, mon) },
                                     onSelectMonitor = { vm.selectMonitor(it) },
                                     onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
@@ -579,6 +588,7 @@ class MainActivity : FragmentActivity() {
                                         fullscreenMenuOpen = it
                                     },
                                     onReturnToHub = { vm.returnToHub() },
+                                    onRequestInput = vm::requestInput,
                                     onDisconnect = { vm.disconnectAndReturnToDevices() },
                                     onToggleOrientation = { toggleOrientation() },
                                     onSetTouchMode = { vm.setTouchMode(it) },

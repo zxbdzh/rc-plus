@@ -106,6 +106,7 @@ class VideoDecoder(
     private val onRequestKeyframe: () -> Unit,
     private val onOutputSizeChanged: (Long, Int, Int) -> Unit,
     private val onDecodeError: (Long, String) -> Unit,
+    private val onChromaFailure: (Long) -> Unit,
 ) {
     private val executor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "rc-video-decoder")
@@ -146,7 +147,7 @@ class VideoDecoder(
     private var outputVideoPriority = false
     private var activeLayer: Int = -1
     private val layerSurfaces = HashMap<Int, Surface>(2)
-    private var configuredCodec: Int = -1 // 0 = H.264, 1 = HEVC
+    private var configuredCodec: Int = -1 // 0 = H.264, 1 = HEVC, 2 = HEVC 4:4:4
     @Volatile private var configuredWidth: Int = 0
     @Volatile private var configuredHeight: Int = 0
     private var adaptiveEnabled: Boolean = false
@@ -640,6 +641,7 @@ class VideoDecoder(
             }
         } catch (e: Throwable) {
             Log.w(TAG, "Decode error, resetting codec: ${e.message}")
+            if (codecType == HEVC_444) onChromaFailure(decoderToken)
             releaseCodecLocked()
             waitForKeyframe()
         }
@@ -653,7 +655,7 @@ class VideoDecoder(
         requiredInputBytes: Int = minInputSizeBytes,
     ): Boolean {
         releaseCodecLocked()
-        val mime = if (codecType == 1) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val mime = if (codecType == 1 || codecType == HEVC_444) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val w = width.coerceAtLeast(64)
         val h = height.coerceAtLeast(64)
         val targetInputBytes = maxOf(requiredInputBytes, (w * h) / 2, 1_572_864)
@@ -773,6 +775,10 @@ class VideoDecoder(
         }
 
         Log.e(TAG, "All decoders failed for $mime ${w}x${h}: $lastError")
+        if (codecType == HEVC_444) {
+            onChromaFailure(decoderToken)
+            return false
+        }
         val now = SystemClock.uptimeMillis()
         if (now - lastErrorReportedMs > 4_000L) {
             lastErrorReportedMs = now
@@ -800,6 +806,15 @@ class VideoDecoder(
             mc.start()
             codec = mc
             configuredCodec = codecType
+            // 小尺寸探测成功不保证高分辨率也能输出；静态桌面可能只有这一帧，不能等满 15 帧。
+            if (codecType == HEVC_444) {
+                val token = decoderToken
+                executor.schedule({
+                    if (codec === mc && token == sessionGen.get() && activeSurface != null &&
+                        inputsWithoutOutput.get() > 0 && SystemClock.uptimeMillis() - inputStartedMs >= 1_500L
+                    ) onChromaFailure(token)
+                }, 2, TimeUnit.SECONDS)
+            }
             configuredWidth = w
             configuredHeight = h
             adaptiveEnabled = adaptive
@@ -898,6 +913,7 @@ class VideoDecoder(
                 runCatching {
                     executor.execute {
                         if (codec === c) {
+                            if (configuredCodec == HEVC_444) onChromaFailure(decoderToken)
                             releaseCodecLocked()
                             waitForKeyframe()
                         }

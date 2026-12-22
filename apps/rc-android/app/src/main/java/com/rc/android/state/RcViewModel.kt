@@ -92,6 +92,7 @@ import com.rc.android.nativebridge.NativeCallback
 import com.rc.android.nativebridge.RcNative
 import com.rc.android.update.AppUpdater
 import com.rc.android.video.VideoDecoder
+import com.rc.android.video.Hevc444
 import androidx.core.content.IntentCompat
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.ensureActive
@@ -794,6 +795,15 @@ class RcViewModel : ViewModel(), NativeCallback {
                 _ui.update { it.withDecodedFrame(sessionGen.get(), token, width, height) }
             }
         },
+        onChromaFailure = { token ->
+            mainHandler.post {
+                if (sessionGen.get() == token && _ui.value.decoder444) {
+                    _ui.update { it.copy(decoder444 = false, active444 = false) }
+                    syncHostQuality()
+                    showToast(if (fileStrings.isEn) "4:4:4 decoding failed. Using 4:2:0." else "4:4:4 解码失败，本次连接已改用 4:2:0")
+                }
+            }
+        },
         onDecodeError = { token, msg ->
             mainHandler.post { if (sessionGen.get() == token) showToast(msg) }
         },
@@ -1290,6 +1300,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenWidthPx: Int,
         screenHeightPx: Int,
         screenHz: Int = 60,
+        watchOnly: Boolean = false,
+        projection: RunningWindowItem? = null,
     ) {
         val gen = beginSessionGeneration()
         appContext?.let(unlockPower::configure)
@@ -1310,6 +1322,8 @@ class RcViewModel : ViewModel(), NativeCallback {
             it.withoutSession().copy(
                 layer = AppLayer.Hub,
                 activeDevice = device,
+                watchOnly = watchOnly || projection != null,
+                projectedWindow = projection,
                 sessionPhase = SessionPhase.Connecting,
                 sessionMessage = "正在连接 ${device.name}…",
                 phoneSpec = phoneSpec,
@@ -1323,7 +1337,11 @@ class RcViewModel : ViewModel(), NativeCallback {
         val initRelayOnly = devQuality.relayOnly
         sessionCtrlExecutor.execute {
             if (sessionGen.get() != gen) return@execute
-            val err = RcNative.nativeConnect(
+            // 探测只在后台执行，JNI 读取缓存，不在原生会话锁内创建解码器。
+            val decoder444 = Hevc444.supported
+            if (sessionGen.get() != gen) return@execute
+            _ui.update { if (sessionGen.get() == gen) it.copy(decoder444 = decoder444) else it }
+            val err = RcNative.nativeConnectSession(
                 device.id,
                 initFitW,
                 initFitH,
@@ -1332,6 +1350,9 @@ class RcViewModel : ViewModel(), NativeCallback {
                 screenWidthPx,
                 screenHeightPx,
                 screenHz,
+                watchOnly || projection != null,
+                projection?.hwnd ?: 0L,
+                projection?.appKey.orEmpty(),
                 gen,
             )
             if (err.isEmpty()) {
@@ -1353,10 +1374,28 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun reconnectActive(screenWidthPx: Int, screenHeightPx: Int, screenHz: Int = 60) {
-        val dev = _ui.value.activeDevice ?: return
-        connectToDevice(devices.value.firstOrNull { it.id == dev.id } ?: dev, screenWidthPx, screenHeightPx, screenHz)
+        val st = _ui.value
+        val dev = st.activeDevice ?: return
+        connectToDevice(devices.value.firstOrNull { it.id == dev.id } ?: dev, screenWidthPx, screenHeightPx, screenHz,
+            st.watchOnly, st.projectedWindow)
     }
 
+    fun projectWindow(width: Int, height: Int, hz: Int) {
+        val st = _ui.value
+        val window = st.activeWindow ?: return
+        if (st.watchOnly || !st.sessionActions || window.hwnd == 0L || window.minimized ||
+            st.sessionPhase != SessionPhase.Connected || st.windows.none { it.hwnd == window.hwnd && it.appKey == window.appKey }) return
+        connectToDevice(st.activeDevice ?: return, width, height, hz, projection = window)
+    }
+
+    fun requestInput() {
+        val st = _ui.value
+        if (!st.watchOnly || !st.sessionActions || st.inputGranted || st.requestingInput ||
+            st.projectedWindow != null || st.sessionPhase != SessionPhase.Connected) return
+        val token = sessionGen.get()
+        _ui.update { it.copy(requestingInput = true) }
+        sessionCtrlExecutor.execute { RcNative.nativeRequestInput(token) }
+    }
     fun enterFullscreen() {
         val st = _ui.value
         if (st.layer == AppLayer.Hub) {
@@ -1825,7 +1864,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             val autoFps = q.fpsPreset == 0
             val fps = if (autoFps) 60 else q.fpsPreset.coerceIn(15, 240)
             val kbps = if (q.mbpsPreset <= 0) 0 else q.mbpsPreset * 1000
-            RcNative.nativeSetQuality(fitW, fitH, shortSide, fps, kbps, q.yuv444, autoFps)
+            RcNative.nativeSetQuality(fitW, fitH, shortSide, fps, kbps, q.yuv444 && st.decoder444, autoFps)
         }
     }
 
@@ -2261,6 +2300,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     private fun maybeAutoOpenNoDisplay(st: RcUiState): RcUiState {
+        if (st.watchOnly) return st
         val shouldOpen = st.sessionPhase == SessionPhase.Connected &&
             !st.hostMac &&
             st.hintCode == HINT_NO_DISPLAY &&
@@ -2296,6 +2336,8 @@ class RcViewModel : ViewModel(), NativeCallback {
             maybeAutoOpenNoDisplay(
                 st.copy(
                     sessionPhase = phase,
+                    requestingInput = !resetGamepad && st.requestingInput,
+                    inputGranted = !resetGamepad && st.inputGranted,
                     hostSupportsMultiTouch = if (phase == SessionPhase.Connected || phase == SessionPhase.Paused) st.hostSupportsMultiTouch else false,
                     pendingPrivacy = if (phase == SessionPhase.Connected) st.pendingPrivacy else null,
                     hostSupportsPower = !resetGamepad && st.hostSupportsPower,
@@ -2315,7 +2357,8 @@ class RcViewModel : ViewModel(), NativeCallback {
             if (sessionGen.get() == sessionToken) {
                 if (resetGamepad) unlockPower.reset()
                 clipboardSync?.session(sessionToken.takeIf {
-                    phase == SessionPhase.Connected || phase == SessionPhase.Paused
+                    !_ui.value.watchOnly && (
+                        phase == SessionPhase.Connected || phase == SessionPhase.Paused)
                 })
                 if (phase == SessionPhase.Connected) clipboardSync?.resume()
             }
@@ -2642,6 +2685,28 @@ class RcViewModel : ViewModel(), NativeCallback {
         _hostCursor.value = HostCursor(visible, x, y)
     }
 
+    override fun onSessionActions(sessionToken: Long, supported: Boolean) {
+        _ui.update { st ->
+            if (sessionToken != sessionGen.get()) st else st.copy(sessionActions = supported,
+                requestingInput = supported && st.requestingInput, inputGranted = supported && st.inputGranted)
+        }
+    }
+
+    override fun onInputDecision(sessionToken: Long, allowed: Boolean) {
+        if (sessionToken != sessionGen.get()) return
+        _ui.update { st ->
+            if (!st.requestingInput || sessionToken != sessionGen.get()) st
+            else st.copy(requestingInput = false, inputGranted = allowed)
+        }
+        if (!allowed) showToast(if (fileStrings.isEn) "Not approved. Still view-only." else "未获同意，仍为仅观看")
+    }
+    override fun supportsHevc444(): Boolean = _ui.value.decoder444
+
+    override fun onChroma(sessionToken: Long, available: Boolean, active: Boolean) {
+        _ui.update {
+            if (sessionToken == sessionGen.get()) it.copy(host444 = available, active444 = active) else it
+        }
+    }
     override fun onTouchCapability(sessionToken: Long, supported: Boolean) {
         if (sessionGen.get() != sessionToken) return
         if (!supported) confirmedTouchMonitor = -1

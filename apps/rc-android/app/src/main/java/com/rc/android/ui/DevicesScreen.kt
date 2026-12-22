@@ -64,6 +64,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
@@ -143,6 +144,7 @@ fun DevicesScreen(
     openAddSheetTrigger: Int = 0,
     animationsActive: Boolean = true,
     onSelectDevice: (DeviceItem) -> Unit,
+    onWatchDevice: (DeviceItem) -> Unit,
     onRememberDevice: (DeviceItem) -> Unit,
     onAgreeRemember: (DeviceItem) -> Unit,
     onRefuseRemember: (DeviceItem) -> Unit,
@@ -478,6 +480,7 @@ fun DevicesScreen(
                                 },
                                 onCancelRename = { renamingDeviceId = null },
                                 onSelectDevice = onSelectDevice,
+                                onWatchDevice = onWatchDevice,
                                 onRememberDevice = onRememberDevice,
                                 onAgreeRemember = onAgreeRemember,
                                 onRefuseRemember = onRefuseRemember,
@@ -541,6 +544,7 @@ fun DevicesScreen(
                                 },
                                 onCancelRename = { renamingDeviceId = null },
                                 onSelectDevice = onSelectDevice,
+                                onWatchDevice = onWatchDevice,
                                 onRememberDevice = onRememberDevice,
                                 onAgreeRemember = onAgreeRemember,
                                 onRefuseRemember = onRefuseRemember,
@@ -1042,6 +1046,7 @@ private fun LazyListScope.deviceGroupItems(
     onCommitRename: (DeviceItem, String) -> Unit,
     onCancelRename: () -> Unit,
     onSelectDevice: (DeviceItem) -> Unit,
+    onWatchDevice: (DeviceItem) -> Unit,
     onRememberDevice: (DeviceItem) -> Unit,
     onAgreeRemember: (DeviceItem) -> Unit,
     onRefuseRemember: (DeviceItem) -> Unit,
@@ -1092,6 +1097,7 @@ private fun LazyListScope.deviceGroupItems(
                                 onForget = { onForgetDevice(device) },
                                 onRetry = { onRetryDevice(device) },
                                 onSendFiles = { onSendFiles(device) },
+                                onWatch = { onWatchDevice(device) },
                                 onSendText = { onSendText(device) },
                             )
                         }
@@ -1132,6 +1138,7 @@ private fun LazyListScope.deviceGroupItems(
                                 onForget = { onForgetDevice(device) },
                                 onRetry = { onRetryDevice(device) },
                                 onSendFiles = { onSendFiles(device) },
+                                onWatch = { onWatchDevice(device) },
                                 onSendText = { onSendText(device) },
                             )
                         }
@@ -1163,6 +1170,7 @@ private fun DeviceRow(
     onForget: () -> Unit,
     onRetry: () -> Unit,
     onSendFiles: () -> Unit,
+    onWatch: () -> Unit,
     onSendText: () -> Unit,
 ) {
     val c = RcThemeColors.current
@@ -1380,6 +1388,7 @@ private fun DeviceRow(
                         onRetry = onRetry,
                         onForget = onForget,
                         onSendFiles = onSendFiles,
+                        onWatch = onWatch,
                         onSendText = onSendText,
                     )
                 }
@@ -1407,6 +1416,7 @@ private fun DeviceRow(
                         onRetry = onRetry,
                         onForget = onForget,
                         onSendFiles = onSendFiles,
+                        onWatch = onWatch,
                         onSendText = onSendText,
                     )
                 }
@@ -1527,6 +1537,7 @@ private fun DeviceMenuAnchor(
     onRetry: () -> Unit,
     onForget: () -> Unit,
     onSendFiles: () -> Unit,
+    onWatch: () -> Unit,
     onSendText: () -> Unit,
 ) {
     val c = RcThemeColors.current
@@ -1585,6 +1596,11 @@ private fun DeviceMenuAnchor(
             ) {
                 Column(modifier = Modifier.padding(6.dp)) {
                     if (device.form != "phone" && device.form != "tablet") {
+                        if (device.isOnline) PopoverMenuItem(
+                            label = if (s.isEn) "View only" else "仅观看",
+                            icon = Icons.Rounded.Visibility,
+                            onClick = { onExpandedChange(false); onWatch() },
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),

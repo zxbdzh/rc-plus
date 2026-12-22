@@ -259,6 +259,7 @@ internal fun FullscreenControlCenterPopover(
                         gameMouseArmed = gameMouseArmed,
                         onCaptureMouse = onCaptureMouse,
                         onNavigate = onNavigate,
+                        onDisconnect = onDisconnect,
                     )
 
                     ControlCenterPage.Display -> ControlCenterDisplayPage(
@@ -401,6 +402,7 @@ private fun ControlCenterRootPage(
     gameMouseArmed: Boolean,
     onCaptureMouse: ((Boolean) -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
+    onDisconnect: () -> Unit,
 ) {
     val s = RcL10n.current
     val stats = liveStats.value
@@ -446,6 +448,33 @@ private fun ControlCenterRootPage(
         P2MenuSep(verticalPadding = 0.dp)
         Spacer(modifier = Modifier.height(7.dp))
 
+        if (state.watchOnly) {
+            // 即使已接管键鼠，也没有音频、隐私屏或显示器管理权限。
+            if (state.projectedWindow == null && state.monitors.size > 1) {
+                P2SectionLabel(s.fsCurrentDisplay)
+                P2SegmentedBar(
+                    options = state.monitors.mapIndexed { index, m ->
+                        index to s.monitorTitle(m.index, m.primary, m.isVirtual, m.slot)
+                    },
+                    selectedValue = state.currentMonitorIndex.coerceIn(0, state.monitors.lastIndex),
+                    onSelect = onSelectMonitor,
+                )
+            }
+            P2NavRow(
+                icon = Icons.Rounded.Tune,
+                title = s.fsNavQualityTitle,
+                subtitle = s.fsNavQualitySub,
+                summary = qualitySummary,
+                onClick = { onNavigate(ControlCenterPage.Quality) },
+            )
+            P2ActionRow(
+                title = s.fsDisconnectRemote,
+                danger = true,
+                trailingIcon = Icons.Rounded.PowerSettingsNew,
+                onClick = onDisconnect,
+            )
+            return@Column
+        }
         // Current monitor segmented switcher + "+" button + "管理 ›" link
         P2SubHeaderLinkRow(
             left = s.fsCurrentDisplay,
@@ -876,13 +905,21 @@ private fun ControlCenterQualityPage(
 
         P2MenuSep()
 
-        P2SectionLabel(s.fsChromaTitle)
-        P2SegmentedBar(
-            options = chromaOptions,
-            selectedValue = if (q.yuv444) 1 else 0,
-            onSelect = { v -> onUpdateQuality { it.copy(yuv444 = v == 1) } },
-            modifier = Modifier.padding(bottom = 6.dp),
-        )
+        val chroma = when {
+            !state.decoder444 -> if (s.isEn) "4:2:0 · Device cannot decode 4:4:4" else "4:2:0 · 本机暂不能解码 4:4:4"
+            state.active444 -> "4:4:4"
+            !state.host444 -> if (s.isEn) "4:2:0 · Host unavailable for 4:4:4" else "4:2:0 · 电脑当前不支持 4:4:4"
+            else -> "4:2:0"
+        }
+        P2SectionLabel("${s.fsChromaTitle} · $chroma")
+        if (state.decoder444 && state.host444) {
+            P2SegmentedBar(
+                options = chromaOptions,
+                selectedValue = if (q.yuv444) 1 else 0,
+                onSelect = { v -> onUpdateQuality { it.copy(yuv444 = v == 1) } },
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+        }
 
         if (showRouteOption) {
             P2ToggleRow(

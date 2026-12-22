@@ -187,6 +187,8 @@ fun HubScreen(
     liveStats: State<LiveStats>,
     onBackToDevices: () -> Unit,
     onEnterFullscreen: () -> Unit,
+    onProjectWindow: () -> Unit,
+    onRequestInput: () -> Unit,
     onFocusWindow: (RunningWindowItem) -> Unit,
     onMoveWindowToMonitor: (RunningWindowItem, Int) -> Unit = { _, _ -> },
     onSelectMonitor: (Int) -> Unit,
@@ -413,8 +415,8 @@ fun HubScreen(
                 dockRoom = dockRoom,
             ).sideBySide
             val compactBar = sideBySide && maxHeight < 520.dp
-            val showSpacesPill = state.sessionPhase == SessionPhase.Connected || state.monitors.isNotEmpty()
-            val canCreateVirtual = state.sessionPhase == SessionPhase.Connected &&
+            val showSpacesPill = state.projectedWindow == null && (state.sessionPhase == SessionPhase.Connected || state.monitors.isNotEmpty())
+            val canCreateVirtual = !state.watchOnly && state.sessionPhase == SessionPhase.Connected &&
                 state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS
 
             var sideDockX by remember { mutableStateOf(0f) }
@@ -440,7 +442,7 @@ fun HubScreen(
                     // Right window card grid spans full screen height and scrolls smoothly under the
                     // floating top bar with a soft top-edge feather fade (no mid-air hard clip).
                     // Dock sits strictly under the left TV, so right cards only need 24dp bottom breathing room.
-                    MissionControlWindowsSection(
+                    if (!state.watchOnly) MissionControlWindowsSection(
                         windows = orderedWindows,
                         appIcons = assets.appIcons,
                         windowThumbs = assets.windowThumbs,
@@ -470,6 +472,8 @@ fun HubScreen(
                         halo = halo,
                         isDropHot = isTvDropHot,
                         onEnterFullscreen = onEnterFullscreen,
+                        onProjectWindow = onProjectWindow,
+                        onRequestInput = onRequestInput,
                         onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                         onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
                         onReconnect = onReconnect,
@@ -516,8 +520,8 @@ fun HubScreen(
                                 hotMonitorIndex = hotMonitorPillIndex,
                                 onMonitorPillBounds = { idx, rect -> monitorPillBounds[idx] = rect },
                                 onSelect = onSelectMonitor,
-                                onOpenCreate = if (state.hostMac) null else onOpenCreateVirtualDisplay,
-                                onCloseVirtual = if (state.hostMac) null else onCloseVirtualDisplay,
+                                onOpenCreate = if (state.hostMac || state.watchOnly) null else onOpenCreateVirtualDisplay,
+                                onCloseVirtual = if (state.hostMac || state.watchOnly) null else onCloseVirtualDisplay,
                             )
                         }
                     }
@@ -562,7 +566,7 @@ fun HubScreen(
                         }
                         // Isolate glassBackdropSource strictly to the window grid that scrolls
                         // behind the floating TV tray and Dock — never wrap animated HubLiveDesktop inside it.
-                        MissionControlWindowsSection(
+                        if (!state.watchOnly) MissionControlWindowsSection(
                             windows = orderedWindows,
                             appIcons = assets.appIcons,
                             windowThumbs = assets.windowThumbs,
@@ -594,6 +598,8 @@ fun HubScreen(
                             backdrop = glassBackdrop,
                             isDropHot = isTvDropHot,
                             onEnterFullscreen = onEnterFullscreen,
+                            onProjectWindow = onProjectWindow,
+                            onRequestInput = onRequestInput,
                             onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                             onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
                             onReconnect = onReconnect,
@@ -953,8 +959,8 @@ private fun WideHubTopBar(
                     hotMonitorIndex = hotMonitorIndex,
                     onMonitorPillBounds = onMonitorPillBounds,
                     onSelect = onSelectMonitor,
-                    onOpenCreate = if (state.hostMac) null else onOpenCreateVirtualDisplay,
-                    onCloseVirtual = if (state.hostMac) null else onCloseVirtualDisplay,
+                    onOpenCreate = if (state.hostMac || state.watchOnly) null else onOpenCreateVirtualDisplay,
+                    onCloseVirtual = if (state.hostMac || state.watchOnly) null else onCloseVirtualDisplay,
                 )
             }
         }
@@ -1357,6 +1363,29 @@ internal fun showHubNoDisplay(phase: SessionPhase, hintCode: Int): Boolean =
         phase == SessionPhase.WaitingConsent || phase == SessionPhase.Connected)
 
 @Composable
+internal fun SessionAction(state: RcUiState, requestInput: () -> Unit, modifier: Modifier, project: (() -> Unit)? = null) {
+    val en = RcL10n.current.isEn
+    val canProject = project != null && state.sessionActions && !state.watchOnly && state.activeWindow?.minimized == false
+    val canRequest = state.watchOnly && state.projectedWindow == null && state.sessionActions && !state.requestingInput && !state.inputGranted
+    val label = when {
+        canProject -> if (en) "Stream this window" else "只投此窗口"
+        !state.watchOnly -> return
+        state.projectedWindow != null -> if (en) "Window only" else "单窗口投送"
+        state.inputGranted -> if (en) "In control" else "已接管键鼠"
+        state.requestingInput -> if (en) "Waiting for approval…" else "等待对方同意…"
+        canRequest -> if (en) "View only · Take control" else "仅观看 · 接管键鼠"
+        else -> if (en) "View only" else "仅观看"
+    }
+    Box(modifier.heightIn(min = 48.dp).clickable(enabled = canRequest || canProject) {
+        if (canProject) project?.invoke() else requestInput()
+    }, contentAlignment = Alignment.Center) {
+        Text(label, color = Color.White, fontSize = 12.sp, maxLines = 1,
+            modifier = Modifier.clip(RoundedCornerShape(18.dp)).background(Color(0xCB14161C))
+                .padding(horizontal = 12.dp, vertical = 8.dp))
+    }
+}
+
+@Composable
 private fun HubLiveDesktop(
     state: RcUiState,
     tvWidthDp: Float,
@@ -1364,6 +1393,8 @@ private fun HubLiveDesktop(
     cornerRadius: Dp,
     halo: HaloState,
     onEnterFullscreen: () -> Unit,
+    onProjectWindow: () -> Unit,
+    onRequestInput: () -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onInstallVirtualDisplayDriver: () -> Unit,
     onReconnect: () -> Unit,
@@ -1618,6 +1649,9 @@ private fun HubLiveDesktop(
                 modifier = Modifier.fillMaxSize(),
             )
 
+            if (isLive && state.hasFirstFrame && !noDisplay) {
+                SessionAction(state, onRequestInput, Modifier.align(Alignment.TopStart).padding(6.dp), onProjectWindow)
+            }
             // Bottom-right translucent glass "进入全屏" pill matching android.html `.tv-full`
             if (isLive && state.hasFirstFrame && !noDisplay) {
                 Row(
@@ -1710,7 +1744,9 @@ private fun HubLiveDesktop(
                             .then(if (showNoDisplay) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                     ) {
                         if (showNoDisplay) {
-                            if (state.hostMac) {
+                            if (state.watchOnly) {
+                                Text(s.vdNoDisplayTitle, color = overInk)
+                            } else if (state.hostMac) {
                                 MacNoDisplayHintContent(compact = true)
                             } else {
                                 NoDisplayHintContent(

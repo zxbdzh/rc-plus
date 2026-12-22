@@ -112,6 +112,31 @@ impl JniCallback {
 }
 
 impl Callback for JniCallback {
+    fn supports_hevc444(&self) -> bool {
+        let mut supported = false;
+        self.with_env(|env, obj| {
+            supported = env.call_method(obj, "supportsHevc444", "()Z", &[]).and_then(|v| v.z()).unwrap_or(false);
+        });
+        supported
+    }
+
+    fn on_session_actions(&self, token: u64, supported: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(obj, "onSessionActions", "(JZ)V", &[JValue::Long(token as jlong), JValue::Bool(supported.into())]);
+        });
+    }
+
+    fn on_input_decision(&self, token: u64, allowed: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(obj, "onInputDecision", "(JZ)V", &[JValue::Long(token as jlong), JValue::Bool(allowed.into())]);
+        });
+    }
+    fn on_chroma(&self, token: u64, available: bool, active: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(obj, "onChroma", "(JZZ)V", &[JValue::Long(token as jlong),
+                JValue::Bool(available.into()), JValue::Bool(active.into())]);
+        });
+    }
     fn on_file_pending(&self, json: &str) {
         self.file_event(rc_mobile::files::PENDING_CALLBACK, json);
     }
@@ -906,7 +931,7 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativePasteCode
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnectSession(
     mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
     id_hex: JString<'_>,
@@ -917,11 +942,14 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
     screen_w: jint,
     screen_h: jint,
     screen_hz: jint,
+    read_only: jboolean,
+    hwnd: jlong,
+    app_key: JString<'_>,
     session_token: jlong,
 ) -> jstring {
     let id = jstr(&mut env, id_hex);
     let res = match get_engine() {
-        Some(eng) => eng.connect_with_watch_windows_token(
+        Some(eng) => eng.connect_desktop(
             &id,
             fit_w.clamp(0, u16::MAX as i32) as u16,
             fit_h.clamp(0, u16::MAX as i32) as u16,
@@ -932,6 +960,12 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
             screen_hz.clamp(0, u16::MAX as i32) as u16,
             rc_proto::proto::WIN_WATCH_FULL,
             session_token as u64,
+            None,
+            if hwnd != 0 {
+                engine::DesktopMode::Window(rc_proto::proto::WindowTarget {
+                    hwnd: hwnd as u64, app_key: jstr(&mut env, app_key),
+                })
+            } else if read_only != 0 { engine::DesktopMode::Watch } else { engine::DesktopMode::Control },
         ),
         None => Err(anyhow::anyhow!("{}", rc_proto::i18n::tr("引擎尚未初始化", "Engine not initialized"))),
     };
@@ -939,6 +973,13 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
         Ok(()) => to_jstring(&mut env, ""),
         Err(e) => to_jstring(&mut env, &format!("{e:#}")),
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRequestInput(
+    _env: JNIEnv<'_>, _cls: JClass<'_>, token: jlong,
+) {
+    if let Some(eng) = get_engine() { eng.request_input(token as u64); }
 }
 
 #[unsafe(no_mangle)]

@@ -531,6 +531,14 @@ data class RcUiState(
     val sessionPhase: SessionPhase = SessionPhase.Idle,
     val sessionMessage: String = "",
     val streamMeta: StreamMeta = StreamMeta(),
+    val decoder444: Boolean = false,
+    val host444: Boolean = false,
+    val active444: Boolean = false,
+    val watchOnly: Boolean = false,
+    val projectedWindow: RunningWindowItem? = null,
+    val sessionActions: Boolean = false,
+    val requestingInput: Boolean = false,
+    val inputGranted: Boolean = false,
     val quality: QualityPrefs = QualityPrefs(),
     val audio: AudioState = AudioState(),
     val monitors: List<MonitorInfo> = emptyList(),
@@ -580,6 +588,9 @@ data class RcUiState(
     val feedbackPrefs: FeedbackPrefs = FeedbackPrefs(),
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
 ) {
+    // 接管只改变键鼠权限；系统控制、手柄和剪贴板仍按原始会话模式判断。
+    val canUseKeyboardMouse: Boolean
+        get() = projectedWindow == null && (!watchOnly || inputGranted)
     val dpiMonitor: MonitorInfo?
         get() = monitors.getOrNull(currentMonitorIndex)?.takeIf {
             sessionPhase == SessionPhase.Connected && it.id.isNotEmpty() && it.dpiSteps.isNotEmpty()
@@ -615,6 +626,14 @@ data class RcUiState(
         hintCode = 0,
         hintMessage = "",
         hasFirstFrame = false,
+        decoder444 = false,
+        host444 = false,
+        active444 = false,
+        watchOnly = false,
+        projectedWindow = null,
+        sessionActions = false,
+        requestingInput = false,
+        inputGranted = false,
         hostSupportsMultiTouch = false,
         hostSupportsPower = false,
         hostMac = false,

@@ -32,6 +32,10 @@ interface NativeCallback {
     fun onImeTarget(sessionToken: Long, seq: Long, field: Long)
     fun onRelativeMouse(sessionToken: Long, active: Boolean)
     fun onTouchCapability(sessionToken: Long, supported: Boolean)
+    fun supportsHevc444(): Boolean
+    fun onChroma(sessionToken: Long, available: Boolean, active: Boolean)
+    fun onSessionActions(sessionToken: Long, supported: Boolean)
+    fun onInputDecision(sessionToken: Long, allowed: Boolean)
     /** The host is a Mac: the session shows the Mac keyboard, shortcuts and controls. */
     fun onHostMac(sessionToken: Long, mac: Boolean)
     fun onUnlockOffer(sessionToken: Long, nonce: ByteArray, recipient: ByteArray, account: ByteArray, binding: ByteArray)
@@ -79,7 +83,7 @@ object RcNative {
     external fun nativeOnForeground()
     external fun nativeOnBackground()
     external fun nativePasteCode(text: String): String
-    external fun nativeConnect(
+    external fun nativeConnectSession(
         idHex: String,
         fitW: Int,
         fitH: Int,
@@ -88,10 +92,14 @@ object RcNative {
         screenW: Int,
         screenH: Int,
         screenHz: Int,
+        watchOnly: Boolean,
+        windowHandle: Long,
+        windowApp: String,
         sessionToken: Long,
     ): String
     external fun nativeSetRelayOnly(relayOnly: Boolean)
     external fun nativeDisconnect()
+    external fun nativeRequestInput(sessionToken: Long)
     external fun nativeSelectMonitor(index: Int)
     external fun nativeSetMonitorDpi(monitorId: String, dpiPercent: Int)
     external fun nativeSetRememberMonitorDpi(idHex: String, sessionToken: Long, enabled: Boolean)

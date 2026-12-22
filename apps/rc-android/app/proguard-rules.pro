@@ -31,6 +31,10 @@
     public void onImeTarget(long, long, long);
     public void onRelativeMouse(long, boolean);
     public void onTouchCapability(long, boolean);
+    public boolean supportsHevc444();
+    public void onChroma(long, boolean, boolean);
+    public void onSessionActions(long, boolean);
+    public void onInputDecision(long, boolean);
     public void onHostMac(long, boolean);
     public void onUnlockOffer(long, byte[], byte[], byte[], byte[]);
     public void onUnlockResult(long, byte[], int);

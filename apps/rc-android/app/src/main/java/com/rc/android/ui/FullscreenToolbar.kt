@@ -753,7 +753,7 @@ internal fun FullscreenCapsuleOverlay(
                     sep()
 
                     val isTrackpad = state.touchMode == TouchMode.Trackpad
-                    CapsuleItem(
+                    if (state.canUseKeyboardMouse) CapsuleItem(
                         g = capsuleGrow,
                         compact = isLandCap,
                         vertical = isVertCap,
@@ -823,9 +823,9 @@ internal fun FullscreenCapsuleOverlay(
                         }
                     }
 
-                    sep()
+                    if (state.canUseKeyboardMouse || zoomScale > 1.02f) sep()
 
-                    CapsuleItem(
+                    if (state.canUseKeyboardMouse) CapsuleItem(
                         g = capsuleGrow,
                         compact = isLandCap,
                         vertical = isVertCap,

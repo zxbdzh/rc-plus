@@ -231,6 +231,7 @@ fun FullscreenScreen(
     menuExpanded: Boolean,
     onMenuExpandedChange: (Boolean) -> Unit,
     onReturnToHub: () -> Unit,
+    onRequestInput: () -> Unit,
     onDisconnect: () -> Unit,
     onToggleOrientation: () -> Unit,
     onSetTouchMode: (TouchMode) -> Unit,
@@ -552,7 +553,7 @@ fun FullscreenScreen(
         }
     }
     var externalMouseActive by remember { mutableStateOf(false) }
-    val gameMouseAvailable = gameMouse != null && state.sessionPhase == SessionPhase.Connected &&
+    val gameMouseAvailable = gameMouse != null && state.canUseKeyboardMouse && state.sessionPhase == SessionPhase.Connected &&
         state.hasFirstFrame && !inputBarOpen && !imeShown && !state.createDisplayOpen &&
         !state.virtualGamepadOpen && !state.virtualKbmOpen && !kbmEditing &&
         !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
@@ -597,6 +598,7 @@ fun FullscreenScreen(
         if (state.sessionPhase == SessionPhase.Connected &&
             state.hasFirstFrame &&
             !wasReconnect &&
+            state.canUseKeyboardMouse &&
             !menuExpanded &&
             !inputBarOpen &&
             !state.virtualGamepadOpen &&
@@ -660,7 +662,11 @@ fun FullscreenScreen(
         }
     }
 
+    LaunchedEffect(state.canUseKeyboardMouse) {
+        if (!state.canUseKeyboardMouse && inputBarOpen) toggleKeyboard()
+    }
     fun handleThreeFingerKeyboard() {
+        if (!state.canUseKeyboardMouse) return
         when (resolveThreeFingerKeyboardAction(
             state.feedbackPrefs.threeFingerAutoIme, inputBarOpen, morphImeMode, imeShown, imeTargetVisible,
         )) {
@@ -1620,7 +1626,9 @@ fun FullscreenScreen(
                         .background(Color(0xCC0B0C10)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (state.hostMac) {
+                    if (state.watchOnly) {
+                        Text(s.vdNoDisplayTitle, color = Color.White)
+                    } else if (state.hostMac) {
                         MacNoDisplayHintContent(compact = false)
                     } else {
                         NoDisplayHintContent(
@@ -1704,6 +1712,9 @@ fun FullscreenScreen(
             )
         }
 
+        if (state.watchOnly && state.sessionPhase == SessionPhase.Connected && !menuExpanded && !inputBarOpen) {
+            SessionAction(state, onRequestInput, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(8.dp))
+        }
         if (gameMouse?.armed == true && !kbmEditing) {
             Text(
                 text = if (gameMouse.granted) {
