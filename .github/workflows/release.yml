@@ -166,8 +166,12 @@ jobs:
         run: |
           cargo test --locked -p rc-proto -p rc-unlock -p rc-viewer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p rc-net --lib referee:: -- --format pretty --color never | Tee-Object -Variable routes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($routes -like 'test *rollback_preserves_exponential_backoff_across_candidate_churn ... ok')) { throw 'Missing path backoff regression test' }
           # 主机端的关机权限和回执测试在 host 模块，单靠 power:: 不会执行它们。
           $filters = @(
+            'video_tx::', 'ctrl_tx_stamps_only_input_and_reconnect_drain_drops_stale_inputs',
             'plus_manifest_sources_', 'plus_downloads_', 'plus_takeover_', 'windows_lobby_update_handoff', 'service_key_from_scm_command', 'remote_update_',
             'remote_update_and_power_actions_', 'lobby_power_menu_clicks_', 'lobby_power_prompt_targets_', 'unlock_auth_failure_stays_',
             'viewer_unlock', 'host_unlock', 'logon_handoff::', 'unlock_auth::', 'power::', 'authorize_power', 'after_power_reply', 'more_menu_shows_power'
