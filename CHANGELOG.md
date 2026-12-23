@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0-1
+
+- 同步上游 1.5.0：新增 HarmonyOS NEXT 客户端与插件体系，Windows 改用 WGC 抓屏并修复双光标，Liquid Glass 支持通透度滑块，Linux 桌面端对齐（上游 Linux 与 HarmonyOS 构建不随 RC Plus 发布）。
+- 传输层改用上游原生 BBRv3 与单一中继通道，移除自研 PathReferee 与 `KeyReady` 锁步；弱网下码率塌缩与恢复停顿减少，同一 IPv6 前缀下多条候选线路不再来回切换。
+- Android 保留自用键盘：直输、翻页、三指快捷键与 Draft/Direct 输入法继续走原逻辑，不采用上游 EditText 重构。
+- 保持自用：EasyTier 联机插件、电源菜单与解锁流程；更新下载只在 gh-proxy.com 与 GitHub 直连之间回退（ghfast.top 镜像已失效，移除）。
+- 请两端一起升级：新传输与旧版本混用可能连不上或花屏。
+
 ## 1.3.6-19
 
 - 网络：无线网络时延整体偏高且波动较大时，不再被误判为拥塞并骤降码率。
