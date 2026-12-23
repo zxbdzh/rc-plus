@@ -19,14 +19,16 @@ use iroh::{EndpointId, SecretKey};
 #[cfg(not(windows))]
 use std::io::BufRead;
 use std::io::Write;
-use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, host::HostArgs, install, log, net::{self, PathKind}, node};
+#[cfg(win_mac_desktop)]
+use crate::host::HostArgs;
+use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, install, log, net::{self, PathKind}, node};
 use crate::view::power::PowerAction;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snap {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub easytier: String,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub easytier_available: bool,
     pub me: String,
     /// The node runs in the service's helper.
@@ -289,7 +291,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
                 s.service = f[2] == "1";
                 s.form = f[3].parse().unwrap_or(0);
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             "easytier" => {s.easytier = g(1); s.easytier_available = g(2) == "1";}
             "settings" => {
                 s.name = g(1);
@@ -1048,10 +1050,21 @@ impl Sh {
     }
 
     fn start_local(self: &Arc<Self>) {
-        let host = HostArgs::defaults();
-        let mut opts = host.node_options(false);
-        opts.key = self.key.clone();
-        opts.lan = self.lan;
+        #[cfg(win_mac_desktop)]
+        let opts = {
+            let host = HostArgs::defaults();
+            let mut opts = host.node_options(false);
+            opts.key = self.key.clone();
+            opts.lan = self.lan;
+            opts
+        };
+        #[cfg(not(win_mac_desktop))]
+        let opts = node::Options {
+            key: self.key.clone(),
+            service: false,
+            allow: Vec::new(),
+            lan: self.lan,
+        };
         match self.rt.block_on(node::Node::start(opts)) {
             Ok(n) => {
                 log!("lobby: node running here");
@@ -1246,7 +1259,7 @@ impl Sh {
             let s = self.snap.lock().unwrap();
             (!s.me.is_empty()).then_some(s.boot)
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(not(windows))]
         let Some(want) = boot else { return false };
         #[cfg(windows)]
         let want = {
@@ -1375,13 +1388,13 @@ impl Sh {
                         }
                         if **cur != s {
                             // This edge is a transfer session, not proof that a file was saved.
-                            #[cfg(target_os = "macos")]
+                            #[cfg(unix)]
                             let transfer_started = !cur.files_active && s.files_active
                                 && !text.lines().any(|line| line == "file-text");
                             let next = Arc::new(s);
                             self.replace_snapshot(cur, Arc::clone(&next));
                             self.maybe_prewarm_outbound(&next);
-                            #[cfg(target_os = "macos")]
+                            #[cfg(unix)]
                             if transfer_started { super::tray::notify_transfer(); }
                             self.changed();
                         }
@@ -1547,7 +1560,7 @@ impl Backend {
     /// The preview's stand-in for a device asking to control this computer:
     /// the lobby's banner and the real confirmation popup, its answer only
     /// shown as a note. Again while it is open: the popup pulses.
-    #[cfg(feature = "preview")]
+    #[cfg(all(feature = "preview", win_mac_desktop))]
     pub fn preview_incoming(&self, name: &str) {
         if self.sh.snap.lock().unwrap().asking.is_some() {
             crate::consent::peek();
@@ -1565,7 +1578,7 @@ impl Backend {
     }
 
     /// Toggles the real host "being controlled" floating dark-glass capsule in preview builds.
-    #[cfg(feature = "preview")]
+    #[cfg(all(feature = "preview", win_mac_desktop))]
     pub fn preview_ctlbar(&self, name: &str) {
         static BAR: Mutex<Option<crate::ctlbar::Bar>> = Mutex::new(None);
         let mut slot = BAR.lock().unwrap();
@@ -1796,7 +1809,7 @@ impl Backend {
             }
             return Err(e);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         super::tray::reload_hotkeys();
         #[cfg(windows)]
         {
@@ -2065,15 +2078,29 @@ impl Backend {
         self.sh.changed();
     }
 
-    /// Installs (`true`) or removes the service: one UAC prompt.
+    #[cfg(not(win_mac_desktop))]
+    fn start_service_setup(&self, _install: bool) {
+        if PREVIEW {
+            return self.preview_only();
+        }
+        self.sh.note(
+            Tone::Warn,
+            crate::i18n::tr("Linux 不支持后台服务安装", "Background service installation is not supported on Linux"),
+        );
+    }
     pub fn service(&self, install: bool) {
+        #[cfg(win_mac_desktop)]
         self.start_service_setup(install, None);
+        #[cfg(not(win_mac_desktop))]
+        self.start_service_setup(install);
     }
 
+    #[cfg(win_mac_desktop)]
     pub fn service_after_deploy(&self, receipt: crate::deploy::DeployReceipt) {
         self.start_service_setup(true, Some(receipt));
     }
 
+    #[cfg(win_mac_desktop)]
     fn start_service_setup(&self, install: bool, receipt: Option<crate::deploy::DeployReceipt>) {
         if PREVIEW {
             return self.preview_only();

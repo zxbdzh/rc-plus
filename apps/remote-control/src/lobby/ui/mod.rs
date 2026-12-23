@@ -265,7 +265,7 @@ pub struct App {
     pub(super) spring_expand_at: Option<Instant>,
     hotkeys: Option<crate::hotkeys::Hotkeys>,
     hotkeys_load_failed: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     easytier: Option<plugins::RoomEditor>,
     recording: Option<settings::HotkeyRecording>,
     hotkeys_open: bool,
@@ -301,8 +301,11 @@ pub struct App {
     scroll_to_settings: Option<SettingsTarget>,
     highlight_settings: Option<(SettingsTarget, Instant)>,
     pub(super) focus_name: bool,
+    #[cfg(win_mac_desktop)]
     pub(super) skill_states: crate::term::SkillStates,
+    #[cfg(win_mac_desktop)]
     pub(super) ai_skill_expanded: bool,
+    #[cfg(win_mac_desktop)]
     pub(super) skill_export_picker: Option<card_files::SavePickResult>,
     self_update: SelfUpdate,
     net_check: NetCheck,
@@ -310,10 +313,14 @@ pub struct App {
     pub(super) host_only: bool,
     /// 远程运维与批量部署 UI 开关（默认隐藏，通过 `remote-control set fleet on` 开启）。
     pub(super) fleet_mode: bool,
+    #[cfg(windows)]
     vdisp: plugins::VdispUi,
+    #[cfg(windows)]
     gamepad: plugins::GamepadUi,
     #[cfg(windows)]
     auto_unlock: plugins::AutoUnlockUi,
+    #[cfg(target_os = "linux")]
+    blur_my_shell: plugins::BlurMyShellUi,
     pub(super) theme_diy_open: bool,
     pub(super) theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     pub(super) hosting_active: bool,
@@ -360,7 +367,7 @@ impl App {
             spring_expand_at: None,
             hotkeys: None,
             hotkeys_load_failed: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             easytier: None,
             recording: None,
             hotkeys_open: false,
@@ -375,7 +382,6 @@ impl App {
             why: None,
             confirm: None,
             text_send: None,
-            #[cfg(windows)]
             incoming_text: None,
             name: String::new(),
             saved: None,
@@ -392,17 +398,24 @@ impl App {
             scroll_to_settings: None,
             highlight_settings: None,
             focus_name: false,
+            #[cfg(win_mac_desktop)]
             skill_states: crate::term::skill_states(),
+            #[cfg(win_mac_desktop)]
             ai_skill_expanded: false,
+            #[cfg(win_mac_desktop)]
             skill_export_picker: None,
             self_update: SelfUpdate::default(),
             net_check: NetCheck::default(),
             host_only: false,
             fleet_mode: false,
+            #[cfg(windows)]
             vdisp: plugins::VdispUi::default(),
+            #[cfg(windows)]
             gamepad: plugins::GamepadUi::default(),
             #[cfg(windows)]
             auto_unlock: plugins::AutoUnlockUi::default(),
+            #[cfg(target_os = "linux")]
+            blur_my_shell: plugins::BlurMyShellUi::new(),
             theme_diy_open: false,
             theme_save_due: None,
             hosting_active: false,
@@ -527,6 +540,7 @@ impl host::LobbyApp for App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        #[cfg(win_mac_desktop)]
         if let Some(rx) = &self.skill_export_picker {
             match rx.try_recv() {
                 Ok(result) => {
@@ -570,11 +584,11 @@ impl host::LobbyApp for App {
             }
         }
         // The preview's demo states, on keys (F6: incoming consent, F8: host control capsule).
-        #[cfg(feature = "preview")]
+        #[cfg(all(feature = "preview", win_mac_desktop))]
         if ctx.input(|i| i.key_pressed(egui::Key::F6)) {
             self.b.preview_incoming("台式机");
         }
-        #[cfg(feature = "preview")]
+        #[cfg(all(feature = "preview", win_mac_desktop))]
         if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
             self.b.preview_ctlbar("台式机");
         }
@@ -805,6 +819,38 @@ impl host::LobbyApp for App {
                 self.spring_expand_at = None;
             }
         }
+        #[cfg(target_os = "linux")]
+        {
+            let drag_latch_id = Id::new("linux-bg-drag-sent");
+            let (primary_down, primary_pressed) =
+                ctx.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed()));
+            if !primary_down || primary_pressed {
+                ctx.data_mut(|d| d.insert_temp(drag_latch_id, false));
+            }
+            if primary_down
+                && self.dragging_dev.is_none()
+                && self.dragging_group.is_none()
+                && self.confirm.is_none()
+                && self.text_send.is_none()
+                && self.remote_cfg.is_none()
+                && self.qr.is_none()
+                && self.incoming_text.is_none()
+                && !ctx.egui_is_using_pointer()
+                && !ctx.data(|d| d.get_temp::<bool>(drag_latch_id).unwrap_or(false))
+            {
+                let drag_origin = ctx.input(|i| {
+                    let origin = i.pointer.press_origin()?;
+                    let pos = i.pointer.interact_pos()?;
+                    (origin.distance(pos) > 4.0).then_some(origin)
+                });
+                if let Some(origin) = drag_origin
+                    && ctx.layer_id_at(origin).is_some_and(|l| l.order == Order::Background)
+                {
+                    ctx.data_mut(|d| d.insert_temp(drag_latch_id, true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+            }
+        }
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 }
@@ -841,7 +887,7 @@ impl App {
             card_files::clear_text_input(ctx);
         }
         self.qr = None;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(e) = &mut self.easytier {
             e.clear_qr();
         }
@@ -923,14 +969,19 @@ impl App {
             if page != Page::Devices {
                 self.renaming = None;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if page != Page::Plugins
                 && let Some(e) = &mut self.easytier
             {
                 e.clear_qr();
             }
+            #[cfg(win_mac_desktop)]
             if page == Page::Plugins {
                 self.skill_states = crate::term::skill_states();
+            }
+            #[cfg(target_os = "linux")]
+            if page == Page::Plugins {
+                self.blur_my_shell.invalidate();
             }
             self.page = page;
             self.page_anim = Some(Instant::now());
@@ -941,7 +992,10 @@ impl App {
         self.why = None;
         if target == SettingsTarget::Vdisplay {
             self.set_page(Page::Plugins);
-            self.vdisp.expanded = true;
+            #[cfg(windows)]
+            {
+                self.vdisp.expanded = true;
+            }
         } else {
             self.set_page(Page::Settings);
         }

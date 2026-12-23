@@ -1,6 +1,6 @@
 pub const APP_VERSION: &str = env!("RC_APP_VERSION");
 
-#[cfg(any(test, win_mac_desktop))]
+#[cfg(any(test, win_mac_desktop, feature = "desktop"))]
 pub const GITHUB_URL: &str = "https://github.com/zxbdzh/rc-plus";
 
 #[cfg(windows)]
@@ -10,12 +10,12 @@ pub const MANIFEST: &str = "latest-macos.json";
 #[cfg(target_os = "linux")]
 pub const MANIFEST: &str = "latest-linux.json";
 
-#[cfg(any(test, win_mac_desktop))]
+#[cfg(any(test, feature = "desktop"))]
 pub fn manifest_urls() -> Vec<String> {
     manifest_urls_for(MANIFEST)
 }
 
-#[cfg(any(test, win_mac_desktop))]
+#[cfg(any(test, feature = "desktop"))]
 pub fn manifest_urls_for(manifest: &str) -> Vec<String> {
     github_mirrors(&format!("{GITHUB_URL}/releases/latest/download/{manifest}"))
 }

@@ -114,7 +114,7 @@ impl Node {
     /// Version of the local node command protocol, independent of the release version.
     pub(crate) const LOCAL_IPC_VERSION: u32 = 1;
 
-    #[cfg(any(test, win_mac_desktop))]
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn check_local_ipc_version(request: impl FnOnce(&str) -> Result<String>) -> Result<()> {
         let reply = request("ipc-version").context("could not check the running node's local IPC version")?;
         if reply != format!("ok\t{}", Self::LOCAL_IPC_VERSION) {
@@ -183,7 +183,7 @@ impl Node {
                     Err(e) => format!("err\t{e:#}"),
                 };
             }
-            #[cfg(all(windows, feature = "desktop"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
             "easytier-install" | "easytier-remove" | "easytier-save" => {
                 let r = match f[0] {
                     "easytier-save" => f.get(1).filter(|p| p.len() <= 8192)
@@ -404,9 +404,9 @@ impl Node {
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
-            #[cfg(win_mac_desktop)]
+            #[cfg(feature = "desktop")]
             "hotkeys" if f.len() == 1 => Ok(self.sh.st.lock().unwrap().settings.hotkeys.ipc_fields()),
-            #[cfg(win_mac_desktop)]
+            #[cfg(feature = "desktop")]
             "set-hotkeys" => crate::hotkeys::Hotkeys::parse_fields(&f[1..])
                 .map_err(|err| anyhow!(err))
                 .and_then(|keys| self.sh.set_hotkeys(keys)),
@@ -565,7 +565,7 @@ impl Node {
             sh.opts.service as u8,
             crate::discovery::local_device_form()
         );
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         { out += &format!("easytier\t{}\t{}\n", sh.easytier.status(), sh.easytier.available() as u8); }
         out += "files-supported\n";
         #[cfg(win_mac_desktop)]
@@ -1079,7 +1079,7 @@ impl Shared {
                 bail!("{}", crate::i18n::tr("远程设置保存失败", "Failed to save remote settings"));
             }
             rc_relay::tls::learn_all(next.relays.iter().flatten());
-            #[cfg(all(windows, feature = "desktop"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
             self.sync_easytier(&next, false);
             st.settings = next;
             #[cfg(win_mac_desktop)]
@@ -1382,7 +1382,7 @@ fn user_pipe(session: u32) -> String {
     format!(r"\\.\pipe\remote-control-node-s{session}")
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 impl Node {
     /// The local IPC pipe/socket name for a non-service node in the current session.
     pub(crate) fn current_user_pipe() -> String {
@@ -1420,7 +1420,7 @@ pub(super) fn listen() -> Result<crate::pipe::Listener> {
     crate::pipe::listen(&name)
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 /// Serves `node.request` on its pipe: the service's to the user signed in
 /// on the helper's session, else this session's to this user only.
 pub fn serve_pipe(node: &Node) {
@@ -1492,13 +1492,13 @@ pub fn call(req: &str) -> Result<String> {
 
 /// One request to the node whose settings are this user's: the service's,
 /// else the one in this Windows session, never another session's.
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn call_here(req: &str) -> Result<String> {
     call_here_with_wait(req, request_timeout(req, Duration::from_secs(2)))
 }
 
 /// Like [`call_here`], with a custom pipe connect/reply timeout.
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub fn call_here_with_wait(req: &str, wait: Duration) -> Result<String> {
     if let Some(p) = test_pipe() {
         return crate::pipe::call(&p, req, wait);

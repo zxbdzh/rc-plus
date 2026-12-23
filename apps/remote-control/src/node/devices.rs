@@ -445,7 +445,7 @@ impl Node {
             let at = at.unwrap_or(st.settings.relays.len()).min(st.settings.relays.len());
             st.settings.relays.insert(at, relay);
         }
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         self.sh.sync_easytier(&st.settings, false);
         self.sh.settings_changed(&mut st, before);
     }
@@ -583,7 +583,7 @@ impl Node {
         let public=!local_only && st.settings.public_relays;
         let name=self.sh.shown_name(&st,&id);
         drop(st);
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         if !lan_only && let Some(a)=self.sh.easytier.viewer_candidate(id) { addrs.push(a); }
         format!(
             "{}\t{}\t{}\t{}\t{}",
@@ -637,14 +637,14 @@ impl Node {
         #[cfg(win_mac_desktop)]
         let before_boot = st.settings.boot_online;
         f(&mut st.settings);
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         self.sh.sync_easytier(&st.settings, false);
         #[cfg(win_mac_desktop)]
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
         crate::i18n::set_pref(st.settings.language);
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         crate::theme::set_pref(st.settings.theme);
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         crate::theme::set_axes(st.settings.theme_axes);
         #[cfg(win_mac_desktop)]
         if self.sh.opts.service
