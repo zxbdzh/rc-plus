@@ -18,16 +18,12 @@ use iroh::{
 };
 use rc_ident::proof::{DeviceProof, unix_now};
 use rc_net::net::{
-    FastRtt, PathId, PathKind, has_self_hosted_relay, is_lan, public_index, public_relays,
+    FastRtt, PathKind, has_self_hosted_relay, public_index, public_relays,
     selected_path, self_hosted_relays, transport_config,
 };
 #[cfg(test)]
 use rc_net::read_msg;
 use rc_net::frame::read_msg_into;
-use rc_net::referee::{
-    ActiveDemand, DeliverySnapshot, PathReferee, RefereeDecision, candidates_from_conn,
-    initial_path_id,
-};
 use rc_net::select::same_relay;
 use rc_proto::{
     i18n::{is_english, tr, tr_for},
@@ -46,7 +42,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::control::{InputCoalescer, MousePacer, StampedMsg, WheelPolicy, encode_stamped_batch, is_common_input};
-use crate::video_rx::{self, FramePush, RxEvent, Sample};
+use crate::video_rx::{self, FramePush, RxEvent};
 
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
 pub trait Callback: Send + Sync + 'static {
@@ -102,6 +98,7 @@ pub trait Callback: Send + Sync + 'static {
     /// Remote clipboard payload received from host (`format`: 1 = UTF-8 text, 2 = PNG image).
     fn on_clipboard(&self, _session_token: u64, _format: u8, _data: &[u8]) {}
     /// `codec`: 0 = H.264, 1 = HEVC
+    #[allow(clippy::too_many_arguments)]
     fn on_video_frame(
         &self,
         session_token: u64,
@@ -110,6 +107,8 @@ pub trait Callback: Send + Sync + 'static {
         width: i32,
         height: i32,
         host_us: i64,
+        epoch: u32,
+        frame: u32,
         data: &[u8],
     );
 }
@@ -165,14 +164,6 @@ struct MonitorJson<'a> {
     dpi_min_percent: u16,
     dpi_max_percent: u16,
     dpi_steps: &'static [u16],
-}
-
-fn dpi_steps(m: &rc_proto::proto::MonitorDesc) -> &'static [u16] {
-    let steps = rc_proto::proto::DPI_SCALE_STEPS;
-    if m.dpi_percent == 0 || m.dpi_min_percent == 0 || m.dpi_max_percent < m.dpi_min_percent {
-        return &[];
-    }
-    &steps[steps.partition_point(|&d| d < m.dpi_min_percent)..steps.partition_point(|&d| d <= m.dpi_max_percent)]
 }
 
 #[derive(Serialize)]
@@ -777,6 +768,14 @@ impl DialErr {
     }
 }
 
+fn hello_caps(hevc: bool, os: &str) -> u8 {
+    let video = if hevc { CAN_HEVC } else { 0 };
+    match os {
+        "ios" | "android" => video | rc_proto::proto::CAN_RELATIVE_MOUSE,
+        _ => video,
+    }
+}
+
 impl Peer {
     fn can_relay_only(&self) -> bool {
         let (_, own, extra) = (self.candidates)();
@@ -955,9 +954,10 @@ impl Peer {
         }
         // Mark exactly what this Hello advertises. A fallback racing another dial
         // only restarts it if that dial still advertised HEVC.
-        let hevc = if *self.can_hevc.borrow_and_update() { CAN_HEVC } else { 0 };
+        let caps = hello_caps(*self.can_hevc.borrow_and_update(), std::env::consts::OS)
+            | if cfg!(target_env = "ohos") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 };
         let hello = Msg::Hello {
-            caps: hevc | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
+            caps,
             proof: line.proof.clone(),
             quality: vs.quality,
             vdisplay,
@@ -1211,7 +1211,6 @@ struct ConnTasks {
     first_video: FirstVideo,
     out_tx: mpsc::UnboundedSender<Msg>,
     rx_ev_tx: mpsc::UnboundedSender<RxEvent>,
-    delivery_rx: mpsc::UnboundedReceiver<DeliverySnapshot>,
     inbound_rx: mpsc::UnboundedReceiver<Msg>,
     aux_rx: mpsc::UnboundedReceiver<Msg>,
     clip: Arc<crate::clipboard::ClipSession>,
@@ -1497,7 +1496,6 @@ fn spawn_conn_tasks(
 ) -> ConnTasks {
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Msg>();
     let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel::<RxEvent>();
-    let (delivery_tx, delivery_rx) = mpsc::unbounded_channel::<DeliverySnapshot>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
     let (aux_in_tx, aux_rx) = mpsc::unbounded_channel::<Msg>();
     let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), out_tx.clone()));
@@ -1594,19 +1592,7 @@ fn spawn_conn_tasks(
             }
         },
         || false,
-        move |sample| {
-            if let Sample::Report { path_epoch, rx_bytes_delta, span, .. } = sample {
-                let _ = delivery_tx.send(DeliverySnapshot {
-                    path_epoch: path_epoch as u32,
-                    offered_bytes: rx_bytes_delta,
-                    rx_bytes: rx_bytes_delta,
-                    valid_frames: 0,
-                    offered_frames: 0,
-                    span,
-                    control_ok: true,
-                });
-            }
-        },
+        |_| {},
     ));
 
     let audio_gen = audio_runtime.generation();
@@ -1626,7 +1612,6 @@ fn spawn_conn_tasks(
         first_video,
         out_tx,
         rx_ev_tx,
-        delivery_rx,
         inbound_rx,
         aux_rx,
         clip,
@@ -1635,56 +1620,6 @@ fn spawn_conn_tasks(
         pinger,
         video,
         uni_tasks,
-    }
-}
-
-async fn apply_referee_decision(
-    line: &Line,
-    conn: &Connection,
-    tasks: &ConnTasks,
-    prev_active: u32,
-    decision: RefereeDecision,
-) {
-    match decision {
-        RefereeDecision::Keep => {}
-        RefereeDecision::Failover { epoch, path_id, reason }
-        | RefereeDecision::StartTrial { epoch, path_id, reason }
-        | RefereeDecision::RollbackTrial { epoch, path_id, reason } => {
-            let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
-                .then(|| PathId::from(prev_active));
-            let _ = line.ep.apply_path_nomination(conn, PathId::from(path_id), keep_backup).await;
-            let _ = tasks.out_tx.send(Msg::PathEpoch { epoch, path_id });
-            let open_paths: Vec<_> = conn
-                .paths()
-                .iter()
-                .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
-                .collect();
-            tracing::info!(
-                target: "path_referee",
-                ?decision,
-                epoch,
-                path_id,
-                reason,
-                ?open_paths,
-                "path_referee transition"
-            );
-        }
-        RefereeDecision::CommitTrial { epoch, path_id, reason } => {
-            let open_paths: Vec<_> = conn
-                .paths()
-                .iter()
-                .map(|p| (p.id(), p.is_selected(), p.remote_addr().clone()))
-                .collect();
-            tracing::info!(
-                target: "path_referee",
-                decision = "CommitTrial",
-                epoch,
-                path_id,
-                reason,
-                ?open_paths,
-                "path_referee commit"
-            );
-        }
     }
 }
 
@@ -1755,15 +1690,13 @@ async fn run_session(
     // Dedicated non-blocking frame queue so platform decoder callbacks never stall QUIC acks.
     let frame_q = Arc::new(FrameQueue::new());
     let _frame_q_guard = FrameQueueCloseGuard(frame_q.clone());
-    let key_decoded_slot: Arc<Mutex<Option<mpsc::UnboundedSender<RxEvent>>>> = Arc::new(Mutex::new(None));
-    let key_decoded_tx = key_decoded_slot.clone();
     let frame_q_rx = frame_q.clone();
     let cb_frame = cb.clone();
     let cancel_frame = cancel.clone();
     if let Err(err) = std::thread::Builder::new()
         .name("rc-frame-cb".into())
         .spawn(move || {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_env = "ohos"))]
             crate::audio::set_thread_nice(-4);
             while let Some(d) = frame_q_rx.pop() {
                 if cancel_frame.load(Ordering::Relaxed) {
@@ -1777,13 +1710,10 @@ async fn run_session(
                     d.header.width as i32,
                     d.header.height as i32,
                     d.header.host_us as i64,
+                    d.epoch,
+                    d.frame,
                     &d.data,
                 );
-                if d.header.key
-                    && let Some(tx) = key_decoded_tx.lock().unwrap().as_ref()
-                {
-                    let _ = tx.send(RxEvent::KeyDecoded { epoch: d.epoch, frame: d.frame });
-                }
             }
         })
     {
@@ -1825,7 +1755,6 @@ async fn run_session(
         token,
     );
     caps.lock().unwrap().out_tx = Some(tasks.out_tx.clone());
-    *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
     let mut seen_dpi = HashSet::new();
@@ -1833,8 +1762,6 @@ async fn run_session(
     let mut fast_rtt = FastRtt::default();
     let mut last_fps: i32 = 0;
     let mut last_kbps: i32 = 0;
-    let mut max_bps: u64 = 0;
-    let mut demanded_bps: u64 = 0;
     let mut last_path_kind: String = selected_path(&conn).0.as_str().to_string();
     let mut last_emitted_rtt: i32 = 0;
     // The silence check (as on Windows): when the host last sent anything,
@@ -1846,10 +1773,6 @@ async fn run_session(
     let mut paused = false;
     let mut hint = HINT_NONE;
     let mut rejoin_since: Option<Instant> = None;
-    let mut referee = PathReferee::new(initial_path_id(&conn));
-    let mut ref_tick = tokio::time::interval(Duration::from_millis(250));
-    ref_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ref_tick.tick().await;
     let silence = tokio::time::sleep_until(last_heard + silence_limit(live, consent));
     tokio::pin!(silence);
 
@@ -1860,8 +1783,6 @@ async fn run_session(
             Outbound(Option<Msg>),
             Clipboard(Option<(u8, Vec<u8>)>),
             SwitchRoute(Option<bool>),
-            Delivery(DeliverySnapshot),
-            RefereeTick,
             CodecFallback,
             Watch,
         }
@@ -1876,11 +1797,9 @@ async fn run_session(
         let ev = tokio::select! {
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
             Some(m) = tasks.aux_rx.recv() => LoopEvent::Aux(m),
-            Some(snap) = tasks.delivery_rx.recv() => LoopEvent::Delivery(snap),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             c = clip_rx.recv() => LoopEvent::Clipboard(c),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
-            _ = ref_tick.tick() => LoopEvent::RefereeTick,
             Ok(()) = peer.can_hevc.changed() => LoopEvent::CodecFallback,
             _ = &mut silence => LoopEvent::Watch,
         };
@@ -1932,28 +1851,6 @@ async fn run_session(
             }
             LoopEvent::Clipboard(None) => break,
             LoopEvent::SwitchRoute(None) => break,
-            LoopEvent::Delivery(mut snap) => {
-                if conn.close_reason().is_none() {
-                    let prev_active = referee.active_path();
-                    snap.control_ok =
-                        tokio::time::Instant::now().saturating_duration_since(last_heard)
-                            < Duration::from_secs(2);
-                    let decision = referee.on_delivery(Instant::now(), snap);
-                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
-                }
-            }
-            LoopEvent::RefereeTick => {
-                if conn.close_reason().is_none() {
-                    let primary_relays = rc_net::select::primary();
-                    let candidates = candidates_from_conn(&conn, &primary_relays, is_lan);
-                    let away = peer.throttle.load(Ordering::Relaxed) == THROTTLE_AWAY;
-                    let active = live && !paused && !away && demanded_bps > 0;
-                    let demand = ActiveDemand { demanded_bps, active };
-                    let prev_active = referee.active_path();
-                    let decision = referee.tick(Instant::now(), &candidates, demand);
-                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
-                }
-            }
             LoopEvent::CodecFallback => {
                 conn.close(0u32.into(), b"retry");
                 lost = Some(Rejoin::CodecFallback);
@@ -2110,7 +2007,6 @@ async fn run_session(
                     touch_supported.store(s.multi_touch_supported, Ordering::Relaxed);
                     cb.on_touch_capability(token, s.multi_touch_supported);
                     cb.on_host_mac(token, s.host_mac);
-                    max_bps = u64::from(s.max_kbps).saturating_mul(1000);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;
@@ -2144,7 +2040,7 @@ async fn run_session(
                     let remembered_dpi = (peer.vdisplay.on_monitors)(&list);
                     dpi_ranges.clear();
                     for m in &list {
-                        let steps = dpi_steps(m);
+                        let steps = rc_proto::proto::dpi_steps_for(m);
                         if m.id.is_empty() || steps.is_empty() { continue; }
                         dpi_ranges.insert(m.id.clone(), steps);
                         if seen_dpi.insert(m.id.clone())
@@ -2177,7 +2073,7 @@ async fn run_session(
                             dpi_percent: m.dpi_percent,
                             dpi_min_percent: m.dpi_min_percent,
                             dpi_max_percent: m.dpi_max_percent,
-                            dpi_steps: dpi_steps(m),
+                            dpi_steps: rc_proto::proto::dpi_steps_for(m),
                         })
                         .collect();
                     if let Ok(json) = serde_json::to_string(&items) {
@@ -2224,12 +2120,6 @@ async fn run_session(
                     let rtt = fast_rtt.get_i32().unwrap_or(host_rtt);
                     last_fps = s.fps as i32;
                     last_kbps = s.kbps as i32;
-                    demanded_bps = rc_net::referee::effective_demanded_bps(
-                        s.kbps,
-                        s.rate_kbps,
-                        s.skipped_pm,
-                        max_bps,
-                    );
                     last_path_kind = kind.as_str().to_string();
                     last_emitted_rtt = rtt;
                     cb.on_stats(token, last_fps, last_kbps, rtt, &last_path_kind);
@@ -2326,17 +2216,6 @@ async fn run_session(
                 Msg::ClipOffer { seq, .. } => {
                     tasks.clip.on_offer(seq);
                 }
-                Msg::PathEpochAck { epoch, ok } => {
-                    if ok
-                        && (epoch == referee.active_epoch()
-                            || referee.trial_path().is_some_and(|(e, _)| e == epoch))
-                    {
-                        let _ = tasks.rx_ev_tx.send(RxEvent::PathEpoch(u64::from(epoch)));
-                    }
-                    let prev_active = referee.active_path();
-                    let decision = referee.on_nomination_ack(Instant::now(), epoch, ok);
-                    apply_referee_decision(&line, &conn, &tasks, prev_active, decision).await;
-                }
                 _ => {}
             },
         }
@@ -2424,8 +2303,6 @@ async fn run_session(
         last_emitted_rtt = 0;
         last_fps = 0;
         last_kbps = 0;
-        max_bps = 0;
-        demanded_bps = 0;
         last_path_kind = selected_path(&conn).0.as_str().to_string();
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
@@ -2436,8 +2313,6 @@ async fn run_session(
             caps.reset();
             caps.out_tx = Some(tasks.out_tx.clone());
         }
-        *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
-        referee = PathReferee::new(initial_path_id(&conn));
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -2569,90 +2444,7 @@ fn flush_takeover_ctrl(
 }
 
 fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
-    if !img.valid() {
-        return None;
-    }
-    let w = img.width as usize;
-    let h = img.height as usize;
-    let stride = CursorImage::stride(img.width);
-    let mut out = vec![0u8; w * h * 4];
-
-    let mask_bit = |row: usize, x: usize| -> bool {
-        let byte = img.mask.get(row * stride + (x >> 3)).copied().unwrap_or(0);
-        (byte & (0x80 >> (x & 7))) != 0
-    };
-
-    // Pixels Windows draws by inverting the screen (AND bit 1, XOR value non-zero). Mobile cannot
-    // invert what is under an overlay, so they are drawn light with a dark halo instead.
-    let mut invert_pts = vec![false; w * h];
-    // Premultiplied RGBA8888.
-    const INVERT_PX: [u8; 4] = [245, 245, 248, 245];
-
-    if img.is_color() {
-        let has_alpha = img.color.chunks_exact(4).any(|p| p[3] != 0);
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                let (b, g, r, a) = (
-                    img.color[i],
-                    img.color[i + 1],
-                    img.color[i + 2],
-                    img.color[i + 3],
-                );
-                if has_alpha {
-                    out[i] = r.min(a);
-                    out[i + 1] = g.min(a);
-                    out[i + 2] = b.min(a);
-                    out[i + 3] = a;
-                } else if !mask_bit(y, x) {
-                    out[i..i + 4].copy_from_slice(&[r, g, b, 255]);
-                } else if (r, g, b) != (0, 0, 0) {
-                    // No alpha channel: the colour bitmap is the XOR mask, so AND 1 with a
-                    // non-zero colour inverts (e.g. a monochrome I-beam Windows scaled to 32 bpp).
-                    invert_pts[y * w + x] = true;
-                    out[i..i + 4].copy_from_slice(&INVERT_PX);
-                }
-            }
-        }
-    } else {
-        for y in 0..h {
-            for x in 0..w {
-                let and_b = mask_bit(y, x);
-                let xor_b = mask_bit(h + y, x);
-                let i = (y * w + x) * 4;
-                match (and_b, xor_b) {
-                    (false, false) => out[i..i + 4].copy_from_slice(&[0, 0, 0, 255]),
-                    (false, true) => out[i..i + 4].copy_from_slice(&[255, 255, 255, 255]),
-                    (true, false) => out[i..i + 4].copy_from_slice(&[0, 0, 0, 0]),
-                    (true, true) => {
-                        invert_pts[y * w + x] = true;
-                        out[i..i + 4].copy_from_slice(&INVERT_PX);
-                    }
-                }
-            }
-        }
-    }
-    if invert_pts.iter().any(|&v| v) {
-        // Add a subtle 1px dark halo around invert pixels (e.g. IDC_IBEAM)
-        // so the cursor stays crisp over both bright white and dark backgrounds.
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                if out[idx * 4 + 3] != 0 {
-                    continue;
-                }
-                let touches_invert = (x > 0 && invert_pts[idx - 1])
-                    || (x + 1 < w && invert_pts[idx + 1])
-                    || (y > 0 && invert_pts[idx - w])
-                    || (y + 1 < h && invert_pts[idx + w]);
-                if touches_invert {
-                    // Premultiplied dark outline (alpha 185).
-                    out[idx * 4..idx * 4 + 4].copy_from_slice(&[14, 14, 18, 185]);
-                }
-            }
-        }
-    }
-    Some(out)
+    img.valid().then(|| img.to_premul_rgba())
 }
 
 #[cfg(test)]
@@ -2689,6 +2481,21 @@ mod tests {
                 assert_eq!(caps.viewer, viewer);
                 assert_eq!(caps.negotiated(), (false, false));
                 assert!(caps.send(Msg::PowerRequest { action: 0, request_id: 8 }).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_hello_advertises_relative_mouse_even_after_hevc_fallback() {
+        for os in ["ios", "android", "macos"] {
+            for hevc in [true, false] {
+                let wire = Msg::Hello {
+                    caps: hello_caps(hevc, os), proof: String::new(),
+                    quality: Quality::default(), vdisplay: VdisplayHello::default(),
+                }.encode();
+                let Msg::Hello { caps, .. } = Msg::decode(&wire[4..]).unwrap() else { panic!("expected Hello") };
+                assert_eq!(caps & rc_proto::proto::CAN_RELATIVE_MOUSE != 0, os != "macos");
+                assert_eq!(caps & CAN_HEVC != 0, hevc);
             }
         }
     }
@@ -2767,10 +2574,13 @@ mod tests {
         let mut m = rc_proto::proto::MonitorDesc {
             dpi_percent: 225, dpi_min_percent: 175, dpi_max_percent: 300, ..Default::default()
         };
-        assert_eq!(dpi_steps(&m), &[175, 200, 225, 250, 300]);
+        assert_eq!(rc_proto::proto::dpi_steps_for(&m), &[175, 200, 225, 250, 300]);
+        m.dpi_two_step = true;
+        assert_eq!(rc_proto::proto::dpi_steps_for(&m), &[100, 200]);
+        m.dpi_two_step = false;
         m.dpi_min_percent = 0;
         m.dpi_max_percent = 0;
-        assert!(dpi_steps(&m).is_empty());
+        assert!(rc_proto::proto::dpi_steps_for(&m).is_empty());
     }
 
     fn app_close(code: u32) -> ConnectionError {
@@ -3042,7 +2852,7 @@ mod tests {
     fn color_with_alpha_is_premultiplied() {
         let img = color_img(0xFFFF, &[[200, 100, 50, 128]]);
         let out = cursor_to_rgba(&img).unwrap();
-        assert_eq!(px(&out, 0), [50, 100, 128, 128]);
+        assert_eq!(px(&out, 0), [25, 50, 100, 128]);
         assert_eq!(px(&out, 1), [0, 0, 0, 0]);
     }
 
@@ -3226,7 +3036,7 @@ mod tests {
         fn on_audio_state(&self, _: u64, _: &str) {}
         fn on_audio_pcm(&self, _: u64, _: i32, _: i32, _: &[u8]) {}
         fn on_route_changed(&self, _: u64, _: bool) {}
-        fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
+        fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: u32, _: u32, _: &[u8]) {}
     }
 
     #[tokio::test]
@@ -3372,6 +3182,7 @@ mod tests {
                     };
                     let offered = supported && attempt == 0;
                     assert_eq!(caps & CAN_HEVC != 0, offered);
+                    assert_eq!(caps & rc_proto::proto::CAN_RELATIVE_MOUSE != 0, cfg!(any(target_os = "ios", target_os = "android")));
                     assert_eq!(vdisplay.rejoin, attempt != 0);
                     assert_eq!(session.fallback_to_h264(), offered);
                     assert!(!session.fallback_to_h264());

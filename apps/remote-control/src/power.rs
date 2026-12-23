@@ -19,6 +19,10 @@ use crate::log;
 
 pub static STAY_AWAKE: AtomicBool = AtomicBool::new(true);
 
+pub fn set_stay_awake(on: bool) {
+    STAY_AWAKE.store(on, Ordering::SeqCst);
+}
+
 fn on_mains() -> bool {
     let mut s = SYSTEM_POWER_STATUS::default();
     unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.ACLineStatus == 1
@@ -85,6 +89,7 @@ pub fn wake_screen() {
 /// `SetThreadExecutionState` alone may not wake a DPMS-off monitor).
 pub struct DisplayAwakeGuard {
     handle: Option<HANDLE>,
+    active: bool,
 }
 
 impl DisplayAwakeGuard {
@@ -102,22 +107,35 @@ impl DisplayAwakeGuard {
         let handle = unsafe { PowerCreateRequest(&ctx) };
         match handle {
             Ok(h) if !h.is_invalid() => {
-                unsafe {
-                    if let Err(e) = PowerSetRequest(h, PowerRequestSystemRequired) {
-                        log!("power: PowerSetRequest(SystemRequired) failed: {e}");
-                    }
-                    if let Err(e) = PowerSetRequest(h, PowerRequestDisplayRequired) {
-                        log!("power: PowerSetRequest(DisplayRequired) failed: {e}");
-                    }
-                }
-                Self { handle: Some(h) }
+                let (sys_ok, disp_ok) = unsafe {
+                    let s = match PowerSetRequest(h, PowerRequestSystemRequired) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            log!("power: PowerSetRequest(SystemRequired) failed: {e}");
+                            false
+                        }
+                    };
+                    let d = match PowerSetRequest(h, PowerRequestDisplayRequired) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            log!("power: PowerSetRequest(DisplayRequired) failed: {e}");
+                            false
+                        }
+                    };
+                    (s, d)
+                };
+                Self { handle: Some(h), active: sys_ok && disp_ok }
             }
-            Ok(_) => Self { handle: None },
+            Ok(_) => Self { handle: None, active: false },
             Err(e) => {
                 log!("power: PowerCreateRequest failed: {e}");
-                Self { handle: None }
+                Self { handle: None, active: false }
             }
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
     }
 }
 

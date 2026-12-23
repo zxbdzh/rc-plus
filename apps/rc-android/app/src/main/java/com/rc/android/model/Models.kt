@@ -6,6 +6,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import com.rc.android.input.KBM_DEFAULT_PROFILE_ID
 import java.util.Locale
 
+const val DEFAULT_GLASS_TRANSLUCENCY = 50
+
 enum class AppLayer {
     Devices,
     Hub,
@@ -272,6 +274,7 @@ data class GamepadState(
 )
 
 const val HINT_NO_DISPLAY = 1
+const val HINT_LOCKED = 3
 const val HINT_RDP = 4
 const val HINT_MAC_PERMISSION = 5
 const val HINT_ELEVATED = 6
@@ -576,6 +579,8 @@ data class RcUiState(
     val pendingPrivacy: Boolean? = null,
     val remoteLocked: Boolean = false,
     val remoteCanUnlock: Boolean = false,
+    val unlockBusy: Boolean = false,
+    val unlockError: String? = null,
     val unlockVaultMeta: Map<String, com.rc.android.state.UnlockVaultMeta> = emptyMap(),
     val vdisplayPref: VdisplayPref = VdisplayPref(),
     val sessionMonitorDpi: Map<String, Int> = emptyMap(),
@@ -592,7 +597,7 @@ data class RcUiState(
     val nativeMultiTouch: Boolean = false,
     val hostSupportsMultiTouch: Boolean = false,
     val hostSupportsPower: Boolean = false,
-    /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls; no virtual displays. */
+    /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls. */
     val hostMac: Boolean = false,
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val remoteRelativeMouse: Boolean = false,
@@ -602,6 +607,7 @@ data class RcUiState(
     val customName: String = "",
     val modelName: String = "",
     val themeMode: ThemeMode = ThemeMode.System,
+    val glassTranslucency: Int = DEFAULT_GLASS_TRANSLUCENCY,
     val appLanguage: AppLanguage = AppLanguage.System,
     val feedbackPrefs: FeedbackPrefs = FeedbackPrefs(),
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
@@ -639,6 +645,8 @@ data class RcUiState(
         pendingPrivacy = null,
         remoteLocked = false,
         remoteCanUnlock = false,
+        unlockBusy = false,
+        unlockError = null,
         vdisplayPref = VdisplayPref(),
         sessionMonitorDpi = emptyMap(),
         createDisplayOpen = false,

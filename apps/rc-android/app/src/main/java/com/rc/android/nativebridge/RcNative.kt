@@ -47,7 +47,7 @@ interface NativeCallback {
     fun onVdisplayPref(sessionToken: Long, prefJson: String)
     fun onRouteChanged(sessionToken: Long, relayOnly: Boolean)
     /** Borrowed native memory: read only, never retain after returning. */
-    fun onVideoFrame(sessionToken: Long, codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, data: java.nio.ByteBuffer)
+    fun onVideoFrame(sessionToken: Long, codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, epoch: Int, frame: Int, data: java.nio.ByteBuffer)
     fun onAudioState(sessionToken: Long, audioJson: String)
     /** Borrowed native memory: read only, never retain after returning. */
     fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: java.nio.ByteBuffer)

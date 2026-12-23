@@ -140,10 +140,6 @@ impl Link {
         self.own_with_primary(&self.primary)
     }
 
-    pub(super) fn primary(&self) -> &[RelayUrl] {
-        &self.primary
-    }
-
     fn dial_parts_with_primary(&self, relay_only: bool, primary: &[RelayUrl]) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let own = self.own_with_primary(primary);
         match (relay_only, own.is_empty()) {
@@ -173,12 +169,12 @@ impl Link {
         self.relays.public = allow_public;
 
         // A previous plugin generation's local port is never a fallback.
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(feature = "desktop")]
         self.addrs.retain(|a| !a.ip().to_canonical().is_loopback());
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(feature = "desktop")]
         let (ephemeral, ordinary): (Vec<_>, Vec<_>) = plan.addrs.into_iter()
             .partition(|a| a.ip().to_canonical().is_loopback());
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(feature = "desktop"))]
         let (ephemeral, ordinary) = (Vec::<SocketAddr>::new(), plan.addrs);
         if !ordinary.is_empty() {
             let max_addrs = 8usize.max(ordinary.len());
@@ -415,10 +411,11 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
     };
     let epoch = Instant::now();
     let (tx, rx) = mpsc::unbounded_channel();
-    let state = WindowState::new(CtrlTx::new(tx.clone(), epoch), (0, 0), !a.view_only, a.hook_test);
+    let quality = crate::quality::QualitySession::new(&id, a.fps, a.mbps);
+    let state = WindowState::new(CtrlTx::with_scroll(tx.clone(), epoch, quality.invert_scroll_flag()), (0, 0), !a.view_only, a.hook_test);
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
     let key = a.key.clone().unwrap_or_else(net::default_key_path);
-    let window = window::create_instance(state.clone(), crate::quality::QualitySession::new(&id, a.fps, a.mbps),
+    let window = window::create_instance(state.clone(), quality,
         crate::audio::config::AudioSession::new(&id), &title, (960, 540), false, || {
             window::init_hotkeys(&key);
             window::set_parent(a.parent.unwrap_or_default());
@@ -510,7 +507,8 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     // choice is the device's line, so each window only watches that file.
     let id = a.id.to_string();
     if !in_process {
-        crate::quality::start(&id, a.fps, a.mbps);
+        #[cfg(windows)]
+        crate::quality::start(&id, a.fps, a.mbps, true);
         if a.display.is_none() { crate::audio::config::start(&id); }
     }
     crate::quality::follow_shared(id.clone());
@@ -698,15 +696,13 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             } else {
                 crate::proto::CAN_PRIVATE_POPOUT | if a.view_only { 0 } else { crate::proto::CAN_VDISPLAY_MEMORY }
             };
-        // The Mac viewer has no game mouse, lock-key sync, pop-out windows or
-        // virtual display menu: it never asks for them.
-        #[cfg(target_os = "macos")]
-        let caps = caps & !(crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS
-            | crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT | crate::proto::CAN_VDISPLAY_MEMORY);
-        // The Linux viewer supports game mouse, detached pop-out windows,
-        // and virtual-display memory, but does not sync lock-key LEDs yet.
+        // On Linux, lock-key sync is only available on native X11 with XKB.
         #[cfg(target_os = "linux")]
-        let caps = caps & !crate::proto::CAN_LOCK_KEYS;
+        let caps = if crate::x11::viewer_lock_keys_supported() != 0 {
+            caps
+        } else {
+            caps & !crate::proto::CAN_LOCK_KEYS
+        };
         let (_, mut initial_caps) = watch::channel(caps);
         let hello = desktop_hello(&mut initial_caps, link.proof(), hello_quality, hello_display, restore);
         let first_stream = rt.block_on(while_open(Some(&conn), super::session::send_hello(&conn, hello, primary)))?;
@@ -873,7 +869,7 @@ async fn local_node_reply_or_closed(conn: &Connection, cmd: String) -> Option<St
 /// Pure candidate discovery for an active lobby Viewer session:
 /// asks the local node for a fresh verified physical LAN address and probes it
 /// via QUIC multipath (`try_direct_addr`) while keeping egress classification
-/// fresh on local address changes. Quality arbitration lives in `PathReferee`.
+/// fresh on local address changes.
 pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
     use iroh::Watcher;
     const POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -1006,7 +1002,7 @@ mod tests {
         assert_eq!(link.relays.theirs, link.via);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(feature = "desktop")]
     #[test]
     fn easytier_fresh_and_stale_local_ports_never_evict_an_existing_vpn() {
         let mut link = cli_link(&["--proof-stdin"]);

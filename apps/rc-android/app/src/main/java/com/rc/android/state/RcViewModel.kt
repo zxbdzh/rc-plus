@@ -140,6 +140,58 @@ internal val EASYTIER_PUBLIC_PEERS = listOf(
     EasyTierPublicPeer("海波", "Haibo", "tcp://225284.xyz:11010"),
 )
 
+internal fun isValidEasyTierPeerUrl(peer: String): Boolean {
+    if (peer.any { it.isWhitespace() }) return false
+    val sep = peer.indexOf("://")
+    if (sep <= 0) return false
+    val scheme = peer.substring(0, sep)
+    val rest = peer.substring(sep + 3)
+    val allowPath = when (scheme) {
+        "tcp", "udp", "wg", "quic" -> false
+        "ws", "wss" -> true
+        else -> return false
+    }
+    if (rest.any { it == '?' || it == '#' || it == '@' }) return false
+    val slash = rest.indexOf('/')
+    val authority = if (allowPath) {
+        if (slash >= 0) rest.substring(0, slash) else rest
+    } else {
+        if (slash >= 0) return false
+        rest
+    }
+    val colon = authority.lastIndexOf(':')
+    if (colon <= 0) return false
+    val host = authority.substring(0, colon)
+    val port = authority.substring(colon + 1)
+    if (port.isEmpty() || !port.all { it in '0'..'9' }) return false
+    val portNum = port.toIntOrNull() ?: return false
+    if (portNum !in 1..65535) return false
+    return if (host.startsWith('[')) {
+        host.endsWith(']') && host.length > 2 && host.substring(1, host.length - 1).none { it == '[' || it == ']' }
+    } else {
+        host.none { it == ':' || it == '[' || it == ']' }
+    }
+}
+
+internal fun parseCustomEasyTierPeers(raw: String): List<String> {
+    val out = LinkedHashSet<String>()
+    for (part in raw.split(Regex("[\\s,，;；]+"))) {
+        val tok = part.trim()
+        if (tok.isEmpty()) continue
+        val sep = tok.indexOf("://")
+        val normalized = if (sep > 0) {
+            tok.substring(0, sep).lowercase() + tok.substring(sep)
+        } else {
+            tok
+        }
+        out.add(normalized)
+    }
+    return out.toList()
+}
+
+internal fun firstInvalidEasyTierPeer(peers: Iterable<String>): String? =
+    peers.firstOrNull { !isValidEasyTierPeerUrl(it) }
+
 internal data class PendingFiles(
     val batch: String, val count: Int, val bytes: Long, val confirm: Boolean,
     val textCount: Int, val textPreview: String?,
@@ -323,6 +375,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     val virtualKbmPillPositions: StateFlow<KbmPillPositions> = _virtualKbmPillPositions.asStateFlow()
     private val _deletedKbmProfileName = MutableStateFlow<String?>(null)
     val deletedKbmProfileName: StateFlow<String?> = _deletedKbmProfileName.asStateFlow()
+    @Volatile
     private var kbmStore: VirtualKbmStore? = null
     @Volatile
     private var kbmReleaseHook: ((Boolean) -> Unit)? = null
@@ -836,6 +889,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     private var gamepadController: GamepadController? = null
     @Volatile
     private var autoUnlockSent: Boolean = false
+    @Volatile
+    private var pendingUnlockSave: Pair<String, String>? = null
 
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
@@ -889,6 +944,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         }, {}).also { it.enabled(true) }
         val customName = sp.getString("device_name", "").orEmpty()
         val themeMode = ThemeMode.fromPref(sp.getString("theme_mode", null))
+        val glassTranslucency = sp.getInt("glass_translucency", com.rc.android.model.DEFAULT_GLASS_TRANSLUCENCY).coerceIn(0, 100)
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
         val touchMode = TouchMode.fromPref(sp.getString("touch_mode", null))
         val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
@@ -899,6 +955,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 customName = customName,
                 modelName = modelName,
                 themeMode = themeMode,
+                glassTranslucency = glassTranslucency,
                 appLanguage = appLanguage,
                 feedbackPrefs = feedbackPrefs,
                 touchMode = touchMode,
@@ -1215,6 +1272,17 @@ class RcViewModel : ViewModel(), NativeCallback {
             ?.edit()?.putString("theme_mode", mode.prefValue)?.apply()
     }
 
+    fun setGlassTranslucency(value: Int, commit: Boolean = true) {
+        val clamped = value.coerceIn(0, 100)
+        if (_ui.value.glassTranslucency != clamped) {
+            _ui.update { it.copy(glassTranslucency = clamped) }
+        }
+        if (commit) {
+            appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+                ?.edit()?.putInt("glass_translucency", clamped)?.apply()
+        }
+    }
+
     fun setAppLanguage(lang: AppLanguage) {
         if (_ui.value.appLanguage == lang) return
         _ui.update { it.copy(appLanguage = lang) }
@@ -1247,6 +1315,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun forgetDevice(idHex: String) {
+        kbmStore?.setDeviceOpen(idHex, false)
         ioExecutor.execute { RcNative.nativeForgetDevice(idHex) }
     }
 
@@ -1272,12 +1341,20 @@ class RcViewModel : ViewModel(), NativeCallback {
         val ctx = appContext ?: return false
         val normalized = room.copy(
             name = room.name.trim(),
-            peers = room.peers.map(String::trim).filter(String::isNotEmpty).distinct(),
+            peers = room.peers.map { p ->
+                val trimmed = p.trim()
+                val sep = trimmed.indexOf("://")
+                if (sep > 0) trimmed.substring(0, sep).lowercase() + trimmed.substring(sep) else trimmed
+            }.filter(String::isNotEmpty).distinct(),
         )
         val json = JSONObject().put("n", normalized.name).put("s", normalized.password)
             .put("p", org.json.JSONArray(normalized.peers)).toString()
         val code = "rcet1:" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(json.toByteArray())
-        val valid = decodeRoom(code) != null
+        val valid = normalized.name.isNotEmpty() &&
+            normalized.password.isNotEmpty() &&
+            normalized.peers.isNotEmpty() &&
+            firstInvalidEasyTierPeer(normalized.peers) == null &&
+            decodeRoom(code) != null
         val prefs = ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
         if (!enable) {
             if (!RcNative.nativeSetEasyTier("")) return false
@@ -1446,6 +1523,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHz: Int = 60,
     ) {
         autoUnlockSent = false
+        pendingUnlockSave = null
         val gen = beginSessionGeneration()
         clipboardSync?.session(null)
         decoder.resetSession(gen)
@@ -1574,7 +1652,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun openCreateVirtualDisplay(forNoDisplay: Boolean = false) {
-        if (_ui.value.hostMac) return // A Mac host has no virtual displays.
+        val st = _ui.value
+        if (st.hostMac && st.vdriverStatus != VDRIVER_INSTALLED) return
         _ui.update {
             it.copy(
                 createDisplayOpen = true,
@@ -1638,6 +1717,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun installVirtualDisplayDriver() {
+        if (_ui.value.hostMac) return
         _ui.update { it.copy(vdisplayError = null) }
         ioExecutor.execute { RcNative.nativeInstallVirtualDisplayDriver() }
     }
@@ -2131,6 +2211,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         if (open && _ui.value.virtualKbmOpen) {
             releaseVirtualKbm(true)
+            persistVirtualKbmOpen(false)
         }
         _ui.update {
             it.copy(
@@ -2162,12 +2243,18 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(virtualKbmRiskNoticeAcknowledged = true) }
     }
 
+    private fun persistVirtualKbmOpen(open: Boolean) {
+        val devId = _ui.value.activeDevice?.id ?: return
+        requireKbmStore().setDeviceOpen(devId, open)
+    }
+
     fun setVirtualKbmOpen(open: Boolean) {
         if (!open) {
             releaseVirtualKbm(true)
         } else if (_ui.value.virtualGamepadOpen) {
             gamepadController?.setVirtualActive(false)
         }
+        persistVirtualKbmOpen(open)
         _ui.update {
             it.copy(
                 virtualKbmOpen = open,
@@ -2381,8 +2468,19 @@ class RcViewModel : ViewModel(), NativeCallback {
             return
         }
         val (secret, meta) = entry
+        _ui.update { it.copy(unlockBusy = true, unlockError = null) }
         sessionCtrlExecutor.execute {
             RcNative.nativeSendUnlock(secret, meta.isPin, false)
+        }
+    }
+
+    fun submitUnlockPassword(secret: String, saveToVault: Boolean) {
+        if (secret.isEmpty()) return
+        val devId = _ui.value.activeDevice?.id ?: return
+        pendingUnlockSave = if (saveToVault) devId to secret else null
+        _ui.update { it.copy(unlockBusy = true, unlockError = null) }
+        sessionCtrlExecutor.execute {
+            RcNative.nativeSendUnlock(secret, false, false)
         }
     }
 
@@ -2473,7 +2571,6 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private fun maybeAutoOpenNoDisplay(st: RcUiState): RcUiState {
         val shouldOpen = st.sessionPhase == SessionPhase.Connected &&
-            !st.hostMac &&
             st.hintCode == HINT_NO_DISPLAY &&
             st.vdriverStatus == VDRIVER_INSTALLED &&
             !st.vdisplayPref.hasAuto &&
@@ -2514,7 +2611,13 @@ class RcViewModel : ViewModel(), NativeCallback {
                     layer = if (leave) AppLayer.Hub else st.layer,
                     activeWindow = if (leave) null else st.activeWindow,
                     virtualGamepadOpen = if (resetGamepad) false else st.virtualGamepadOpen,
-                    virtualKbmOpen = if (resetGamepad) false else st.virtualKbmOpen,
+                    virtualKbmOpen = resolveSessionVirtualKbmOpen(
+                        prevPhase = st.sessionPhase,
+                        nextPhase = phase,
+                        prevOpen = st.virtualKbmOpen,
+                        gamepadOpen = if (resetGamepad) false else st.virtualGamepadOpen,
+                        rememberedOpen = st.activeDevice?.id?.let { requireKbmStore().isDeviceOpen(it) } == true,
+                    ),
                     gamepadDriverStatus = if (resetGamepad) GDRIVER_UNKNOWN else st.gamepadDriverStatus,
                     gamepadDriverError = if (resetGamepad) "" else st.gamepadDriverError,
                     remoteRelativeMouse = if (phase == SessionPhase.Connected) st.remoteRelativeMouse else false,
@@ -2973,10 +3076,16 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (sessionGen.get() != sessionToken) return
         _ui.update {
             if (sessionGen.get() != sessionToken) it
-            else it.copy(remoteLocked = locked, remoteCanUnlock = canUnlock)
+            else it.copy(
+                remoteLocked = locked,
+                remoteCanUnlock = canUnlock,
+                unlockBusy = if (!locked) false else it.unlockBusy,
+                unlockError = if (!locked) null else it.unlockError,
+            )
         }
         if (!locked) {
             autoUnlockSent = false
+            pendingUnlockSave = null
             return
         }
         if (canUnlock && !autoUnlockSent) {
@@ -2986,6 +3095,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             val (secret, meta) = entry
             if (meta.auto) {
                 autoUnlockSent = true
+                _ui.update { it.copy(unlockBusy = true, unlockError = null) }
                 sessionCtrlExecutor.execute {
                     if (sessionGen.get() == sessionToken) {
                         RcNative.nativeSendUnlock(secret, meta.isPin, true)
@@ -2997,15 +3107,35 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onUnlockResult(sessionToken: Long, ok: Boolean, reason: Int) {
         if (sessionGen.get() != sessionToken) return
-        if (!ok) {
+        val pending = pendingUnlockSave
+        pendingUnlockSave = null
+        if (ok && pending != null) {
+            val ctx = appContext
+            if (ctx != null) {
+                val (devId, secret) = pending
+                val existing = _ui.value.unlockVaultMeta[devId]
+                if (UnlockVault.save(ctx, devId, secret, isPin = false, auto = existing?.auto ?: false)) {
+                    _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+                }
+            }
+        }
+        val msg = if (ok) {
+            null
+        } else {
             val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
-            val msg = when (reason) {
-                2 -> if (en) "Host does not support remote auto-unlock (requires background service)" else "被控端不支持远程自动解锁（需安装后台服务）"
+            when (reason) {
+                2 -> if (en) "Host does not support remote unlock" else "被控端未启用远程解锁"
                 3 -> if (en) "Unlock rate-limited, try again shortly" else "解锁尝试过于频繁，请稍后重试"
-                4 -> if (en) "Lock screen did not respond in time" else "等待锁屏输入框超时"
-                5 -> if (en) "Unlock failed — check your PIN or password" else "自动解锁未成功，请核对 PIN 或密码"
+                4 -> if (en) "Lock screen did not respond in time" else "等待锁屏响应超时"
+                5, 6 -> if (en) "Incorrect PIN or password" else "密码或 PIN 不正确，请重试"
                 else -> if (en) "Unlock failed" else "远程解锁失败"
             }
+        }
+        _ui.update {
+            if (sessionGen.get() != sessionToken) it
+            else it.copy(unlockBusy = false, unlockError = msg)
+        }
+        if (msg != null) {
             mainHandler.post { if (sessionGen.get() == sessionToken) showToast(msg) }
         }
     }
@@ -3057,12 +3187,14 @@ class RcViewModel : ViewModel(), NativeCallback {
         width: Int,
         height: Int,
         hostUs: Long,
+        epoch: Int,
+        frame: Int,
         data: ByteBuffer,
     ) {
         if (sessionGen.get() != sessionToken) return
         // The shown size follows the decoder (onOutputSizeChanged), not the
         // packet, so a new monitor's aspect never stretches the old picture.
-        decoder.submitFrame(sessionToken, codec, key, width, height, data, hostUs)
+        decoder.submitFrame(sessionToken, codec, key, width, height, data, hostUs, epoch, frame)
     }
 
     override fun onAudioState(sessionToken: Long, audioJson: String) {
@@ -3377,3 +3509,19 @@ internal fun isLanInterfaceName(name: String): Boolean {
 }
 
 internal fun deviceQualityPrefix(deviceId: String): String = "dev_${deviceId.trim()}_"
+
+internal fun resolveSessionVirtualKbmOpen(
+    prevPhase: SessionPhase,
+    nextPhase: SessionPhase,
+    prevOpen: Boolean,
+    gamepadOpen: Boolean,
+    rememberedOpen: Boolean,
+): Boolean = when {
+    nextPhase != SessionPhase.Connected && nextPhase != SessionPhase.Paused -> false
+    nextPhase == SessionPhase.Connected &&
+        prevPhase != SessionPhase.Connected &&
+        prevPhase != SessionPhase.Paused &&
+        !gamepadOpen &&
+        rememberedOpen -> true
+    else -> prevOpen
+}

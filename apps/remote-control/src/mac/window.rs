@@ -4,16 +4,18 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 
 use crate::{
     keys, log,
@@ -22,7 +24,7 @@ use crate::{
 };
 
 #[allow(unused_imports)]
-pub use crate::macviewer::{Handle, close, create, fullscreen, initial_client_size, picture, refresh_chrome, run_loop, toggle_fullscreen};
+pub use crate::macviewer::{Handle, close, create, fullscreen, initial_client_size, picture, refresh_chrome, release_all as release_remote_keys, run_loop, toggle_fullscreen};
 
 pub struct WindowState {
     pub ctrl: CtrlTx,
@@ -55,8 +57,6 @@ pub(crate) static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
 
 static SESSION_MONITOR_DPI: LazyLock<Mutex<HashMap<String,u16>>> = LazyLock::new(Mutex::default);
 static HOST_CURSOR: Mutex<Option<(u16, u16)>> = Mutex::new(None);
-static HOST_CURSOR_DIRTY: AtomicBool = AtomicBool::new(false);
-static CURSOR_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 static CURSOR_DUMP: OnceLock<PathBuf> = OnceLock::new();
 static VDRIVER: Mutex<(u8, String)> = Mutex::new((0, String::new()));
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
@@ -71,10 +71,41 @@ static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
 static REMOTE_WINDOWS: Mutex<(u64, Vec<WindowDesc>)> = Mutex::new((0, Vec::new()));
 static CLOSING_DISPLAYS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
+/// Host cursor IDs, ordered from least to most recently selected.
+struct CursorCache<V, const CAP: usize>(VecDeque<(u32, V)>);
+
+impl<V, const CAP: usize> Default for CursorCache<V, CAP> {
+    fn default() -> Self { Self(VecDeque::new()) }
+}
+
+impl<V, const CAP: usize> CursorCache<V, CAP> {
+    fn peek(&self, id: u32) -> Option<&V> {
+        self.0.iter().rev().find(|(k, _)| *k == id).map(|(_, v)| v)
+    }
+
+    fn select(&mut self, id: u32) {
+        if self.0.back().is_some_and(|(k, _)| *k == id) { return; }
+        if let Some(i) = self.0.iter().rposition(|(k, _)| *k == id)
+            && let Some(hit) = self.0.remove(i) {
+            self.0.push_back(hit);
+        }
+    }
+
+    fn insert(&mut self, id: u32, value: V) {
+        if CAP == 0 { return; }
+        if let Some(i) = self.0.iter().rposition(|(k, _)| *k == id) {
+            self.0.remove(i);
+        } else if self.0.len() == CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, value));
+    }
+}
+
 /// A missing shape uses the system arrow. Only CursorHidden makes it transparent.
 #[derive(Default)]
 pub(crate) struct Cursors {
-    pub shapes: std::collections::HashMap<u32, crate::cursor::CursorImage>,
+    shapes: CursorCache<crate::cursor::CursorImage, 512>,
     pub current: Option<u32>,
     pub hidden: bool,
     /// Bumped on every change, so the window updates its cursor once.
@@ -93,12 +124,27 @@ impl Cursors {
     pub(crate) fn choice(&self) -> CursorChoice {
         if self.hidden {
             CursorChoice::Hidden
-        } else if let Some(img) = self.current.and_then(|id| self.shapes.get(&id)) {
+        } else if let Some(img) = self.current.and_then(|id| self.shapes.peek(id)) {
             CursorChoice::Image(img.clone())
         } else {
             CursorChoice::Arrow
         }
     }
+}
+
+#[test]
+fn cursor_cache_promotes_hits_evicts_one_and_replaces_existing_ids() {
+    let mut c = CursorCache::<_, 3>::default();
+    for id in 1..=3 { c.insert(id, id); }
+    c.select(1);
+    c.select(1);
+    c.select(99);
+    c.insert(4, 4);
+    assert_eq!((c.peek(1), c.peek(2), c.peek(3), c.peek(4)), (Some(&1), None, Some(&3), Some(&4)));
+    c.insert(3, 30);
+    c.insert(5, 5);
+    assert_eq!((c.peek(1), c.peek(3), c.peek(4), c.peek(5)), (None, Some(&30), Some(&4), Some(&5)));
+    assert_eq!(c.0.len(), 3);
 }
 
 #[test]
@@ -117,9 +163,8 @@ pub fn set_cursor_dump(dir: PathBuf) {
     let _ = CURSOR_DUMP.set(dir);
 }
 
-pub fn set_cursor_wake(cb: Arc<dyn Fn() + Send + Sync>) {
-    *CURSOR_WAKE.lock().unwrap() = Some(cb);
-}
+// Shared setup offers the decode queue; the AppKit overlay wakes the UI instead.
+pub fn set_cursor_wake(_cb: Arc<dyn Fn() + Send + Sync>) {}
 
 /// The host's own pointer, while someone moves it there (stream position).
 pub fn set_host_cursor(pos: Option<(u16, u16)>) {
@@ -130,15 +175,14 @@ pub fn set_host_cursor(pos: Option<(u16, u16)>) {
         changed
     };
     if changed {
-        HOST_CURSOR_DIRTY.store(true, Ordering::Relaxed);
-        if let Some(cb) = CURSOR_WAKE.lock().unwrap().clone() {
-            cb();
-        }
+        crate::macviewer::host_cursor_changed();
     }
 }
 
-pub fn take_host_cursor_dirty() -> bool {
-    HOST_CURSOR_DIRTY.swap(false, Ordering::Relaxed)
+pub(crate) fn host_cursor() -> Option<(u16, u16)> {
+    if game_mouse::active() || no_display() { return None; }
+    let pos = (*HOST_CURSOR.lock().unwrap())?;
+    (!CURSORS.lock().unwrap().as_ref().is_some_and(|c| c.hidden)).then_some(pos)
 }
 
 pub fn set_vdriver_status(status: u8, error: String) {
@@ -162,11 +206,17 @@ pub fn vdisplay_error() -> Option<String> {
 }
 
 pub fn clear_vdisplay_error() {
-    *VDISP_ERR.lock().unwrap() = None;
+    if VDISP_ERR.lock().unwrap().take().is_some() {
+        crate::toolbar::refresh();
+    }
 }
 
 pub fn set_no_display(on: bool) {
     if NO_DISPLAY.swap(on, Ordering::SeqCst) != on {
+        if on {
+            set_host_cursor(None);
+            crate::macviewer::stop_game_mouse();
+        }
         crate::toolbar::refresh();
     }
 }
@@ -222,7 +272,9 @@ pub fn request_privacy_screen(on: bool) {
 }
 
 pub fn clear_privacy_error() {
-    *PRIVACY_ERR.lock().unwrap() = None;
+    if PRIVACY_ERR.lock().unwrap().take().is_some() {
+        crate::toolbar::refresh();
+    }
 }
 
 pub fn try_send_ctrl(msg: Msg) -> bool {
@@ -263,8 +315,6 @@ pub fn set_remote_windows(list: Vec<WindowDesc>) {
     crate::toolbar::refresh();
 }
 
-pub fn set_remote_lock_state(_locked: bool, _can_unlock: bool) {}
-
 pub fn remote_windows() -> Vec<WindowDesc> {
     REMOTE_WINDOWS.lock().unwrap().1.clone()
 }
@@ -283,7 +333,7 @@ pub(crate) fn closing_displays() -> HashSet<String> {
 }
 
 pub(crate) fn request_close_virtual(id: &str) {
-    if id.is_empty() || !input() || crate::quality::host_mac() || is_closed() {
+    if id.is_empty() || !input() || is_closed() {
         return;
     }
     let (current, monitors) = monitors_list();
@@ -356,7 +406,12 @@ fn remember_reported_monitor(pref: &mut crate::quality::VdisplayPref, m: &Monito
 
 /// The host sent its display list (any thread, also before the window exists).
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
-    *MONITORS.lock().unwrap() = (current, list.to_vec());
+    let mut previous = MONITORS.lock().unwrap();
+    if previous.0 != current || previous.1.get(previous.0).map(|m| &m.id) != list.get(current).map(|m| &m.id) {
+        set_host_cursor(None);
+    }
+    *previous = (current, list.to_vec());
+    drop(previous);
     crate::macviewer::cursor_changed();
     CLOSING_DISPLAYS.lock().unwrap().retain(|id| list.iter().any(|m| m.is_virtual && &m.id == id));
     if !list.is_empty() {
@@ -412,18 +467,19 @@ pub fn remote_cursor(m: Msg) {
             if let Some(dir) = CURSOR_DUMP.get() {
                 let _ = crate::cursor::dump(&image, &dir.join(format!("cursor-{id}.png")));
             }
-            if c.shapes.len() >= 512 {
-                c.shapes.clear();
-            }
             c.shapes.insert(id, image);
             c.current = Some(id);
             c.hidden = false;
         }
         Msg::CursorUse { id } => {
+            c.shapes.select(id);
             c.current = Some(id);
             c.hidden = false;
         }
-        Msg::CursorHidden => c.hidden = true,
+        Msg::CursorHidden => {
+            c.hidden = true;
+            set_host_cursor(None);
+        }
         _ => return,
     }
     c.generation += 1;
@@ -445,22 +501,228 @@ pub fn input() -> bool {
     STATE.get().is_some_and(|s| s.input)
 }
 
+static REMOTE_CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
+static UNLOCK_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static UNLOCK_DIALOG_CMD: Mutex<Option<UnlockDialogCmd>> = Mutex::new(None);
+static PENDING_SAVE: Mutex<Option<(String, String)>> = Mutex::new(None);
+static UNLOCK_FEEDBACK: Mutex<Option<(bool, String, Instant)>> = Mutex::new(None);
+const UNLOCK_FEEDBACK_TTL: Duration = Duration::from_secs(6);
+
+pub(crate) enum UnlockDialogCmd {
+    Open { error: Option<String> },
+    Close,
+}
+
+fn queue_unlock_cmd(slot: &mut Option<UnlockDialogCmd>, cmd: UnlockDialogCmd) {
+    *slot = Some(cmd);
+}
+
+fn clear_pending_save_in(slot: &mut Option<(String, String)>) {
+    if let Some((_dev_id, mut secret)) = slot.take() {
+        crate::unlock_vault::wipe_string(&mut secret);
+    }
+}
+
+pub(crate) fn clear_pending_save() {
+    clear_pending_save_in(&mut PENDING_SAVE.lock().unwrap());
+}
+
+pub(crate) fn take_unlock_dialog_cmd() -> Option<UnlockDialogCmd> {
+    UNLOCK_DIALOG_CMD.lock().unwrap().take()
+}
+
+pub(crate) fn set_unlock_dialog_active(active: bool) {
+    UNLOCK_DIALOG_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn unlock_dialog_active() -> bool {
+    UNLOCK_DIALOG_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn open_unlock_dialog() {
+    open_unlock_dialog_with_error(None);
+}
+
+fn open_unlock_dialog_with_error(error: Option<String>) {
+    if !UNLOCK_DIALOG_ACTIVE.load(Ordering::Acquire) {
+        queue_unlock_cmd(&mut UNLOCK_DIALOG_CMD.lock().unwrap(), UnlockDialogCmd::Open { error });
+        crate::macviewer::refresh_chrome();
+    }
+}
+
+pub fn close_unlock_dialog() {
+    queue_unlock_cmd(&mut UNLOCK_DIALOG_CMD.lock().unwrap(), UnlockDialogCmd::Close);
+    crate::macviewer::refresh_chrome();
+}
+
+pub(crate) fn submit_unlock_password(mut secret: String, remember: bool) {
+    if remember && let Some(dev_id) = crate::quality::current_device_id() {
+        let mut g = PENDING_SAVE.lock().unwrap();
+        clear_pending_save_in(&mut g);
+        *g = Some((dev_id, secret.clone()));
+    } else {
+        clear_pending_save();
+    }
+    send_ctrl(Msg::Unlock {
+        secret: std::mem::take(&mut secret),
+        is_pin: false,
+        auto: false,
+    });
+    crate::unlock_vault::wipe_string(&mut secret);
+    set_unlock_feedback(
+        true,
+        crate::i18n::tr("已发送解锁请求…", "Unlock request sent…").to_owned(),
+    );
+}
+
+pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
+    REMOTE_CAN_UNLOCK.store(locked && can_unlock, Ordering::Release);
+    if !locked {
+        let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+        if g.as_ref().is_some_and(|(ok, _, _)| !ok) {
+            *g = None;
+        }
+    }
+    crate::toolbar::refresh();
+}
+
+pub fn remote_can_unlock() -> bool {
+    REMOTE_CAN_UNLOCK.load(Ordering::Acquire)
+}
+
+pub fn unlock_feedback() -> Option<(bool, String)> {
+    let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+    if let Some((ok, msg, when)) = g.as_ref() {
+        if when.elapsed() < UNLOCK_FEEDBACK_TTL {
+            return Some((*ok, msg.clone()));
+        }
+        *g = None;
+    }
+    None
+}
+
+fn set_unlock_feedback(ok: bool, msg: String) {
+    *UNLOCK_FEEDBACK.lock().unwrap() = Some((ok, msg, Instant::now()));
+    crate::toolbar::refresh();
+}
+
+pub fn on_unlock_result(ok: bool, reason: u8) {
+    use crate::i18n::tr;
+    use crate::proto::{
+        UNLOCK_CURTAIN_TIMEOUT, UNLOCK_DISABLED, UNLOCK_INVALID, UNLOCK_NOT_LOCKED, UNLOCK_OK,
+        UNLOCK_RATE_LIMITED, UNLOCK_STILL_LOCKED,
+    };
+    let msg = match (ok, reason) {
+        (true, UNLOCK_OK) => tr("远程解锁成功", "Remote unlock succeeded"),
+        (true, UNLOCK_NOT_LOCKED) => tr("对方已处于解锁状态", "Remote device is already unlocked"),
+        (false, UNLOCK_DISABLED) => tr("对方未开启远程自动解锁或缺少辅助功能权限", "Remote auto-unlock is disabled or missing permission"),
+        (false, UNLOCK_RATE_LIMITED) => tr("解锁尝试过于频繁，请稍后重试", "Too many unlock attempts — try again later"),
+        (false, UNLOCK_CURTAIN_TIMEOUT) => tr("对方锁屏界面未就绪，请重试", "Remote lock screen did not respond — try again"),
+        (false, UNLOCK_STILL_LOCKED) => tr("解锁未成功，请检查已保存的凭据", "Unlock failed — check saved credential"),
+        (false, UNLOCK_INVALID) => tr("解锁凭据格式无效（不能为空、过长或包含控制字符）", "Invalid unlock credential (empty, too long, or contains control characters)"),
+        (true, _) => tr("远程解锁成功", "Remote unlock succeeded"),
+        (false, _) => tr("远程解锁失败", "Remote unlock failed"),
+    };
+    if ok {
+        if let Some((dev_id, mut secret)) = PENDING_SAVE.lock().unwrap().take() {
+            let auto = crate::unlock_vault::list_meta().get(&dev_id).map_or(true, |m| m.auto);
+            if let Err(e) = crate::unlock_vault::save(&dev_id, &secret, false, auto) {
+                crate::log!("unlock vault save failed: {e:#}");
+            }
+            crate::unlock_vault::wipe_string(&mut secret);
+        }
+        close_unlock_dialog();
+        set_unlock_feedback(true, msg.to_owned());
+    } else {
+        clear_pending_save();
+        set_unlock_feedback(false, msg.to_owned());
+        if remote_can_unlock() && !unlock_dialog_active() {
+            open_unlock_dialog_with_error(Some(msg.to_owned()));
+        }
+    }
+}
+
+/// Sends the locally saved unlock credential for the current host (manual trigger).
+pub fn request_manual_unlock() -> bool {
+    let Some(dev_id) = crate::quality::current_device_id() else { return false };
+    let Some((mut secret, meta)) = crate::unlock_vault::decrypt(&dev_id) else {
+        return false;
+    };
+    clear_pending_save();
+    send_ctrl(Msg::Unlock {
+        secret: std::mem::take(&mut secret),
+        is_pin: meta.is_pin,
+        auto: false,
+    });
+    crate::unlock_vault::wipe_string(&mut secret);
+    set_unlock_feedback(
+        true,
+        crate::i18n::tr("已发送解锁请求…", "Unlock request sent…").to_owned(),
+    );
+    true
+}
+
+#[cfg(test)]
+mod unlock_dialog_tests {
+    use super::*;
+
+    #[test]
+    fn pending_save_is_wiped_on_clear_and_failure() {
+        let mut slot = Some(("dev-1".to_owned(), "secret-pw".to_owned()));
+        clear_pending_save_in(&mut slot);
+        assert!(slot.is_none());
+
+        *PENDING_SAVE.lock().unwrap() = Some(("dev-2".to_owned(), "wrong-pw".to_owned()));
+        close_unlock_dialog();
+        assert!(PENDING_SAVE.lock().unwrap().is_some());
+        on_unlock_result(false, crate::proto::UNLOCK_STILL_LOCKED);
+        assert!(PENDING_SAVE.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn unlock_dialog_commands_merge_and_active_flag_toggles() {
+        let mut cmd = None;
+        queue_unlock_cmd(&mut cmd, UnlockDialogCmd::Open { error: None });
+        assert!(matches!(cmd, Some(UnlockDialogCmd::Open { error: None })));
+
+        queue_unlock_cmd(&mut cmd, UnlockDialogCmd::Open { error: Some("bad".into()) });
+        assert!(matches!(cmd, Some(UnlockDialogCmd::Open { error: Some(ref e) }) if e == "bad"));
+
+        queue_unlock_cmd(&mut cmd, UnlockDialogCmd::Close);
+        assert!(matches!(cmd, Some(UnlockDialogCmd::Close)));
+
+        set_unlock_dialog_active(false);
+        assert!(!unlock_dialog_active());
+        open_unlock_dialog();
+        assert!(matches!(take_unlock_dialog_cmd(), Some(UnlockDialogCmd::Open { error: None })));
+        assert!(take_unlock_dialog_cmd().is_none());
+
+        set_unlock_dialog_active(true);
+        assert!(unlock_dialog_active());
+        open_unlock_dialog();
+        assert!(take_unlock_dialog_cmd().is_none());
+
+        close_unlock_dialog();
+        assert!(matches!(take_unlock_dialog_cmd(), Some(UnlockDialogCmd::Close)));
+        set_unlock_dialog_active(false);
+        assert!(!unlock_dialog_active());
+    }
+}
+
 /// Ctrl+Alt+Del on the host.
 pub fn send_sas() {
-    send_input(Msg::ReleaseAll);
+    release_remote_keys();
     send_ctrl(Msg::SendSas);
 }
 
 pub fn disconnect() {
-    send_input(Msg::ReleaseAll);
+    release_remote_keys();
     close();
 }
 
-pub fn release_remote_keys() {
-    send_input(Msg::ReleaseAll);
+pub fn release_mouse_capture() {
+    crate::macviewer::stop_game_mouse();
 }
-
-pub fn release_mouse_capture() {}
 
 pub fn captured() -> bool {
     input()
@@ -474,10 +736,28 @@ pub fn is_closed() -> bool {
     STATE.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
 }
 
-/// The Windows viewer's remembered-DPI check, for a Windows host's displays.
+pub fn gamepad_focus_state(self_focused: &AtomicBool) -> (bool, bool, u64) {
+    let input_ok = input();
+    let self_on = input_ok && self_focused.load(Ordering::Acquire);
+    let child_pids: Vec<u32> = {
+        let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        prune_detached(&mut g);
+        g.iter().map(|d| d.child.id()).collect()
+    };
+    let has_siblings = !child_pids.is_empty();
+    let sibling_on = !self_on && input_ok && has_siblings && {
+        let front_pid = autoreleasepool(|_| {
+            NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .map(|app| app.processIdentifier())
+        });
+        front_pid.is_some_and(|pid| pid > 0 && child_pids.contains(&(pid as u32)))
+    };
+    (self_on || sibling_on, has_siblings, 0)
+}
+
 pub(crate) fn supports_dpi(m: &MonitorDesc, dpi: u16) -> bool {
-    m.dpi_min_percent != 0 && (m.dpi_min_percent..=m.dpi_max_percent).contains(&dpi)
-        && crate::proto::DPI_SCALE_STEPS.contains(&dpi)
+    crate::proto::dpi_steps_for(m).contains(&dpi)
 }
 
 pub fn reset_session_monitor_dpi() {
@@ -639,47 +919,257 @@ mod dpi_tests {
     }
 }
 
-// Things the Mac viewer does not do, so it never asks for them in its hello
-// (`view.rs`): virtual display memory, lock-key sync, pop-out windows.
+// ---- virtual display memory
 
-pub fn on_vdisplay_memory(_event: crate::proto::VdisplayMemoryEvent) {}
-
-pub fn reset_vdisplay_memory() {}
-
-pub fn lock_keys_enabled() -> bool {
-    false
+#[derive(Default)]
+struct VdisplayMemoryState {
+    supported: bool,
+    owned: Vec<crate::proto::VdisplayMemoryEntry>,
 }
 
-pub fn enable_lock_keys(_enabled: bool) {}
+static VDISP_MEMORY: LazyLock<Mutex<VdisplayMemoryState>> = LazyLock::new(Mutex::default);
 
-/// How long a pop-out window may take to show itself (Windows).
+pub fn vdisplay_memory_supported() -> bool {
+    VDISP_MEMORY.lock().unwrap().supported
+}
+
+fn apply_vdisplay_memory_event(
+    owned: &mut Vec<crate::proto::VdisplayMemoryEntry>,
+    remembered: &mut Vec<crate::proto::VdisplaySpec>,
+    remember_on: bool,
+    event: crate::proto::VdisplayMemoryEvent,
+) -> bool {
+    match event {
+        crate::proto::VdisplayMemoryEvent::Snapshot(entries) => {
+            for entry in entries {
+                if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&entry.id)) {
+                    *existing = entry;
+                } else {
+                    owned.push(entry);
+                }
+            }
+            false
+        }
+        crate::proto::VdisplayMemoryEvent::Created { id, spec } => {
+            if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&id)) {
+                existing.spec = spec;
+                return false;
+            }
+            let before = remembered.len();
+            let mut saved_index = None;
+            if remember_on {
+                saved_index = remembered
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, s)| {
+                        (s.width, s.height, s.hz) == (spec.width, spec.height, spec.hz)
+                            && !owned.iter().any(|e| e.saved_index == Some(*i as u8))
+                    })
+                    .min_by_key(|(_, s)| s.dpi_percent != spec.dpi_percent)
+                    .map(|(i, _)| i as u8);
+                if saved_index.is_none() && before < crate::proto::MAX_REMEMBERED_VDISPLAYS {
+                    saved_index = Some(before as u8);
+                    remembered.push(spec);
+                }
+            }
+            owned.push(crate::proto::VdisplayMemoryEntry { id, spec, saved_index });
+            remembered.len() != before
+        }
+        crate::proto::VdisplayMemoryEvent::Closed { id } => {
+            let Some(pos) = owned.iter().position(|e| e.id.eq_ignore_ascii_case(&id)) else {
+                return false;
+            };
+            let removed = owned.remove(pos);
+            if !remember_on {
+                return false;
+            }
+            let Some(rm_idx) = removed.saved_index.map(usize::from).filter(|&i| i < remembered.len()) else {
+                return false;
+            };
+            remembered.remove(rm_idx);
+            for e in owned.iter_mut() {
+                if let Some(si) = &mut e.saved_index
+                    && usize::from(*si) > rm_idx
+                {
+                    *si -= 1;
+                }
+            }
+            true
+        }
+    }
+}
+
+pub fn on_vdisplay_memory(event: crate::proto::VdisplayMemoryEvent) {
+    let mut g = VDISP_MEMORY.lock().unwrap();
+    if matches!(event, crate::proto::VdisplayMemoryEvent::Snapshot(_)) {
+        g.supported = true;
+    }
+    let remember_on = crate::quality::remember_vdisplays();
+    let mut remembered = crate::quality::remembered_vdisplays();
+    if apply_vdisplay_memory_event(&mut g.owned, &mut remembered, remember_on, event) {
+        crate::quality::set_remembered_vdisplays(remembered);
+    }
+    drop(g);
+    crate::toolbar::refresh();
+}
+
+pub fn reset_vdisplay_memory() {
+    *VDISP_MEMORY.lock().unwrap() = VdisplayMemoryState::default();
+    crate::toolbar::refresh();
+}
+
+pub fn toggle_remember_vdisplays() -> bool {
+    let mut g = VDISP_MEMORY.lock().unwrap();
+    let next_on = !crate::quality::remember_vdisplays();
+    if next_on && !g.supported {
+        return false;
+    }
+    let mut remembered = Vec::new();
+    if next_on {
+        remembered = g.owned.iter().take(crate::proto::MAX_REMEMBERED_VDISPLAYS).map(|e| e.spec).collect();
+        for (i, e) in g.owned.iter_mut().enumerate() {
+            e.saved_index = (i < crate::proto::MAX_REMEMBERED_VDISPLAYS).then_some(i as u8);
+        }
+    }
+    crate::quality::set_remember_vdisplays(next_on, next_on.then_some(remembered));
+    drop(g);
+    crate::toolbar::refresh();
+    next_on
+}
+
+// ---- lock keys sync (Caps Lock)
+
+pub fn lock_keys_enabled() -> bool {
+    crate::view::local().lock_keys_supported.load(Ordering::Acquire) & 1 != 0
+}
+
+pub fn enable_lock_keys(enabled: bool) {
+    if enabled {
+        crate::macviewer::sync_lock_keys_soon();
+    }
+}
+
+pub(crate) fn sync_lock_keys_mask(caps_on: bool) {
+    if lock_keys_enabled() && input() {
+        send_input(Msg::LockKeys { valid: 1, mask: u8::from(caps_on) });
+    }
+}
+
+// ---- pop-out display windows (child viewer processes)
+
+struct DetachedChild {
+    display: String,
+    child: std::process::Child,
+    _pipe: crate::popout_link::Pipe,
+    since: Instant,
+    shown: bool,
+}
+
+/// How long a pop-out window may take to show itself before its display counts as free again.
 pub(crate) const START_GRACE: Duration = Duration::from_secs(120);
+
+/// How long the menu says a window could not be opened.
+const FAILED_SHOW: Duration = Duration::from_secs(10);
+
+static PINNED: Mutex<Option<String>> = Mutex::new(None);
+static DETACHED_CHILDREN: Mutex<Vec<DetachedChild>> = Mutex::new(Vec::new());
+static DETACHED_FAILED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
 pub fn set_parent(_parent: isize) {}
 
-pub fn set_detached(_display: &str) {}
+pub fn set_detached(display: &str) {
+    *PINNED.lock().unwrap_or_else(|e| e.into_inner()) = Some(display.to_owned());
+}
 
 pub fn detached() -> bool {
-    false
+    PINNED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 pub fn pinned_display() -> Option<String> {
-    None
+    PINNED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn this_window() -> isize {
-    0
+    std::process::id() as isize
 }
 
-pub fn track_detached(_display: String, mut child: std::process::Child, _pipe: crate::popout_link::Pipe) {
-    let _ = child.kill();
+pub fn track_detached(display: String, mut child: std::process::Child, pipe: crate::popout_link::Pipe) {
+    if is_closed() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
+    DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner()).push(DetachedChild {
+        display,
+        child,
+        _pipe: pipe,
+        since: Instant::now(),
+        shown: false,
+    });
 }
 
-pub fn tracked_child(_display: &str) -> Option<u32> {
-    None
+fn prune_detached(g: &mut Vec<DetachedChild>) {
+    g.retain_mut(|d| {
+        match d.child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(code)) => {
+                if !code.success() && !d.shown {
+                    mark_failed(&d.display);
+                }
+                return false;
+            }
+            Err(_) => return false,
+        }
+        if d.shown || d.since.elapsed() < START_GRACE {
+            return true;
+        }
+        if crate::winlist::pid_has_onscreen_window(d.child.id()) {
+            d.shown = true;
+            return true;
+        }
+        mark_failed(&d.display);
+        let _ = d.child.kill();
+        let _ = d.child.wait();
+        false
+    });
 }
 
-pub fn focus_tracked_child(_pid: u32, _display: &str) {}
+pub fn tracked_child(display: &str) -> Option<u32> {
+    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    prune_detached(&mut g);
+    g.iter().find_map(|d| (d.display == display).then_some(d.child.id()))
+}
+
+pub fn opening_ids() -> Vec<String> {
+    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    prune_detached(&mut g);
+    let mut out = Vec::new();
+    for d in g.iter_mut() {
+        if d.shown {
+            continue;
+        }
+        if crate::winlist::pid_has_onscreen_window(d.child.id()) {
+            d.shown = true;
+        } else {
+            out.push(d.display.clone());
+        }
+    }
+    out
+}
+
+pub fn failed_ids() -> Vec<String> {
+    let mut g = DETACHED_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(_, at)| at.elapsed() < FAILED_SHOW);
+    g.iter().map(|(d, _)| d.clone()).collect()
+}
+
+pub fn focus_tracked_child(pid: u32, _display: &str) {
+    autoreleasepool(|_| {
+        if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32) {
+            let _ = app.activateWithOptions(NSApplicationActivationOptions::empty());
+        }
+    });
+}
 
 pub fn preparing_display(_label: &str, open: impl FnOnce(&dyn Fn() -> bool) -> Result<()>) -> Result<()> {
     open(&is_closed)
@@ -689,28 +1179,170 @@ pub fn show_popout_error(_label: &str, message: String) {
     set_vdisplay_error(message);
 }
 
-pub fn starting_child_shown(_pid: u32) -> Option<bool> {
-    None
+pub fn starting_child_shown(pid: u32) -> Option<bool> {
+    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let d = g.iter_mut().find(|d| d.child.id() == pid)?;
+    if !matches!(d.child.try_wait(), Ok(None)) {
+        return None;
+    }
+    if d.shown {
+        return Some(true);
+    }
+    drop(g);
+    let shown = crate::winlist::pid_has_onscreen_window(pid);
+    if shown {
+        let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = g.iter_mut().find(|d| d.child.id() == pid) {
+            d.shown = true;
+        }
+    }
+    Some(shown)
 }
 
-pub fn cancel_starting_child(_pid: u32) {}
+pub fn cancel_starting_child(pid: u32) {
+    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = g.iter().position(|d| d.child.id() == pid) else {
+        return;
+    };
+    let mut d = g.swap_remove(i);
+    drop(g);
+    drop(d._pipe);
+    if !matches!(d.child.try_wait(), Ok(None)) {
+        return;
+    }
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if !matches!(d.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = d.child.kill();
+    let _ = d.child.wait();
+}
 
-pub fn mark_failed(_display: &str) {}
+pub fn mark_failed(display: &str) {
+    DETACHED_FAILED.lock().unwrap_or_else(|e| e.into_inner()).push((display.to_string(), Instant::now()));
+}
 
-pub fn close_all_detached(_timeout: Duration) {}
+pub fn close_all_detached(timeout: Duration) {
+    if detached() {
+        return;
+    }
+    let children = std::mem::take(&mut *DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner()));
+    if children.is_empty() {
+        return;
+    }
+    let mut closing = Vec::new();
+    for DetachedChild { display, mut child, _pipe, .. } in children {
+        drop(_pipe);
+        if !matches!(child.try_wait(), Ok(None)) {
+            continue;
+        }
+        let pid = child.id();
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
+            closing.push((display, child));
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    while !closing.is_empty() && Instant::now() < deadline {
+        closing.retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
+        if !closing.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    for (display, mut child) in closing {
+        if matches!(child.try_wait(), Ok(None)) {
+            log!("window for {display}: did not close in {}ms, ending it", timeout.as_millis());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
-/// No game (relative) mouse on the Mac viewer: only absolute motion is sent,
-/// as a Windows viewer does while its capture is off.
+/// Relative (game) mouse state shared between the control session and AppKit UI.
 pub(crate) mod game_mouse {
-    pub(crate) fn accepts_motion(relative: bool, tick: Option<u32>, now: u64) -> bool {
-        !relative && tick.is_none_or(|t| u64::from((now as u32).wrapping_sub(t)) <= now)
+    use super::*;
+
+    static MODE: AtomicU64 = AtomicU64::new(0);
+    static CONNECTED: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Default)]
+    struct Hint {
+        stream: u32,
+        want: bool,
+        dirty: bool,
     }
 
-    pub(crate) fn connected(_on: bool) {}
+    static HINT: Mutex<Hint> = Mutex::new(Hint { stream: 0, want: false, dirty: false });
+
+    pub(crate) fn active() -> bool {
+        MODE.load(Ordering::Acquire) & 1 != 0
+    }
+
+    pub(crate) fn set_active(on: bool) {
+        set_host_cursor(None);
+        if let Some(s) = STATE.get() {
+            MODE.store((s.ctrl.elapsed_ms() << 1) | u64::from(on), Ordering::Release);
+        } else {
+            MODE.store(u64::from(on), Ordering::Release);
+        }
+    }
+
+    pub(crate) fn accepts_motion(relative: bool, tick: Option<u32>, now: u64) -> bool {
+        (!relative || CONNECTED.load(Ordering::Acquire)) && permits(MODE.load(Ordering::Acquire), relative, tick, now)
+    }
+
+    fn permits(mode: u64, relative: bool, tick: Option<u32>, now: u64) -> bool {
+        if relative != (mode & 1 != 0) {
+            return false;
+        }
+        let Some(tick) = tick else { return !relative };
+        let age = (now as u32).wrapping_sub(tick) as u64;
+        age <= now.saturating_sub(mode >> 1) && (!relative || age < 250)
+    }
+
+    pub(crate) fn connected(on: bool) {
+        CONNECTED.store(on, Ordering::Release);
+        if !on {
+            begin_hint_stream();
+        }
+    }
 
     pub(crate) fn begin_hint_stream() -> u32 {
-        0
+        set_host_cursor(None);
+        let mut h = HINT.lock().unwrap();
+        h.stream = h.stream.wrapping_add(1);
+        h.want = false;
+        h.dirty = true;
+        let stream = h.stream;
+        drop(h);
+        crate::macviewer::wake_game_mouse();
+        stream
     }
 
-    pub(crate) fn remote_hint(_stream: u32, _want: bool) {}
+    pub(crate) fn remote_hint(stream: u32, want: bool) {
+        let mut h = HINT.lock().unwrap();
+        if h.stream != stream {
+            return;
+        }
+        h.want = want;
+        h.dirty = true;
+        drop(h);
+        crate::macviewer::wake_game_mouse();
+    }
+
+    pub(crate) fn take_remote_hint() -> Option<bool> {
+        let mut h = HINT.lock().unwrap();
+        if !h.dirty {
+            return None;
+        }
+        h.dirty = false;
+        Some(h.want)
+    }
 }

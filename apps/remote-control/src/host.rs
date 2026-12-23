@@ -20,7 +20,7 @@ use iroh::{
 use tokio::sync::mpsc;
 
 use crate::{
-    audio::agent::AudioHost,
+    audio::agent::{AudioControl, AudioHost},
     clipsync::ClipSync,
     cursor,
     encode::EncOptions,
@@ -37,7 +37,6 @@ use crate::{
     video_tx::VideoTx,
 };
 
-#[cfg(windows)]
 use crate::{
     proto::{VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED},
     vdisplay::DriverState,
@@ -355,7 +354,6 @@ pub struct Hello {
     pub restore_vdisplays: Vec<VdisplaySpec>,
 }
 
-#[cfg(windows)]
 fn driver_status_msg(state: DriverState) -> Msg {
     match state {
         DriverState::NotInstalled => Msg::VirtualDisplayDriverStatus { status: VDRIVER_NOT_INSTALLED, error: String::new() },
@@ -377,7 +375,6 @@ pub(crate) fn register_desktop(conn: &Connection, hello: &Hello, peer_id: &str, 
 /// `service`: this is the service's helper (files are read as the console user).
 #[allow(clippy::too_many_arguments)]
 pub async fn session(
-    ep: iroh::Endpoint,
     conn: Connection,
     send: SendStream,
     mut recv: RecvStream,
@@ -397,7 +394,6 @@ pub async fn session(
     let mut disconnect_grace = crate::privacy::RECONNECT_GRACE;
     let mut cancelled_prepare = None;
     let r = stream(
-        &ep,
         &conn,
         send,
         &mut recv,
@@ -598,7 +594,6 @@ fn mac_private_preflight(
 
 #[allow(clippy::too_many_arguments)]
 async fn stream(
-    ep: &iroh::Endpoint,
     conn: &Connection,
     mut send: SendStream,
     recv: &mut RecvStream,
@@ -627,9 +622,16 @@ async fn stream(
     let allow_privacy = shared_services && allow_privacy && !read_only;
     #[cfg(windows)]
     let unlock_supported = crate::host_unlock::supported(service && shared_services, read_only, conn);
-    let can_unlock = cfg!(windows) && service && allow_privacy;
-    let sh = Arc::new(PipeShared {
+    let can_unlock = {
         #[cfg(windows)]
+        let platform_ok = service;
+        #[cfg(target_os = "macos")]
+        let platform_ok = crate::macsys::can_post_events();
+        #[cfg(not(win_mac_desktop))]
+        let platform_ok = false;
+        platform_ok && allow_privacy
+    };
+    let sh = Arc::new(PipeShared {
         read_only,
         #[cfg(windows)]
         power_supported: shared_services.then(|| {
@@ -740,7 +742,7 @@ async fn stream(
     #[cfg(not(windows))]
     let physical = false;
 
-    let supports_vdisplay_memory = cfg!(windows) && allow_privacy && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
+    let supports_vdisplay_memory = cfg!(any(windows, target_os = "macos")) && allow_privacy && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
     let want_vdisplay_restore = supports_vdisplay_memory
         && !rdp_active
         && !hello.restore_vdisplays.is_empty()
@@ -750,9 +752,6 @@ async fn stream(
     let headless_restore = (allow_privacy && !rdp_active && !active_for_peer && !physical)
         .then(|| headless_target(&vdisp_hello, first))
         .flatten();
-    #[cfg(target_os = "macos")]
-    let driver_ready = false;
-    #[cfg(windows)]
     let init_driver_state = match &vdisplay {
         Some(_) if headless_restore.is_none() => None,
         Some(vd) => {
@@ -761,7 +760,6 @@ async fn stream(
         }
         None => Some(DriverState::NotInstalled),
     };
-    #[cfg(windows)]
     let driver_ready = init_driver_state == Some(DriverState::Installed);
     let first_restored = if driver_ready
         && let Some((kind, spec)) = headless_restore
@@ -915,10 +913,8 @@ async fn stream(
     } else if let Some(target_id) = privacy_target_id.filter(|t| !t.is_empty()) {
         sh.monitors.protect(target_id, false);
     } else if cfg!(target_os = "macos") {
-        // A Mac privacy cover has no fixed target. A missing remembered screen
-        // must still go through the capture thread's replacement confirmation.
         #[cfg(target_os = "macos")]
-        crate::monitors::set_preferred_id(&sh.monitors, last_id.to_owned());
+        apply_mac_initial_selection(&sh.monitors, last_id, first_restored);
     } else if !last_id.is_empty()
         && initial_mons.iter().any(|m| m.id == last_id || m.name == last_id)
     {
@@ -1025,17 +1021,12 @@ async fn stream(
     }
     // Send initial virtual display driver status right away so the viewer knows whether
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
-    let lock_keys = !read_only && hello.caps & crate::proto::CAN_LOCK_KEYS != 0;
-    if lock_keys { let _ = wtx.send(Msg::LockKeysReady); }
-    #[cfg(windows)]
+    let lock_keys = if !read_only && hello.caps & crate::proto::CAN_LOCK_KEYS != 0 { Injector::lock_keys_supported() } else { 0 };
+    if lock_keys != 0 { let _ = wtx.send(Msg::LockKeysReady { supported: lock_keys }); }
     if let Some(state) = init_driver_state { let _ = wtx.send(driver_status_msg(state)); }
     else if let Some(vd) = vdisplay.clone() {
         let wtx = wtx.clone();
         tokio::task::spawn_blocking(move || { let _ = wtx.send(driver_status_msg(vd.driver_state(true))); });
-    }
-    #[cfg(target_os = "macos")]
-    if !hello.restore_vdisplays.is_empty() {
-        let _ = wtx.send(crate::vdisplay::unsupported_message());
     }
     let gamepad_install_seen = Arc::new(AtomicBool::new(false));
     let initial_privacy_error = if !privacy_notice.is_empty() {
@@ -1090,7 +1081,6 @@ async fn stream(
             }
         })?;
     }
-    #[cfg(windows)]
     if supports_vdisplay_memory && !want_vdisplay_restore {
         let initial_snap = if let Some(vd) = vdisplay.clone() {
             let (cid, req) = (peer_id.clone(), hello.restore_vdisplays.clone());
@@ -1129,7 +1119,7 @@ async fn stream(
     }
     // Deferred post-first-frame housekeeping & remembered virtual display restore.
     let restore_task = if let Some(vd) = vdisplay.clone()
-        && (want_vdisplay_restore || (cfg!(windows) && allow_privacy && !rdp_active))
+        && (want_vdisplay_restore || (cfg!(any(windows, target_os = "macos")) && allow_privacy && !rdp_active))
     {
         let p = privacy.clone();
         let (conn, wtx, sh) = (conn.clone(), wtx.clone(), sh.clone());
@@ -1149,6 +1139,7 @@ async fn stream(
             if !want_vdisplay_restore {
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = vd.cleanup_expired();
+                    #[cfg(windows)]
                     if physical {
                         let _ = vd.retire_auto_if_physical();
                     }
@@ -1169,7 +1160,6 @@ async fn stream(
                     if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    #[cfg(windows)]
                     let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Snapshot(out.snapshot)));
                     if let Some(message) = out.error {
                         let _ = wtx.send(Msg::VirtualDisplayError { message });
@@ -1241,25 +1231,24 @@ async fn stream(
             }
         });
     }
-    let audio_paused = Arc::new(AtomicBool::new(false));
     let audio_host = (shared_services && !read_only).then(|| AudioHost::start(
         conn.clone(),
         tokio::runtime::Handle::current(),
-        audio_paused.clone(),
         tx.audio_red_level(),
         wtx.clone(),
     ));
-    tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
+    let away_wake = Arc::new(tokio::sync::Notify::new());
+    let audio = audio_host.as_ref().map(|host| &host.control);
+    tokio::spawn(watch_path(conn.clone(), tx.clone(), audio.cloned(), sh.clone(), wtx.clone(), away_wake.clone()));
     tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, read_only, can_unlock, no_display_hints));
     let result = control_loop(
-        ep,
         &tx,
         recv,
         &sh,
         &wtx,
         &sampled,
         clip.as_deref(),
-        audio_host.as_ref(),
+        audio.map(Arc::as_ref),
         shared_services,
         vdisplay.as_ref(),
         &privacy,
@@ -1279,6 +1268,7 @@ async fn stream(
         &gamepad_install_seen,
         #[cfg(windows)]
         unlock_supported,
+        &away_wake,
     )
     .await;
     // Inspect the peer's close reason BEFORE calling `conn.close()` locally,
@@ -1329,6 +1319,7 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
     let mut prev_mode: u8 = crate::proto::WIN_WATCH_OFF;
     let mut previous = sh.output.generation();
 
+    #[cfg(not(windows))]
     fn fnv64(data: &[u8]) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for &b in data {
@@ -1373,8 +1364,10 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
             wait_or_wake(&sh, Duration::from_millis(80));
             continue;
         }
+        let refresh = sh.win_watch_refresh.swap(false, Ordering::AcqRel);
         let list = crate::winlist::enumerate(&mons);
-        let list_changed = last.as_ref() != Some(&list);
+        // A returning hub needs a fresh list even if the window handles have not changed.
+        let list_changed = refresh || resumed_full || last.as_ref() != Some(&list);
         if list_changed && out.send((generation, None, Msg::Windows { list: list.clone() })).is_err() {
             return;
         }
@@ -1394,16 +1387,19 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
             }
         }
 
-        // Capture real live window thumbnails only in WIN_WATCH_FULL mode, on first sight,
-        // list change, immediate resume to Hub, or every 2nd cycle (~2.5 s).
+        // Capture real live window thumbnails only in WIN_WATCH_FULL mode.
+        // Full 24-window refresh runs on Hub resume, list change, or every 10th cycle (~12 s);
+        // intermediate 2nd cycles (~2.4 s) only refresh the topmost active window and unseen windows.
         // Skip while in single-window mode or when viewer paused window watching (e.g. Fullscreen).
         let in_focused_stream = sh.target_window.load(Ordering::Relaxed) != 0;
+        let full_refresh = resumed_full || list_changed || cycle % 10 == 0;
         if mode >= crate::proto::WIN_WATCH_FULL
             && !in_focused_stream
-            && (resumed_full || list_changed || cycle % 2 == 0)
+            && (full_refresh || cycle % 2 == 0)
         {
             let live_hwnds: HashSet<u64> = list.iter().map(|w| w.hwnd).collect();
             thumb_hashes.retain(|h, _| live_hwnds.contains(h));
+            let active_hwnd = list.iter().find(|w| !w.minimized).map(|w| w.hwnd);
             for win in list.iter().take(24) {
                 if sh.stop.load(Ordering::Relaxed)
                     || sh.target_window.load(Ordering::Relaxed) != 0
@@ -1415,6 +1411,20 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
                 if win.minimized {
                     continue;
                 }
+                if !full_refresh && Some(win.hwnd) != active_hwnd && thumb_hashes.contains_key(&win.hwnd) {
+                    continue;
+                }
+                #[cfg(windows)]
+                if let Some((h, png)) = crate::winlist::capture_window_thumb_png_if_changed(
+                    win.hwnd,
+                    thumb_hashes.get(&win.hwnd).copied(),
+                ) {
+                    thumb_hashes.insert(win.hwnd, h);
+                    if aux_out.send((generation, Msg::WindowThumb { hwnd: win.hwnd, png })).is_err() {
+                        return;
+                    }
+                }
+                #[cfg(not(windows))]
                 if let Some(png) = crate::winlist::capture_window_thumb_png(win.hwnd) {
                     let h = fnv64(&png);
                     if thumb_hashes.get(&win.hwnd) != Some(&h) {
@@ -1446,23 +1456,29 @@ const PAUSE_LIMIT: Duration = Duration::from_secs(10);
 async fn watch_path(
     conn: Connection,
     tx: Arc<VideoTx>,
-    audio_paused: Arc<AtomicBool>,
+    audio: Option<Arc<AudioControl>>,
     sh: Arc<PipeShared>,
     wtx: mpsc::UnboundedSender<Msg>,
+    away_wake: Arc<tokio::sync::Notify>,
 ) {
+    use futures_util::StreamExt;
+    let mut paths = conn.paths_stream();
     let mut since: Option<Instant> = None;
     let mut paused = false;
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
-    while conn.close_reason().is_none() {
-        tick.tick().await;
+    let mut was_away = false;
+    loop {
+        if conn.close_reason().is_some() {
+            return;
+        }
         let (kind, _) = net::selected_path_kind_rtt(&conn);
         // Losing path selection while paused is not a recovery or a new grace period.
         let public = kind == net::PathKind::Public || (since.is_some() && kind == net::PathKind::None);
         let away = sh.viewer_away.load(Ordering::Relaxed);
         // Nothing is shown while the viewer is away: the limit runs once it is back.
-        if away && since.is_some() {
+        if (away || was_away) && since.is_some() {
             since = Some(Instant::now());
         }
+        was_away = away;
         match (public, since) {
             (true, None) => {
                 let (_, addr, _) = net::selected_path(&conn);
@@ -1470,7 +1486,7 @@ async fn watch_path(
                 since = Some(Instant::now());
                 let _ = wtx.send(Msg::Paused { on: true });
             }
-            (true, Some(t)) if t.elapsed() > PAUSE_LIMIT => {
+            (true, Some(t)) if t.elapsed() >= PAUSE_LIMIT => {
                 log!("no direct way back within {} s: ending the session", PAUSE_LIMIT.as_secs());
                 conn.close(net::CLOSE_NO_DIRECT.into(), b"no direct path");
                 return;
@@ -1489,11 +1505,29 @@ async fn watch_path(
             sh.set_paused(&tx, want);
             #[cfg(windows)]
             tx.paused.store(want, Ordering::Relaxed);
-            audio_paused.store(want, Ordering::Relaxed);
+            if let Some(audio) = &audio { audio.set_paused(want); }
             if !want {
                 sh.want_key.store(true, Ordering::Relaxed);
             }
             sh.notify_wake();
+        }
+        let deadline = match (since, away) {
+            (Some(t), false) => Some(tokio::time::Instant::from_std(t + PAUSE_LIMIT)),
+            _ => None,
+        };
+        tokio::select! {
+            biased;
+            _ = conn.closed() => return,
+            item = paths.next() => {
+                if item.is_none() { return; }
+            }
+            () = away_wake.notified() => {}
+            () = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
         }
     }
 }
@@ -1567,9 +1601,9 @@ async fn watch_hint(
 ) {
     let mut last = if rdp_active { HINT_RDP } else { HINT_NONE };
     if rdp_active { let _ = wtx.send(Msg::Hint { what: last }); }
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     let mut last_locked: Option<bool> = None;
-    #[cfg(not(windows))]
+    #[cfg(not(win_mac_desktop))]
     let _ = can_unlock;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     while conn.close_reason().is_none() {
@@ -1597,20 +1631,33 @@ async fn watch_hint(
                 }
             };
             #[cfg(windows)]
-            let locked = crate::desktop::lock_screen_shown();
-            #[cfg(not(windows))]
+            let locked = Some(crate::desktop::lock_screen_shown());
+            #[cfg(target_os = "macos")]
+            let locked = match crate::desktop::lock_state() {
+                crate::desktop::LockState::Locked => Some(true),
+                crate::desktop::LockState::Unlocked => Some(false),
+                crate::desktop::LockState::Unknown => None,
+            };
+            #[cfg(not(win_mac_desktop))]
             let locked = false;
             (hint, locked)
         }).await else { continue; };
-        #[cfg(windows)]
-        if last_locked != Some(locked) {
+        #[cfg(win_mac_desktop)]
+        if let Some(locked) = locked && last_locked != Some(locked) {
             if !locked {
-                unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                #[cfg(windows)]
+                {
+                    unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    crate::mac_unlock::on_unlocked();
+                }
             }
             if wtx.send(Msg::LockState { locked, can_unlock }).is_err() { return; }
             last_locked = Some(locked);
         }
-        #[cfg(not(windows))]
+        #[cfg(not(win_mac_desktop))]
         let _ = locked;
         let changed = hint != last;
         if hint == HINT_NO_DISPLAY {
@@ -1652,15 +1699,17 @@ enum InjectCmd {
     Move { display: DisplayRect, x: u16, y: u16 },
     MouseDelta { display: DisplayRect, dx: i16, dy: i16 },
     Button { display: DisplayRect, button: u8, down: bool,
-        #[cfg(windows)] seq: Option<u32>, #[cfg(windows)] screen: Option<crate::ime_target::Screen> },
-    #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))] seq: Option<u32>,
+        #[cfg(any(windows, target_os = "macos"))] screen: Option<crate::ime_target::Screen> },
+    #[cfg(any(windows, target_os = "macos"))]
     ImeProbe { seq: u32, x: u16, y: u16, screen: crate::ime_target::Screen },
     Touch { display: DisplayRect, frame: crate::proto::TouchFrame, rejection: Option<&'static str> },
     CancelTouch(&'static str),
     Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
     Wheel { display: DisplayRect, delta: i16, horizontal: bool },
+    Magnify { display: DisplayRect, phase: u8, delta: i16 },
     Key { display: DisplayRect, scan: u16, down: bool },
-    LockKeys(u8),
+    LockKeys { valid: u8, mask: u8 },
     Text { display: DisplayRect, text: String },
     FocusWindow {
         hwnd: u64,
@@ -1723,7 +1772,7 @@ fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
         | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. } => !read_only && allow_privacy,
         | Msg::Unlock { .. } => !read_only && allow_privacy,
-        Msg::Ping { .. } | Msg::NeedKey { .. } | Msg::KeyReady { .. } | Msg::PathEpoch { .. } | Msg::SetCodec { .. } | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
+        Msg::Ping { .. } | Msg::NeedKey { .. } | Msg::SetCodec { .. } | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
         Msg::PowerRequest { .. } => false,
         _ => !read_only,
     }
@@ -1903,33 +1952,33 @@ async fn display_op_worker(
                     continue;
                 }
                 #[cfg(windows)]
+                if live.iter().any(|d| d.id.eq_ignore_ascii_case(&id) && d.protected) {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr(
+                            "当前隐私保护屏正在使用，请先关闭隐私屏再关闭该虚拟屏",
+                            "Protected privacy display is in use; turn off privacy screen before closing it",
+                        ).into(),
+                    });
+                    continue;
+                }
+                #[cfg(win_mac_desktop)]
+                if live.len() == 1
+                    && live[0].id.eq_ignore_ascii_case(&id)
+                    && !vd.has_active_physical_output()
                 {
-                    if live.iter().any(|d| d.id.eq_ignore_ascii_case(&id) && d.protected) {
-                        let _ = wtx.send(Msg::VirtualDisplayError {
-                            message: crate::i18n::tr(
-                                "当前隐私保护屏正在使用，请先关闭隐私屏再关闭该虚拟屏",
-                                "Protected privacy display is in use; turn off privacy screen before closing it",
-                            ).into(),
-                        });
-                        continue;
-                    }
-                    if live.len() == 1
-                        && live[0].id.eq_ignore_ascii_case(&id)
-                        && !vd.has_active_physical_output()
-                    {
-                        let _ = wtx.send(Msg::VirtualDisplayError {
-                            message: crate::i18n::tr(
-                                "当前无可用物理显示器，不能关闭最后一个虚拟屏",
-                                "Cannot close the last virtual display when no physical display is active",
-                            ).into(),
-                        });
-                        continue;
-                    }
-                    if sh.monitors.private_primary().as_deref().is_some_and(|cur| cur.eq_ignore_ascii_case(&id))
-                        && let Some(fallback) = live.iter().find(|d| !d.id.eq_ignore_ascii_case(&id))
-                    {
-                        sh.monitors.protect(fallback.id.clone(), true);
-                    }
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr(
+                            "当前无可用物理显示器，不能关闭最后一个虚拟屏",
+                            "Cannot close the last virtual display when no physical display is active",
+                        ).into(),
+                    });
+                    continue;
+                }
+                #[cfg(windows)]
+                if sh.monitors.private_primary().as_deref().is_some_and(|cur| cur.eq_ignore_ascii_case(&id))
+                    && let Some(fallback) = live.iter().find(|d| !d.id.eq_ignore_ascii_case(&id))
+                {
+                    sh.monitors.protect(fallback.id.clone(), true);
                 }
                 let closed_id = id.clone();
                 let (conn, p, state) = (conn.clone(), privacy.clone(), sh.clone());
@@ -1943,6 +1992,8 @@ async fn display_op_worker(
                 }).await;
                 match res {
                     Ok(Ok(closed)) => {
+                        #[cfg(target_os = "macos")]
+                        let was_closed = closed.is_some();
                         if supports_vdisplay_memory
                             && let Some(info) = closed
                             && info.kind == DisplayKind::Temporary
@@ -1951,6 +2002,10 @@ async fn display_op_worker(
                             let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Closed {
                                 id: info.id,
                             }));
+                        }
+                        #[cfg(target_os = "macos")]
+                        if was_closed && sh.monitors.clear_selected_if_unpinned(&closed_id) {
+                            sh.notify_wake();
                         }
                         let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         close_detached_for_display(&closed_id);
@@ -1964,11 +2019,6 @@ async fn display_op_worker(
                     }
                 }
             }
-            #[cfg(target_os = "macos")]
-            Msg::VirtualDisplayDriverInstall if shared_services => {
-                let _ = wtx.send(crate::vdisplay::unsupported_message());
-            }
-            #[cfg(windows)]
             Msg::VirtualDisplayDriverInstall if shared_services => {
                 let Some(vd) = vdisplay.cloned() else {
                     let _ = wtx.send(Msg::VirtualDisplayDriverStatus {
@@ -2230,14 +2280,13 @@ async fn display_op_worker(
 /// binding mutated or blocked.
 #[allow(clippy::too_many_arguments)]
 async fn control_loop(
-    ep: &iroh::Endpoint,
     tx: &VideoTx,
     recv: &mut RecvStream,
     sh: &Arc<PipeShared>,
     wtx: &mpsc::UnboundedSender<Msg>,
     sampled: &mpsc::UnboundedSender<(u64, Option<u64>, Msg)>,
     clip: Option<&ClipSync>,
-    audio_host: Option<&AudioHost>,
+    audio_host: Option<&AudioControl>,
     shared_services: bool,
     vdisplay: Option<&VirtualDisplayManager>,
     privacy: &crate::privacy::PrivacyController,
@@ -2251,11 +2300,12 @@ async fn control_loop(
     service: bool,
     can_unlock: bool,
     read_only: bool,
-    lock_keys: bool,
+    lock_keys: u8,
     want_windows: bool,
     supports_vdisplay_memory: bool,
     gamepad_install_seen: &Arc<AtomicBool>,
     #[cfg(windows)] unlock_supported: bool,
+    away_wake: &Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     let _session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
@@ -2267,9 +2317,9 @@ async fn control_loop(
     let touch_output = sh.clone();
     #[cfg(windows)]
     let inject_tag = crate::keys::connection_inject_tag(peer_id, conn)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let ime_session = Arc::new(crate::ime_target::Session::new(conn.clone(), sh.clone(), privacy.clone(), sampled.clone()));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let ime = Arc::downgrade(&ime_session);
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
         #[cfg(windows)]
@@ -2292,7 +2342,7 @@ async fn control_loop(
         let mut last_touch_check = Instant::now();
         #[cfg(windows)]
         let mut input_generation = touch_output.output.generation();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let mut left_down = None;
         loop {
             // While fingers are held Windows may switch desktops with no more packets from the tablet.
@@ -2344,6 +2394,7 @@ async fn control_loop(
             if !matches!(cmd, InjectCmd::ReleaseAll { .. } | InjectCmd::CancelTouch(_) | InjectCmd::GamepadResetNotice)
                 && !mac_input_ready(&touch_output, generation, revision)
             {
+                left_down = None;
                 inj.release_all("display_changed");
                 if let Some(gp) = &mut gamepad_host { gp.release_all(); }
                 continue;
@@ -2371,7 +2422,7 @@ async fn control_loop(
                     inj.set_display(display);
                     inj.move_delta(dx, dy);
                 }
-                InjectCmd::Button { display, button, down, #[cfg(windows)] seq, #[cfg(windows)] screen } => {
+                InjectCmd::Button { display, button, down, #[cfg(any(windows, target_os = "macos"))] seq, #[cfg(any(windows, target_os = "macos"))] screen } => {
                     inj.set_display(display);
                     // A tap from a touch viewer (one that watches windows) moves the
                     // pointer and clicks at once: let the app see the hover first.
@@ -2379,7 +2430,7 @@ async fn control_loop(
                     if want_windows && button == 0 && down && last_move_at.elapsed() < Duration::from_millis(8) {
                         std::thread::sleep(Duration::from_millis(6));
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     {
                         // The real up is unconditional; probe failures can only suppress the IME hint.
                         let before = seq.and(left_down.as_ref())
@@ -2398,10 +2449,10 @@ async fn control_loop(
                             }
                         }
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     inj.button(button, down);
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 InjectCmd::ImeProbe { seq, x, y, screen } => {
                     if ime.upgrade().is_some_and(|ctx| ctx.matches(&screen))
                         && let Some(hit) = screen.hit_norm(x, y)
@@ -2417,7 +2468,11 @@ async fn control_loop(
                     inj.set_display(display);
                     inj.wheel(delta, horizontal);
                 }
-                InjectCmd::LockKeys(mask) => inj.sync_lock_keys(mask),
+                InjectCmd::Magnify { display, phase, delta } => {
+                    inj.set_display(display);
+                    inj.magnify(phase, delta);
+                }
+                InjectCmd::LockKeys { valid, mask } => inj.sync_lock_keys(valid, mask),
                 InjectCmd::Key { display, scan, down } => {
                     inj.set_display(display);
                     inj.key(scan, down);
@@ -2439,7 +2494,7 @@ async fn control_loop(
                     let _ = reply.send(crate::winlist::enumerate(&monitors));
                 }
                 InjectCmd::ReleaseAll { display, reason } => {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     { left_down = None; }
                     inj.set_display(display);
                     inj.release_all(reason);
@@ -2600,9 +2655,6 @@ async fn control_loop(
                 Msg::GamepadDriverInstall => Msg::GamepadDriverStatus {
                     status: crate::proto::GDRIVER_FAILED, error: error.into(),
                 },
-                #[cfg(target_os = "macos")]
-                Msg::VirtualDisplayDriverInstall => Msg::VirtualDisplayError { message: error.into() },
-                #[cfg(windows)]
                 Msg::VirtualDisplayDriverInstall => Msg::VirtualDisplayDriverStatus {
                     status: VDRIVER_FAILED, error: error.into(),
                 },
@@ -2649,7 +2701,7 @@ async fn control_loop(
         // A queued input command cannot cross a privacy fence, even if the
         // injector wakes only after the display is visible again.
         let send_input = |cmd| {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if matches!(cmd, InjectCmd::CancelTouch(_) | InjectCmd::ReleaseAll { .. }) {
                 ime_session.invalidate();
             }
@@ -2701,13 +2753,13 @@ async fn control_loop(
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
                     let _ = send_input(InjectCmd::Button { display, button, down,
-                        #[cfg(windows)] seq: _ime_seq,
-                        #[cfg(windows)] screen: (button == 0 && (down || _ime_seq.is_some()))
+                        #[cfg(any(windows, target_os = "macos"))] seq: _ime_seq,
+                        #[cfg(any(windows, target_os = "macos"))] screen: (button == 0 && (down || _ime_seq.is_some()))
                             .then(|| ime_session.screen(generation, display)).flatten(),
                     });
                 }
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Msg::ImeProbe { seq, x, y } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept)
                     && let Some(screen) = ime_session.screen(generation, display)
@@ -2727,9 +2779,16 @@ async fn control_loop(
                     let _ = send_input(InjectCmd::Wheel { display, delta, horizontal });
                 }
             }
-            Msg::LockKeys { mask } if lock_keys && mask & !7 == 0 => {
+            Msg::Magnify { phase, delta } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
-                    let _ = send_input(InjectCmd::LockKeys(mask));
+                    sh.mark_pointer_inject();
+                    let _ = send_input(InjectCmd::Magnify { display, phase, delta });
+                }
+            }
+            Msg::LockKeys { valid, mask } if valid & lock_keys != 0 => {
+                if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    let valid = valid & lock_keys;
+                    let _ = send_input(InjectCmd::LockKeys { valid, mask: mask & valid });
                 }
             }
             Msg::Key { scan, down } => {
@@ -2842,7 +2901,6 @@ async fn control_loop(
                     }
                 }
             }
-
             Msg::SetLockOnDisconnect { on } => {
                 if allow_privacy {
                     let mut r = SESSIONS.lock().unwrap();
@@ -2859,6 +2917,7 @@ async fn control_loop(
             Msg::Throttle { fps } if fps == crate::proto::THROTTLE_AWAY => {
                 let _ = send_input(InjectCmd::CancelTouch("viewer_away"));
                 if !sh.viewer_away.swap(true, Ordering::Relaxed) {
+                    away_wake.notify_one();
                     log!("viewer went to the background: picture paused");
                 }
             }
@@ -2867,6 +2926,7 @@ async fn control_loop(
                     // Its clock may not have run while it slept: the next tick starts anew.
                     input_guard = crate::input_guard::InputGuard::new();
                     batch_verdict = crate::input_guard::InputVerdict::Accept;
+                    away_wake.notify_one();
                     sh.wake_win_watch();
                     log!("viewer is back: picture goes on");
                 }
@@ -2905,25 +2965,20 @@ async fn control_loop(
                 }
             }
             Msg::NeedKey { epoch } => {
-                if epoch == 0 {
+                let wake = if epoch == 0 {
                     let now = Instant::now();
                     if last_client_key_req.is_none_or(|prev| now.duration_since(prev) >= MIN_CLIENT_KEYFRAME_GAP) {
                         last_client_key_req = Some(now);
-                        tx.on_need_key(0);
+                        tx.on_need_key(0)
+                    } else {
+                        false
                     }
                 } else {
-                    tx.on_need_key(epoch);
+                    tx.on_need_key(epoch)
+                };
+                if wake {
+                    sh.notify_wake();
                 }
-            }
-            Msg::KeyReady { epoch, frame } => {
-                tx.on_key_ready(epoch, frame);
-            }
-            Msg::PathEpoch { epoch, path_id } => {
-                let ok = ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), None).await;
-                if ok {
-                    tx.set_path_epoch(u64::from(epoch));
-                }
-                let _ = wtx.send(Msg::PathEpochAck { epoch, ok });
             }
             Msg::SetCodec { hevc, yuv444, epoch } => sh.set_codec(hevc, yuv444, epoch),
             Msg::Quality(q) => {
@@ -2989,51 +3044,58 @@ async fn control_loop(
                         return;
                     }
                     let _ = tokio::task::spawn_blocking(crate::power::wake_screen).await;
-                    // Always send SAS to dismiss the Windows 10/11 lock screen curtain and focus
-                    // the PIN/password box even if the active desktop is already Winlogon.
-                    let _ = tokio::task::spawn_blocking(crate::service::request_sas).await;
-                    let deadline = Instant::now() + Duration::from_millis(2500);
-                    let mut ready = false;
-                    while Instant::now() < deadline {
-                        let (still_locked, winlogon) = tokio::task::spawn_blocking(|| {
-                            (crate::desktop::lock_screen_shown(), crate::desktop::is_winlogon_desktop())
+                    for attempt in 0..2 {
+                        // Always send SAS to dismiss the Windows 10/11 lock screen curtain and focus
+                        // the PIN/password box even if the active desktop is already Winlogon.
+                        let _ = tokio::task::spawn_blocking(crate::service::request_sas).await;
+                        let deadline = Instant::now() + Duration::from_millis(2500);
+                        let mut ready = false;
+                        while Instant::now() < deadline {
+                            let (still_locked, winlogon) = tokio::task::spawn_blocking(|| {
+                                (crate::desktop::lock_screen_shown(), crate::desktop::is_winlogon_desktop())
+                            })
+                            .await
+                            .unwrap_or((true, false));
+                            if !still_locked {
+                                unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                                let _ = wtx.send(Msg::UnlockReply { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
+                                return;
+                            }
+                            if winlogon {
+                                ready = true;
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        if !ready {
+                            log!("remote unlock: Winlogon desktop did not appear within 2.5 s");
+                            let _ = wtx.send(Msg::UnlockReply { ok: false, reason: crate::proto::UNLOCK_CURTAIN_TIMEOUT });
+                            return;
+                        }
+                        // Allow the lock screen curtain animation to finish, then ensure the
+                        // requested PIN/password box is shown and focused (switching away from
+                        // Fingerprint / Face / mismatched tiles via Winlogon UIA if needed).
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        let prep = tokio::task::spawn_blocking(move || {
+                            crate::winlogon_ui::prepare_credential_input(is_pin)
                         })
                         .await
-                        .unwrap_or((true, false));
-                        if !still_locked {
-                            unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
-                            let _ = wtx.send(Msg::UnlockReply { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
-                            return;
+                        .unwrap_or(crate::winlogon_ui::PrepareOutcome::Fallback);
+                        if prep == crate::winlogon_ui::PrepareOutcome::NotWinlogon {
+                            if !tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
+                                .await
+                                .unwrap_or(true)
+                            {
+                                unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
+                                let _ = wtx.send(Msg::UnlockReply { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
+                                return;
+                            }
+                            if attempt == 0 {
+                                log!("remote unlock: Winlogon desktop left during curtain settle; retrying SAS");
+                                continue;
+                            }
                         }
-                        if winlogon {
-                            ready = true;
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    if !ready {
-                        log!("remote unlock: Winlogon desktop did not appear within 2.5 s");
-                        let _ = wtx.send(Msg::UnlockReply { ok: false, reason: crate::proto::UNLOCK_CURTAIN_TIMEOUT });
-                        return;
-                    }
-                    // Allow the lock screen curtain animation to finish, then ensure the
-                    // requested PIN/password box is shown and focused (switching away from
-                    // Fingerprint / Face / mismatched tiles via Winlogon UIA if needed).
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                    let prep = tokio::task::spawn_blocking(move || {
-                        crate::winlogon_ui::prepare_credential_input(is_pin)
-                    })
-                    .await
-                    .unwrap_or(crate::winlogon_ui::PrepareOutcome::Fallback);
-                    if prep == crate::winlogon_ui::PrepareOutcome::NotWinlogon {
-                        if !tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
-                            .await
-                            .unwrap_or(true)
-                        {
-                            unlock_rate().lock().unwrap().auto_attempted_while_locked = false;
-                            let _ = wtx.send(Msg::UnlockReply { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
-                            return;
-                        }
+                        break;
                     }
                     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                     let cur_gen = sh.output.generation();
@@ -3085,7 +3147,28 @@ async fn control_loop(
                     }
                 });
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            Msg::Unlock { secret, is_pin: _, auto } => {
+                if !can_unlock {
+                    drop(WipeString(secret));
+                    let _ = wtx.send(Msg::UnlockReply { ok: false, reason: crate::proto::UNLOCK_DISABLED });
+                    continue;
+                }
+                let peer = peer_id.to_owned();
+                let wtx = wtx.clone();
+                tokio::spawn(async move {
+                    let (ok, reason) = tokio::task::spawn_blocking(move || {
+                        crate::mac_unlock::try_unlock(&peer, secret, auto, can_unlock)
+                    })
+                    .await
+                    .unwrap_or((false, crate::proto::UNLOCK_DISABLED));
+                    let _ = wtx.send(Msg::UnlockReply { ok, reason });
+                    if ok {
+                        let _ = wtx.send(Msg::LockState { locked: false, can_unlock });
+                    }
+                });
+            }
+            #[cfg(not(win_mac_desktop))]
             Msg::Unlock { secret, .. } => {
                 let _ = can_unlock;
                 drop(WipeString(secret));
@@ -3132,7 +3215,7 @@ async fn control_loop(
             display.map_err(anyhow::Error::from).and_then(|r| r)
         }
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     ime_session.close();
     drop(inj_tx);
     let _ = tokio::task::spawn_blocking(move || inj_thread.join()).await;
@@ -3140,6 +3223,17 @@ async fn control_loop(
     match result {
         Err(e) if format!("{e:#}").contains("closed") => Ok(()),
         r => r,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_mac_initial_selection(monitors: &crate::monitors::Selection, last_id: &str, first_restored: Option<String>) {
+    if let Some(target) = first_restored {
+        crate::monitors::set_wanted_id(monitors, Some(target), false);
+    } else {
+        // A Mac privacy cover has no fixed target. A missing remembered screen
+        // must still go through the capture thread's replacement confirmation.
+        crate::monitors::set_preferred_id(monitors, last_id.to_owned());
     }
 }
 
@@ -3233,6 +3327,19 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_window_subscription_requests_another_snapshot() {
+        use super::{Ordering, PipeShared};
+        let sh = PipeShared::default();
+        for mode in [crate::proto::WIN_WATCH_FULL, crate::proto::WIN_WATCH_FULL, crate::proto::WIN_WATCH_LIST] {
+            sh.set_win_watch_mode(mode);
+            assert!(sh.win_watch_refresh.swap(false, Ordering::AcqRel));
+            assert!(!sh.win_watch_refresh.load(Ordering::Acquire));
+        }
+        sh.set_win_watch_mode(crate::proto::WIN_WATCH_OFF);
+        assert!(!sh.win_watch_refresh.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn stream_workers_stop_wake_and_join_after_partial_start_or_normal_shutdown() {
         use super::{Arc, Ordering, PipeShared, StreamWorkers};
         use std::{sync::atomic::AtomicUsize, time::Duration};
@@ -3260,6 +3367,18 @@ mod tests {
             assert_eq!(*sh.win_watch_wake.0.lock().unwrap(), 1);
             assert_eq!(done.load(Ordering::Acquire), count);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_initial_selection_honors_first_restored_over_last_id() {
+        let monitors = crate::monitors::Selection::default();
+        super::apply_mac_initial_selection(&monitors, "old-display", Some("vd-headless".into()));
+        assert_eq!(monitors.selection_ids(), (None, Some("vd-headless".into())));
+
+        let fallback = crate::monitors::Selection::default();
+        super::apply_mac_initial_selection(&fallback, "old-display", None);
+        assert_eq!(fallback.selection_ids(), (Some("old-display".into()), None));
     }
 
     #[cfg(target_os = "macos")]
@@ -3397,8 +3516,6 @@ mod tests {
             }
         }
         assert!(host_message_allowed(&Msg::NeedKey { epoch: 1 }, true, false));
-        assert!(host_message_allowed(&Msg::KeyReady { epoch: 1, frame: 7 }, true, false));
-        assert!(host_message_allowed(&Msg::PathEpoch { epoch: 1, path_id: 2 }, true, false));
         assert!(host_message_allowed(&Msg::SetCodec { hevc: false, yuv444: false, epoch: 2 }, true, false));
         assert!(!host_message_allowed(&Msg::SendSas, true, false));
         assert!(!host_message_allowed(&Msg::Key { scan: 1, down: true }, true, false));

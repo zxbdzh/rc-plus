@@ -319,6 +319,125 @@ pub(super) fn w_edge_light(rect: Rect, radius: f32, color: Color32, top: bool, i
     egui::Shape::Path(PathShape { points, closed: false, fill: Color32::TRANSPARENT, stroke })
 }
 
+/// Superellipse exponent matching Apple's continuous-curvature macOS app/settings icon squircle.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) const SQUIRCLE_EXPONENT: f32 = 4.3;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SQUIRCLE_SAMPLES: usize = 72;
+
+/// Samples a closed continuous-curvature superellipse (`|x/a|^n + |y/b|^n = 1`) inscribed in `rect`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn squircle_points(rect: Rect, n: f32, samples: usize) -> Vec<Pos2> {
+    if !rect.is_positive() || samples < 8 {
+        return Vec::new();
+    }
+    let c = rect.center();
+    let rx = rect.width() * 0.5;
+    let ry = rect.height() * 0.5;
+    let exp = 2.0 / n.max(2.0);
+    let mut pts = Vec::with_capacity(samples);
+    for i in 0..samples {
+        let theta = std::f32::consts::TAU * (i as f32) / (samples as f32);
+        let (sin_t, cos_t) = theta.sin_cos();
+        let x = c.x + rx * cos_t.abs().powf(exp).copysign(cos_t);
+        let y = c.y + ry * sin_t.abs().powf(exp).copysign(sin_t);
+        pts.push(pos2(x, y));
+    }
+    pts
+}
+
+/// Paints a macOS System Settings continuous-curvature squircle badge with a soft tinted shadow,
+/// vertical gradient body, upper specular sheen, and crisp inner rim stroke.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn paint_macos_squircle_badge(
+    p: &egui::Painter,
+    rect: Rect,
+    top_col: Color32,
+    bot_col: Color32,
+    light: bool,
+) {
+    use egui::epaint::{PathShape, PathStroke};
+
+    if !rect.is_positive() {
+        return;
+    }
+
+    // Soft squircle-matched ambient + contact drop shadows.
+    let ambient_col = bot_col
+        .lerp_to_gamma(Color32::BLACK, 0.55)
+        .gamma_multiply(if light { 0.14 } else { 0.26 });
+    let ambient_pts = squircle_points(rect.translate(vec2(0.0, 1.5)).expand(1.25), SQUIRCLE_EXPONENT, SQUIRCLE_SAMPLES);
+    p.add(egui::Shape::convex_polygon(ambient_pts, ambient_col, Stroke::NONE));
+
+    let contact_col = Color32::BLACK.gamma_multiply(if light { 0.11 } else { 0.24 });
+    let contact_pts = squircle_points(rect.translate(vec2(0.0, 0.75)).expand(0.45), SQUIRCLE_EXPONENT, SQUIRCLE_SAMPLES);
+    p.add(egui::Shape::convex_polygon(contact_pts, contact_col, Stroke::NONE));
+
+    // Smooth vertical gradient fill inside the continuous squircle silhouette.
+    // Inset the raw Mesh by 0.5pt and seal its perimeter with an AA gradient PathStroke so the
+    // outer squircle edge inherits egui's tessellator feathering without stair-stepping.
+    let fill_rect = rect.shrink(0.5);
+    let fill_pts = squircle_points(fill_rect, SQUIRCLE_EXPONENT, SQUIRCLE_SAMPLES);
+    if fill_pts.len() >= 3 {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(rect.center(), top_col.lerp_to_gamma(bot_col, 0.45));
+        let h = rect.height().max(1.0);
+        for &pt in &fill_pts {
+            let t = ((pt.y - rect.top()) / h).clamp(0.0, 1.0);
+            mesh.colored_vertex(pt, top_col.lerp_to_gamma(bot_col, t));
+        }
+        let count = fill_pts.len() as u32;
+        for i in 0..count {
+            mesh.add_triangle(0, 1 + i, 1 + (i + 1) % count);
+        }
+        p.add(egui::Shape::mesh(mesh));
+
+        let top_y = rect.top();
+        let edge_stroke = PathStroke::new_uv(1.0, move |_, q| {
+            let t = ((q.y - top_y) / h).clamp(0.0, 1.0);
+            top_col.lerp_to_gamma(bot_col, t)
+        });
+        p.add(egui::Shape::Path(PathShape {
+            points: fill_pts,
+            closed: true,
+            fill: Color32::TRANSPARENT,
+            stroke: edge_stroke,
+        }));
+    }
+
+    // Top inner specular highlight tracing the same squircle curve.
+    let rim_rect = rect.shrink(0.75);
+    if rim_rect.is_positive() {
+        let rim_pts = squircle_points(rim_rect, SQUIRCLE_EXPONENT, SQUIRCLE_SAMPLES);
+        let gloss = rgba(0xffffff, if light { 0.58 } else { 0.40 });
+        let half_h = (rim_rect.height() * 0.5).max(1.0);
+        let cy = rim_rect.center().y;
+        let rim_stroke = PathStroke::new_uv(1.0, move |_, q| {
+            let k = ((cy - q.y) / half_h).clamp(0.0, 1.0);
+            gloss.gamma_multiply(k * k)
+        });
+        p.add(egui::Shape::Path(PathShape {
+            points: rim_pts,
+            closed: true,
+            fill: Color32::TRANSPARENT,
+            stroke: rim_stroke,
+        }));
+    }
+
+    // Crisp subtle inner edge definition along the exact squircle perimeter.
+    let border_rect = rect.shrink(0.35);
+    if border_rect.is_positive() {
+        let border_pts = squircle_points(border_rect, SQUIRCLE_EXPONENT, SQUIRCLE_SAMPLES);
+        let border = if light { rgba(0x000000, 0.09) } else { rgba(0xffffff, 0.18) };
+        p.add(egui::Shape::Path(PathShape {
+            points: border_pts,
+            closed: true,
+            fill: Color32::TRANSPARENT,
+            stroke: PathStroke::new(0.85, border),
+        }));
+    }
+}
+
 /// The light that follows the pointer over a card (`radial-gradient(…
 /// circle at the pointer, sheen, transparent)`), kept inside its corners.
 pub(super) fn w_sheen(rect: Rect, radius: f32, at: Pos2, reach: f32, color: Color32) -> egui::Shape {
@@ -457,10 +576,8 @@ impl<'a> Btn<'a> {
 
     pub(super) fn show(self, ui: &mut egui::Ui) -> egui::Response {
         let h = self.height.unwrap_or(if self.small { 22.0 } else { 32.0 });
-        let size = if h >= 32.0 {
+        let size = if h >= 29.0 {
             13.0
-        } else if h >= 29.0 {
-            12.5
         } else {
             12.0
         };
@@ -1003,7 +1120,7 @@ pub(super) fn set_seg(ui: &mut egui::Ui, labels: &[&str], on: usize) -> Option<u
     let c = pal();
     let gs: Vec<_> = labels
         .iter()
-        .map(|l| ui.painter().layout_no_wrap(l.to_string(), font(12.5), Color32::PLACEHOLDER))
+        .map(|l| ui.painter().layout_no_wrap(l.to_string(), font(13.0), Color32::PLACEHOLDER))
         .collect();
     let widths: Vec<f32> = gs.iter().map(|g| g.size().x + 28.0).collect();
     let total = widths.iter().sum::<f32>() + 2.0 * (labels.len().saturating_sub(1)) as f32 + 6.0;
@@ -1179,7 +1296,7 @@ impl<'a> Item<'a> {
         p.galley(pos2(x, y), title, c.text);
         let mut badge_extra = 0.0;
         if let Some((tag, bg, fg)) = self.title_badge {
-            let g = p.layout_no_wrap(tag.to_string(), font(10.5), fg);
+            let g = p.layout_no_wrap(tag.to_string(), font(11.0), fg);
             let bw = g.size().x + 14.0;
             let bh = g.size().y + 2.0;
             let bx = x + title_w + 7.0;
@@ -1402,11 +1519,11 @@ pub(super) fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Optio
             glyph(p, icon_at, c, 16.0, icon_color);
         }
         let label_color = pal().text2.lerp_to_gamma(pal().text, on_t.max(bg * 0.7));
-        let label_font = if on { bold(14.0) } else { font(14.0) };
+        let label_font = if on { bold(13.0) } else { font(13.0) };
         p.text(pos2(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, text, label_font, label_color);
         if let Some(n) = count {
             let color = pal().text3.lerp_to_gamma(pal().text2, on_t);
-            p.text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, n.to_string(), font(11.5), color);
+            p.text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, n.to_string(), font(11.0), color);
         }
     });
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1485,7 +1602,7 @@ pub(super) fn menu_item_enabled(
         glyph(p, pos2(rect.left() + 17.5, rect.center().y), ch, 15.0, icon_color);
     }
     let x = rect.left() + 35.0;
-    let g = p.layout_no_wrap(text.to_string(), font(13.5), text_color);
+    let g = p.layout_no_wrap(text.to_string(), font(13.0), text_color);
     p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, text_color);
     if let Some(s) = sub {
         let right = if tick { rect.right() - 28.0 } else { rect.right() - 10.0 };
@@ -1539,7 +1656,7 @@ pub(super) fn menu_group_picker(
     let icon_col = c.text2.lerp_to_gamma(c.text, ht * 0.65);
     glyph(p, pos2(rect.left() + 17.5, rect.center().y), ic::FOLDER, 15.0, icon_col);
     let title_x = rect.left() + 35.0;
-    let title_g = p.layout_no_wrap(tr("移至分组", "Move to Group").to_string(), font(13.5), c.text);
+    let title_g = p.layout_no_wrap(tr("移至分组", "Move to Group").to_string(), font(13.0), c.text);
     let title_end = title_x + title_g.size().x;
     p.galley(pos2(title_x, rect.center().y - title_g.size().y / 2.0), title_g, c.text);
 
@@ -1714,7 +1831,7 @@ pub(super) fn menu_send_tiles(ui: &mut egui::Ui, tiles: [(char, &str, bool, Opti
         let label_color = c.text.gamma_multiply(fade);
         let at = pos2(rect.center().x, rect.top() + 19.0);
         glyph(p, at, icon, 17.0, icon_color);
-        p.text(pos2(rect.center().x, rect.bottom() - 12.5), Align2::CENTER_CENTER, label, font(11.5), label_color);
+        p.text(pos2(rect.center().x, rect.bottom() - 12.5), Align2::CENTER_CENTER, label, font(11.0), label_color);
         if let Some(tip) = hint {
             r = r.on_hover_text(tip);
         }
@@ -1745,7 +1862,7 @@ pub(super) fn menu_toggle(ui: &mut egui::Ui, icon: char, text: &str, on: bool, w
     let icon_on = if warn_on { c.amber_text } else { c.accent_text };
     let icon_col = c.text2.lerp_to_gamma(icon_on, on_t);
     glyph(p, pos2(rect.left() + 17.5, rect.center().y), icon, 15.0, icon_col);
-    p.text(pos2(rect.left() + 35.0, rect.center().y), Align2::LEFT_CENTER, text, font(13.5), c.text);
+    p.text(pos2(rect.left() + 35.0, rect.center().y), Align2::LEFT_CENTER, text, font(13.0), c.text);
 
     let track = Rect::from_min_size(pos2(rect.right() - 42.0, rect.center().y - 9.0), vec2(32.0, 18.0));
     let track_on = if warn_on { c.amber } else { c.switch_on };
@@ -1809,5 +1926,28 @@ mod tests {
 
         assert!(matches!(w_edge_light(rect, 16.0, Color32::TRANSPARENT, true, 0.5), egui::Shape::Noop));
         assert!(matches!(w_edge_light(rect, 16.0, col, true, 20.0), egui::Shape::Noop));
+    }
+
+    #[test]
+    fn squircle_points_follow_superellipse_bounds_and_diagonal() {
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), Vec2::splat(28.0));
+        let pts = squircle_points(rect, SQUIRCLE_EXPONENT, SQUIRCLE_SAMPLES);
+        assert_eq!(pts.len(), SQUIRCLE_SAMPLES);
+
+        let c = rect.center();
+        let r = 14.0f32;
+        for &pt in &pts {
+            assert!(pt.x >= rect.left() - 1e-4 && pt.x <= rect.right() + 1e-4);
+            assert!(pt.y >= rect.top() - 1e-4 && pt.y <= rect.bottom() + 1e-4);
+            let nx = ((pt.x - c.x) / r).abs();
+            let ny = ((pt.y - c.y) / r).abs();
+            let val = nx.powf(SQUIRCLE_EXPONENT) + ny.powf(SQUIRCLE_EXPONENT);
+            assert!((val - 1.0).abs() < 1e-4, "point off superellipse: {val}");
+        }
+
+        // At 45 degrees (sample 9 of 72), superellipse sits strictly between inscribed circle and square corner.
+        let diag = pts[SQUIRCLE_SAMPLES / 8];
+        let d = (diag - c).length();
+        assert!(d > r * 1.15 && d < r * std::f32::consts::SQRT_2 * 0.90);
     }
 }

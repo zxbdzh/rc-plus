@@ -45,6 +45,7 @@ use windows::Win32::{
             DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
         },
     },
+    Media::MediaFoundation::{IMFMediaBuffer, IMFSample},
     System::{
         Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
         Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
@@ -65,8 +66,9 @@ use crate::{
 pub use crate::pipeline_core::{PipeConfig, PipeShared, encode_size, picture_size};
 pub(crate) use crate::pipeline_core::{CaptureFailed, ExactCaptureUnavailable, effective_pace_fps};
 use crate::pipeline_core::{
-    AutoSize, ENCODE_TIMEOUT, Next, Pace, REFINE, REFINE_FLAT_RUN, REFINE_IDLE, capture_wait, log_refined,
-    normalize_quality_orientation, refine_done, refine_flat, refine_tiny_run, should_change, stream_bps, stream_fps,
+    AutoSize, ENCODE_TIMEOUT, Next, Pace, REFINE, REFINE_FLAT_RUN, REFINE_IDLE, REFINE_SW, cap_software_stream,
+    capture_wait, log_refined, normalize_quality_orientation, refine_done, refine_flat, refine_tiny_run, should_change,
+    stream_bps, stream_fps,
 };
 
 /// HEVC encoders built before H.264 takes over for the session.
@@ -213,41 +215,6 @@ impl Drop for StreamingBoost {
                 std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
             );
         }
-    }
-}
-
-fn first_frame_nudge_allowed(backend: Backend, read_only: bool) -> bool {
-    backend == Backend::Dxgi && !read_only
-}
-
-/// Sends a benign 1-pixel round-trip relative mouse move as two separate
-/// `SendInput` calls separated by a short pause so Windows does not collapse
-/// the `(+1, -1)` delta in a single batch (zero net cursor displacement).
-/// Returns `(sent1, sent2, last_err)` for diagnostic logging.
-fn nudge_desktop_composition() -> (u32, u32, u32) {
-    use windows::Win32::Foundation::GetLastError;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
-    };
-    let forward = [INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT { dx: 1, dy: 0, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
-        },
-    }];
-    let back = [INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT { dx: -1, dy: 0, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
-        },
-    }];
-    unsafe {
-        let s1 = SendInput(&forward, size_of::<INPUT>() as i32);
-        let e1 = if s1 == 0 { GetLastError().0 } else { 0 };
-        std::thread::sleep(Duration::from_millis(30));
-        let s2 = SendInput(&back, size_of::<INPUT>() as i32);
-        let e2 = if s2 == 0 { GetLastError().0 } else { e1 };
-        (s1, s2, e2)
     }
 }
 
@@ -685,9 +652,11 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     mf::init_thread().map_err(|e| anyhow::Error::new(e).context(CaptureFailed(e.host_reason())))?;
     let _boost = StreamingBoost::enter();
     let _display_awake = crate::power::DisplayAwakeGuard::enter();
-    // Keep the machine and its screen awake while someone is connected.
-    unsafe {
-        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+    let fallback_exec_state = !_display_awake.is_active();
+    if fallback_exec_state {
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        }
     }
     let mut recovery = Recovery::default();
     // What this machine's encoder does on a bitrate change; kept when the
@@ -775,11 +744,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                 // The RDP wait above only checks restricted captures, not NoDisplay.
                 if !crate::desktop::active_rdp_session() {
                     display_wake_attempts += 1;
-                    if sh.read_only {
-                        crate::power::request_display();
-                    } else {
-                        crate::power::wake_screen();
-                    }
+                    crate::power::request_display();
                 }
             }
             // Deliberate waits are not failed capture attempts. Only RDP holds the
@@ -868,8 +833,10 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     }
     drop(parked);
     if let Some(gpu) = cached_gpu { gpu.park(); }
-    unsafe {
-        SetThreadExecutionState(ES_CONTINUOUS);
+    if fallback_exec_state {
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
     }
     result
 }
@@ -938,7 +905,12 @@ fn allow_dxgi_fp16(
     users_desktop && suppressed != Some(current_key)
 }
 
-fn capture_backend(retry: Option<Backend>, users_desktop: bool, warp: bool, exact: bool) -> Backend {
+fn capture_backend(
+    retry: Option<Backend>,
+    users_desktop: bool,
+    warp: bool,
+    exact: bool,
+) -> Backend {
     if let Some(b) = retry { return b; }
     if warp && !exact { Backend::Gdi }
     else if users_desktop { Backend::Wgc }
@@ -1119,14 +1091,23 @@ enum EncodeBridge {
     /// Last-resort CPU software H.264 MFT when no hardware encoder works on any GPU.
     Software {
         src_staging: ID3D11Texture2D,
-        cached_slot_gen: Option<(usize, u64)>,
+        cached: Option<((usize, u64), IMFMediaBuffer)>,
         width: u32,
         height: u32,
     },
 }
 
-fn should_readback_nv12(cached: Option<(usize, u64)>, slot: usize, slot_gen: u64) -> bool {
-    slot_gen == 0 || cached != Some((slot, slot_gen))
+/// A fresh sample owns each submission's timestamp; only its immutable pixels are shared.
+fn software_sample(cached: &mut Option<((usize, u64), IMFMediaBuffer)>, key: (usize, u64),
+    readback: impl FnOnce() -> Result<IMFSample>) -> Result<IMFSample> {
+    if let Some((prev, buf)) = cached && *prev == key {
+        let sample = mf::create_sample()?;
+        unsafe { sample.AddBuffer(&*buf)?; }
+        return Ok(sample);
+    }
+    let sample = readback()?;
+    *cached = if key.1 != 0 { Some((key, unsafe { sample.GetBufferByIndex(0)? })) } else { None };
+    Ok(sample)
 }
 
 #[derive(Debug)]
@@ -1237,37 +1218,21 @@ impl EncodeBridge {
                 }
                 enc.encode(&dst_pics[slot], timeout)
             }
-            EncodeBridge::Software { src_staging, cached_slot_gen, width, height } => {
-                let readback = should_readback_nv12(*cached_slot_gen, slot, slot_gen);
-                let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
-                unsafe {
-                    if readback {
-                        gpu.ctx.CopyResource(&*src_staging, pic);
-                    }
-                    gpu.ctx
-                        .Map(&*src_staging, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
+            EncodeBridge::Software { src_staging, cached, width, height } => {
+                let sample = software_sample(cached, (slot, slot_gen), || unsafe {
+                    gpu.ctx.CopyResource(&*src_staging, pic);
+                    let mut src = D3D11_MAPPED_SUBRESOURCE::default();
+                    gpu.ctx.Map(&*src_staging, 0, D3D11_MAP_READ, 0, Some(&mut src))
                         .context("Map software encoder src staging")?;
-                }
-                let mut mapped = true;
-                let res = enc.encode_nv12_with(|dst| unsafe {
-                    copy_nv12_planes(
-                        src_map.pData as *const u8,
-                        src_map.RowPitch as usize,
-                        dst.as_mut_ptr(),
-                        *width as usize,
-                        *width as usize,
-                        *height as usize,
-                    );
+                    let w = *width as usize;
+                    let h = *height as usize;
+                    let sample = mf::sample_from_writer(w * h * 3 / 2, 0, |dst| {
+                        copy_nv12_planes(src.pData.cast(), src.RowPitch as usize, dst.as_mut_ptr(), w, w, h);
+                    });
                     gpu.ctx.Unmap(&*src_staging, 0);
-                    mapped = false;
-                });
-                if mapped {
-                    unsafe { gpu.ctx.Unmap(&*src_staging, 0) };
-                }
-                if readback && res.is_ok() {
-                    *cached_slot_gen = (slot_gen != 0).then_some((slot, slot_gen));
-                }
-                res
+                    sample
+                })?;
+                enc.encode_nv12_sample(sample)
             }
         }
     }
@@ -1346,14 +1311,15 @@ fn open_encoder_with_fallback(
         }
     }
 
-    match Encoder::new_software(w, h, fps, bitrate) {
+    let ((sw_w, sw_h), sw_fps) = cap_software_stream(w, h, fps);
+    match Encoder::new_software(sw_w, sw_h, sw_fps, bitrate) {
         Ok(enc) => {
-            let src_staging = nv12_staging_texture(gpu, w, h, D3D11_CPU_ACCESS_READ)?;
+            let src_staging = nv12_staging_texture(gpu, sw_w, sw_h, D3D11_CPU_ACCESS_READ)?;
             log!("no hardware encoder available; using {}", enc.name);
             Ok((
                 enc,
-                EncodeBridge::Software { src_staging, cached_slot_gen: None, width: w, height: h },
-                (w, h),
+                EncodeBridge::Software { src_staging, cached: None, width: sw_w, height: sw_h },
+                (sw_w, sw_h),
             ))
         }
         Err(e) => Err(e.context("no hardware or software encoder available")),
@@ -1509,7 +1475,12 @@ fn run_once(
         }
         Backend::Window
     } else {
-        capture_backend(recovery.retry, users_desktop, gpu.is_warp, exact || recovery.restricted || overlay_on)
+        capture_backend(
+            recovery.retry,
+            users_desktop,
+            gpu.is_warp,
+            exact || recovery.restricted || overlay_on,
+        )
     };
     let current_target = |r: &Recovery| r.wgc_target(&sh.monitors, &crate::monitors::message(&sh.monitors),
         sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture(),
@@ -1676,7 +1647,8 @@ fn stream(
     let full_fps = stream_fps(&quality, &cfg, refresh);
     let picture_size = full;
     let mut max_bps = stream_bps(&quality, &cfg, full.0, full.1, full_fps);
-    let ((w, h), fps) = auto.pick(quality, full, full_fps);
+    let ((mut w, mut h), mut fps) = auto.pick(quality, full, full_fps);
+    let mut enc_max_bps = stream_bps(&quality, &cfg, w, h, fps);
     tx.configure(fps, max_bps as f64);
     // The shader that makes the 4:4:4 picture does not turn it.
     let mut probe = (!gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid)
@@ -1688,7 +1660,7 @@ fn stream(
     let yuv444 = can444 && quality.yuv444;
     // Mid-session (another picture) at the rate the link carries, not the
     // highest: the encoder's first frame is a key frame.
-    let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
+    let start_bps = (tx.bitrate() as u32).clamp(1_000_000, enc_max_bps);
     // A rejected 444 format restarts only this picture. A lost device needs the outer capture recovery.
     macro_rules! picture_result {
         ($r:expr) => { match $r {
@@ -1700,13 +1672,25 @@ fn stream(
             r => r?,
         }};
     }
-    let create_bps = if quirks.dies { start_bps } else { max_bps };
+    let create_bps = if quirks.dies { start_bps } else { enc_max_bps };
     let (mut enc, mut bridge, (pic_w, pic_h)) = picture_result!(
         open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, create_bps, yuv444));
     if !startup.reported { startup.encoder = Some(Instant::now()); }
+    if enc.is_software() {
+        let ((sw_w, sw_h), sw_fps) = cap_software_stream(w, h, fps);
+        if (sw_w, sw_h, sw_fps) != (w, h, fps) {
+            w = sw_w;
+            h = sw_h;
+            fps = sw_fps;
+            max_bps = stream_bps(&quality, &cfg, w, h, fps);
+            enc_max_bps = max_bps;
+            tx.configure(fps, max_bps as f64);
+        }
+    }
     let rate_adapter = bridge.encoder_adapter(gpu).unwrap_or(gpu.luid);
     quirks.bind_rate(rate_adapter, &mut enc);
-    if !quirks.dies && start_bps < max_bps {
+    let start_bps = start_bps.min(enc_max_bps);
+    if !quirks.dies && start_bps < create_bps {
         let _ = enc.set_bitrate(start_bps);
     }
     if !bridge.is_direct() || (!yuv444 && cfg.hevc && enc.format != Codec::Hevc) {
@@ -1843,7 +1827,6 @@ fn stream(
     let mut inflight: Option<InFlightFrame> = None;
     let mut frames = 0u64;
     let mut frames_since_rebuild = 0u64;
-    let mut wake_stage = 0u8;
     let mut desktop_checked = Instant::now();
     let mut verify_on_resume = true;
     while !sh.stop.load(Ordering::Relaxed) {
@@ -1881,8 +1864,9 @@ fn stream(
             }
             quality = normalized;
             max_bps = stream_bps(&quality, &cfg, picture_size.0, picture_size.1, full_fps);
+            enc_max_bps = stream_bps(&quality, &cfg, w, h, fps);
             tx.configure(fps, f64::from(max_bps));
-            let rate = (tx.bitrate() as u32).min(max_bps);
+            let rate = (tx.bitrate() as u32).min(enc_max_bps);
             if rate != enc.bitrate {
                 if quirks.dies || enc.max_bitrate().is_some_and(|cap| rate > cap) {
                     return Ok(Next::Picture);
@@ -1911,7 +1895,7 @@ fn stream(
                 due = None;
             }
         }
-        if throttle == 0 && frames > 0 && auto.step(tx.bitrate(), max_bps as f64, Instant::now()) {
+        if !enc.is_software() && throttle == 0 && frames > 0 && auto.step(tx.bitrate(), max_bps as f64, Instant::now()) {
             return Ok(Next::Picture);
         }
         // Service mode: do not count on the duplication to report a desktop
@@ -2037,40 +2021,8 @@ fn stream(
                 refining = false;
             }
             Grab::Timeout => {
-                if frames == 0 && !have_image {
-                    let elapsed = opened.elapsed();
-                    if elapsed >= Duration::from_millis(2300) {
-                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no initial frame")).context(backend);
-                    }
-                    let due = if wake_stage == 0 && elapsed >= Duration::from_millis(500) {
-                        wake_stage = 1;
-                        let diag_note = cap.dxgi_diag().map_or_else(String::new, |d| {
-                            format!(
-                                " (dxgi timeouts={}, zero_present={}, mouse_only={}, zero_accum={})",
-                                d.wait_timeouts, d.zero_present_ok, d.mouse_only_updates, d.zero_accumulated
-                            )
-                        });
-                        log!("no initial frame after 0.5 s{diag_note}; refreshing display power request");
-                        crate::power::request_display();
-                        true
-                    } else if wake_stage == 1 && elapsed >= Duration::from_millis(1500) {
-                        wake_stage = 2;
-                        true
-                    } else {
-                        false
-                    };
-                    if due && first_frame_nudge_allowed(backend, sh.read_only) {
-                        match crate::desktop::follow() {
-                            Ok(current) if current.as_deref() == desktop => {
-                                let (s1, s2, err) = nudge_desktop_composition();
-                                if s1 == 0 || s2 == 0 {
-                                    log!("nudge SendInput partial/failed: sent=({s1}, {s2}), last_err={err}");
-                                }
-                            }
-                            Ok(_) => return Ok(Next::Capture),
-                            Err(e) => log!("skipping first-frame nudge: input desktop unavailable: {e:#}"),
-                        }
-                    }
+                if frames == 0 && !have_image && opened.elapsed() >= Duration::from_millis(2300) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no initial frame")).context(backend);
                 }
             }
             Grab::Lost => return Ok(Next::Capture),
@@ -2116,7 +2068,7 @@ fn stream(
             if due.is_some_and(|d| Instant::now() < d) {
                 continue;
             }
-            let expensive = enc.rekeys_on_rate_change || quirks.rekeys || quirks.dies;
+            let expensive = enc.is_qsv() || enc.rekeys_on_rate_change || quirks.rekeys || quirks.dies;
             let Plan::Encode { chosen } = tx.plan() else {
                 // Pace to the next frame slot so we don't spin-call tx.plan() while
                 // the send buffer drains. A real screen update stays pending: it
@@ -2130,14 +2082,14 @@ fn stream(
                 due = Some(pace.next(due, Instant::now()));
                 continue;
             };
+            let rate = chosen.min(enc_max_bps);
             if enc.rekeys_on_rate_change && !quirks.rekeys {
                 quirks.rekeys = true;
                 quirks.remember_rate(rate_adapter, &enc);
                 last_change = Instant::now();
             } else if rate_cooldown_until.is_none_or(|t| Instant::now() >= t)
-                && should_change(enc.bitrate, chosen, last_change.elapsed(), expensive)
+                && should_change(enc.bitrate, rate, last_change.elapsed(), expensive)
             {
-                let rate = chosen;
                 if quirks.dies {
                     // A new encoder starts with a key frame, like a change on an
                     // encoder that rekeys anyway.
@@ -2154,7 +2106,7 @@ fn stream(
                     // once the link carries more, only a new encoder can follow.
                     // It starts with a key frame, so only for a clearly higher
                     // rate. Room for twice the rate, so a climbing rate needs few of them.
-                    let room = (rate as u64 * 2).min(max_bps as u64) as u32;
+                    let room = (rate as u64 * 2).min(enc_max_bps as u64) as u32;
                     log!("encoder tops out at {:.1} Mbps, the rate is {:.1}: new encoder for up to {:.1}", top as f64 / 1e6, rate as f64 / 1e6, room as f64 / 1e6);
                     enc = picture_result!(bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444));
                     announce_444 = yuv444;
@@ -2415,6 +2367,7 @@ fn stream(
             quirks.encode_failures = 0;
         }
         let encode_us = frame_meta.t_enc.elapsed().as_micros() as u32;
+        auto.observe_encode(encode_us, e.key, frame_meta.refining);
         let host_us = ((qpc() - frame_meta.shown_at).max(0) as i128 * 1_000_000 / freq as i128) as u32;
         let budget = (enc.bitrate as usize / 8 / fps as usize).max(1);
         if frame_meta.refining {
@@ -2422,7 +2375,7 @@ fn stream(
             refined.0 += 1;
             refined.1 += e.data.len();
             let len = e.data.len();
-            flat_run = if enc.is_qsv() && refine_flat(len, last_refine_bytes, budget) { flat_run + 1 } else { 0 };
+            flat_run = if (enc.is_qsv() || enc.is_software()) && refine_flat(len, last_refine_bytes, budget) { flat_run + 1 } else { 0 };
             last_refine_bytes = len;
             if tiny_run >= refine_tiny_run(fps) {
                 log_refined(&refined, "nothing left to add");
@@ -2437,7 +2390,7 @@ fn stream(
             if refine_until.is_none() {
                 refined = (0, 0, Instant::now());
             }
-            refine_until = Some(Instant::now() + REFINE);
+            refine_until = Some(Instant::now() + if enc.is_software() { REFINE_SW } else { REFINE });
             tiny_run = 0;
             flat_run = 0;
             last_refine_bytes = 0;
@@ -2482,15 +2435,6 @@ mod tests {
         let gpu = Gpu::default_adapter()?;
         probe_hevc444(&gpu, (640, 360))?;
         probe_hevc444(&gpu, (1920, 1080))
-    }
-
-    #[test]
-    fn first_frame_nudge_is_only_for_interactive_dxgi() {
-        assert!(PipeShared::default().read_only);
-        for backend in [Backend::Dxgi, Backend::Wgc, Backend::Window, Backend::Gdi] {
-            assert!(!first_frame_nudge_allowed(backend, true));
-            assert_eq!(first_frame_nudge_allowed(backend, false), backend == Backend::Dxgi);
-        }
     }
 
     fn assert_four_corners(
@@ -2685,12 +2629,33 @@ mod tests {
     }
 
     #[test]
-    fn software_bridge_readback_cache_reuses_unchanged_slot_gen() {
-        assert!(super::should_readback_nv12(None, 0, 1));
-        assert!(super::should_readback_nv12(Some((0, 0)), 0, 0), "gen 0 never hits cache");
-        assert!(!super::should_readback_nv12(Some((0, 1)), 0, 1), "same (slot, gen) skips GPU readback");
-        assert!(super::should_readback_nv12(Some((0, 1)), 1, 1), "different slot forces readback");
-        assert!(super::should_readback_nv12(Some((0, 1)), 0, 2), "newer generation forces readback");
+    fn software_bridge_readback_cache_reuses_unchanged_slot_gen() -> anyhow::Result<()> {
+        let mut enc = super::Encoder::new_software(320, 180, 30, 1_000_000)?;
+        let mut cached = None;
+        let mut reads = 0u8;
+        let mut frames = 0;
+        let mut previous: Option<(IMFSample, i64)> = None;
+        for (key, expected) in [((0, 1), 1), ((0, 1), 1), ((1, 1), 2), ((1, 2), 3),
+            ((1, 0), 4), ((1, 0), 5), ((1, 2), 6), ((1, 2), 6)] {
+            let sample = super::software_sample(&mut cached, key, || {
+                reads += 1;
+                crate::mf::sample_from_writer(320 * 180 * 3 / 2, 0, |dst| dst.fill(32 * reads))
+            })?;
+            assert_eq!(reads, expected);
+            assert!(crate::mf::bytes_from_sample(&sample)?.iter().all(|&b| b == 32 * expected));
+            if let Some(frame) = enc.encode_nv12_sample(sample.clone())? {
+                assert!(!frame.data.is_empty());
+                frames += 1;
+            }
+            let pts = unsafe { sample.GetSampleTime()? };
+            if let Some((prior, prior_pts)) = previous {
+                assert_eq!(unsafe { prior.GetSampleTime()? }, prior_pts);
+                assert_eq!(pts - prior_pts, 10_000_000 / 30);
+            }
+            previous = Some((sample, pts));
+        }
+        assert!(frames >= 2);
+        Ok(())
     }
 
     #[test]
@@ -3147,6 +3112,8 @@ mod tests {
         }
         assert_eq!(capture_backend(None, true, true, false), Gdi);
         assert_ne!(capture_backend(None, true, true, true), Gdi);
+        assert_eq!(capture_backend(None, true, false, false), Wgc);
+        assert_eq!(capture_backend(None, true, false, true), Wgc);
         let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe).into();
         use windows::Win32::Foundation::{ERROR_NOT_SUPPORTED, ERROR_SERVICE_DOES_NOT_EXIST};
         let no_service = windows::core::Error::from_hresult(ERROR_SERVICE_DOES_NOT_EXIST.to_hresult()).into();

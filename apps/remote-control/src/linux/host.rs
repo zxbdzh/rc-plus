@@ -184,6 +184,8 @@ pub enum Input {
 
 // A second connection must never be able to click through a local prompt.
 static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Host-wide guard: at most one failed auto-unlock attempt per lock cycle across reconnects.
+static AUTO_ATTEMPTED_WHILE_LOCKED: AtomicBool = AtomicBool::new(false);
 pub use sessions::{close_sessions, remove, session_count, track};
 
 pub struct Hello {
@@ -317,7 +319,6 @@ fn approval_rejection(approval: Approval) -> Option<(u32, &'static str)> {
 }
 
 pub async fn session(
-    ep: iroh::Endpoint,
     conn: Connection,
     mut send: SendStream,
     recv: RecvStream,
@@ -326,6 +327,7 @@ pub async fn session(
     device: EndpointId,
     trusted: bool,
     auto_accept: bool,
+    lock_control: bool,
 ) -> Result<()> {
     // The node registered this connection under its admission mutex. The
     // contender must release that registration before returning without a lease.
@@ -378,22 +380,25 @@ pub async fn session(
     }
     let can_control = matches!(display, Display::X11) || crate::wayland::can_control().await;
     let control = !hello.vdisplay.read_only && can_control;
-    require_unlocked(conn, "pre-consent", crate::wayland::unlocked().await)?;
+    let allow_lock_wait = auto_accept && lock_control;
     let setup_failed = |_: &_| {
         if conn.close_reason().is_none() {
             conn.close(proto::CLOSE_CAPTURE_FAILED.into(), b"desktop setup write failed");
         }
     };
-    if !auto_accept {
-        send.write_all(&Msg::Waiting.encode()).await.inspect_err(setup_failed)?;
-        let approval = consent::approved_for_device(conn, &peer, device, display.question(control)).await;
-        if let Some((code, reason)) = approval_rejection(approval) {
-            if conn.close_reason().is_none() {
-                conn.close(code.into(), reason.as_bytes());
+    if !allow_lock_wait {
+        require_unlocked(conn, "pre-consent", crate::wayland::unlocked().await)?;
+        if !auto_accept {
+            send.write_all(&Msg::Waiting.encode()).await.inspect_err(setup_failed)?;
+            let approval = consent::approved_for_device(conn, &peer, device, display.question(control)).await;
+            if let Some((code, reason)) = approval_rejection(approval) {
+                if conn.close_reason().is_none() {
+                    conn.close(code.into(), reason.as_bytes());
+                }
+                bail!(reason);
             }
-            bail!(reason);
+            require_unlocked(conn, "post-consent", crate::wayland::unlocked().await)?;
         }
-        require_unlocked(conn, "post-consent", crate::wayland::unlocked().await)?;
     }
     if !hello.vdisplay.read_only && !can_control {
         send.write_all(
@@ -409,12 +414,12 @@ pub async fn session(
         && (matches!(display, Display::X11) || crate::wayland::clipboard_supported().await);
     ensure!(conn.close_reason().is_none(), "desktop session closed before stream");
     let result = stream(
-        &ep,
         &lease,
         send,
         recv,
         hello.quality,
         hello.caps,
+        allow_lock_wait,
         Access {
             display,
             control,
@@ -492,19 +497,199 @@ struct Channels {
     audio: watch::Sender<proto::AudioCfg>,
     audio_wanted: AtomicBool,
     clips: watch::Sender<Option<share::Decision>>,
+    allow_lock_wait: bool,
+    locked: Arc<AtomicBool>,
+    unlock_busy: Arc<AtomicBool>,
 }
 
+async fn wait_unlocked(
+    response: &mpsc::Sender<Msg>,
+    gate: &InputGate,
+    locked: &Arc<AtomicBool>,
+) -> Result<()> {
+    locked.store(true, Ordering::Release);
+    let mut can = gate.enabled() && crate::unlock::helper_available();
+    response.send(Msg::Hint { what: proto::HINT_LOCKED }).await?;
+    response.send(Msg::LockState { locked: true, can_unlock: can }).await?;
+    let login = crate::wayland::Login::connect().await?;
+    let mut poll = tokio::time::interval(Duration::from_millis(400));
+    poll.tick().await;
+    loop {
+        poll.tick().await;
+        match login.state().await? {
+            crate::wayland::SessionState::Unlocked => {
+                locked.store(false, Ordering::Release);
+                AUTO_ATTEMPTED_WHILE_LOCKED.store(false, Ordering::Release);
+                crate::wayland::wake_display().await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let _ = response.send(Msg::Hint { what: proto::HINT_NONE }).await;
+                let _ = response.send(Msg::LockState { locked: false, can_unlock: can }).await;
+                return Ok(());
+            }
+            crate::wayland::SessionState::Locked => {}
+            crate::wayland::SessionState::Inactive => {
+                if can {
+                    can = false;
+                    let _ = response.send(Msg::LockState { locked: true, can_unlock: false }).await;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_media(
+    lease: &Lease,
+    access: &Access,
+    allow_lock_wait: bool,
+    caps: u8,
+    tx: &Arc<VideoTx>,
+    key: &Arc<AtomicBool>,
+    key_wake: &Arc<tokio::sync::Notify>,
+    ready: &Arc<AtomicBool>,
+    gate: &InputGate,
+    response: &mpsc::Sender<Msg>,
+    cursor_tx: &watch::Sender<CursorSync>,
+    updates: &watch::Receiver<media::Settings>,
+    observed_gen: &Arc<AtomicU64>,
+    local_clip_tx: &mpsc::Sender<LocalClip>,
+    mut input_rx: mpsc::Receiver<Input>,
+    mut send_clip: Option<mpsc::Receiver<ClipboardWrite>>,
+    locked: &Arc<AtomicBool>,
+) -> Result<()> {
+    let target_fps = Arc::new(AtomicU32::new(60));
+    loop {
+        if allow_lock_wait {
+            match crate::wayland::session_state().await? {
+                crate::wayland::SessionState::Unlocked => {
+                    locked.store(false, Ordering::Release);
+                    AUTO_ATTEMPTED_WHILE_LOCKED.store(false, Ordering::Release);
+                }
+                crate::wayland::SessionState::Locked => {
+                    ready.store(false, Ordering::Release);
+                    wait_unlocked(response, gate, locked).await?;
+                    key.store(true, Ordering::Release);
+                }
+                crate::wayland::SessionState::Inactive => {
+                    return Err(anyhow::Error::new(crate::wayland::Locked("desktop session inactive")));
+                }
+            }
+        }
+        let (frame_tx, frames) = mpsc::channel(2);
+        let pause = tx.clone();
+        let (frame_tx, recycle) = CaptureSink::new(frame_tx, move || pause.is_paused());
+        let (attempt_in_tx, attempt_in_rx) = mpsc::channel(64);
+        let (attempt_clip_tx, attempt_clip_rx) = if send_clip.is_some() {
+            let (tx, rx) = mpsc::channel(4);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let display = access.display;
+        let control = access.control;
+        let stopped = lease.stopped.clone();
+        let clip_ready = ready.clone();
+        let capture_fps = target_fps.clone();
+        let capture_key = key.clone();
+        let retry = Arc::new(AtomicBool::new(false));
+        let capture_retry = retry.clone();
+        let mut capture_settings = updates.clone();
+        #[cfg(feature = "wayland-host")]
+        let gate_c = gate.clone();
+        let local_clip_c = local_clip_tx.clone();
+        let observed_c = observed_gen.clone();
+        let report_c = response.clone();
+        let cursor_c = cursor_tx.clone();
+        let capture = tokio::task::spawn_blocking(move || match display {
+            #[cfg(not(feature = "wayland-host"))]
+            Display::Wayland => unreachable!("Wayland hosting rejected before consent"),
+            #[cfg(feature = "wayland-host")]
+            Display::Wayland => crate::wayland::run(
+                control,
+                frame_tx,
+                attempt_in_rx,
+                stopped,
+                attempt_clip_rx,
+                local_clip_c,
+                gate_c,
+                cursor_c,
+                capture_fps,
+                capture_key,
+            ),
+            Display::X11 => crate::x11::run(
+                control,
+                control && (caps & proto::CAN_LOCK_KEYS != 0),
+                frame_tx,
+                attempt_in_rx,
+                stopped,
+                attempt_clip_rx,
+                local_clip_c,
+                observed_c,
+                clip_ready,
+                report_c,
+                cursor_c,
+                capture_fps,
+                move || {
+                    let retry = capture_retry.swap(false, Ordering::AcqRel);
+                    let changed = capture_settings.borrow_and_update().has_changed();
+                    retry || changed || capture_key.load(Ordering::Acquire)
+                },
+            ),
+        });
+        let encoder = media::Video {
+            caps,
+            target_fps: target_fps.clone(),
+            tx: tx.clone(),
+            key: key.clone(),
+            key_wake: key_wake.clone(),
+            ready: ready.clone(),
+            output: lease.output.clone(),
+            response: response.clone(),
+        };
+        let updates_c = updates.clone();
+        let video = tokio::task::spawn_blocking(move || encoder.run(frames, updates_c, recycle, &retry));
+        let workers = media_workers(capture, video);
+        tokio::pin!(workers);
+        let step = loop {
+            tokio::select! {
+                biased;
+                res = &mut workers => break res,
+                item = input_rx.recv() => match item {
+                    Some(ev) => { let _ = attempt_in_tx.send(ev).await; }
+                    None => break Ok(()),
+                },
+                clip = async { send_clip.as_mut().unwrap().recv().await }, if send_clip.is_some() => match clip {
+                    Some(item) => {
+                        if let Some(tx) = &attempt_clip_tx {
+                            let _ = tx.send(item).await;
+                        }
+                    }
+                    None => send_clip = None,
+                },
+            }
+        };
+        match step {
+            Err(e) if allow_lock_wait && e.is::<crate::wayland::Locked>() && lease.conn.close_reason().is_none() => {
+                lease.stopped.store(false, Ordering::Release);
+                ready.store(false, Ordering::Release);
+                continue;
+            }
+            other => return other,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn stream(
-    ep: &iroh::Endpoint,
     lease: &Lease,
     send: SendStream,
     recv: RecvStream,
     quality: Quality,
     caps: u8,
+    allow_lock_wait: bool,
     access: Access,
 ) -> Result<()> {
     let conn = &lease.conn;
-    let (frame_tx, frames) = mpsc::channel(2);
     let (input, input_rx) = mpsc::channel(64);
     let (clip_tx, clipboard) = mpsc::channel(4);
     let (local_clip_tx, local_clip_rx) = mpsc::channel(4);
@@ -536,7 +721,6 @@ async fn stream(
         allowed: false,
         physical: false,
     });
-    let report = response.clone();
     let channels = Channels {
         away: Arc::default(),
         ready: ready.clone(),
@@ -550,6 +734,9 @@ async fn stream(
         clips,
         output: lease.output.clone(),
         gate: gate.clone(),
+        allow_lock_wait,
+        locked: Arc::new(AtomicBool::new(false)),
+        unlock_busy: Arc::new(AtomicBool::new(false)),
     };
     let files = (access.control && access.clipboard && matches!(access.display, Display::X11)).then(|| {
         let (conn, away, ready, stopped, control) = (conn.clone(), channels.away.clone(),
@@ -570,61 +757,31 @@ async fn stream(
         response.try_send(Msg::Paused { on: true })?;
         Some(tokio::time::Instant::now())
     } else { None };
-    let stopped = lease.stopped.clone();
-    let clip_ready = ready.clone();
-    let target_fps = Arc::new(AtomicU32::new(60));
-    let capture_fps = target_fps.clone();
     let send_clip = access.clipboard.then_some(clipboard);
-    let pause = tx.clone();
-    let (frame_tx, recycle) = CaptureSink::new(frame_tx, move || pause.is_paused());
-    let capture_key = key.clone();
-    let capture = tokio::task::spawn_blocking(move || match access.display {
-        #[cfg(not(feature = "wayland-host"))]
-        Display::Wayland => unreachable!("Wayland hosting rejected before consent"),
-        #[cfg(feature = "wayland-host")]
-        Display::Wayland => crate::wayland::run(
-            access.control,
-            frame_tx,
-            input_rx,
-            stopped,
-            send_clip,
-            local_clip_tx,
-            gate,
-            cursor_tx,
-            capture_fps,
-            capture_key,
-        ),
-        Display::X11 => crate::x11::run(
-            access.control,
-            frame_tx,
-            input_rx,
-            stopped,
-            send_clip,
-            local_clip_tx,
-            observed_gen,
-            clip_ready,
-            report,
-            cursor_tx,
-            capture_fps,
-        ),
-    });
-    let encoder = media::Video {
-        caps,
-        target_fps,
-        tx: tx.clone(),
-        key,
-        key_wake,
-        ready: ready.clone(),
-        output: lease.output.clone(),
-        response,
-    };
-    let video = tokio::task::spawn_blocking(move || encoder.run(frames, updates, recycle));
     tokio::select! {
         biased;
         _ = conn.closed() => Ok(()),
-        result = media_workers(capture, video) => result,
+        result = run_media(
+            lease,
+            &access,
+            allow_lock_wait,
+            caps,
+            &tx,
+            &key,
+            &key_wake,
+            &ready,
+            &gate,
+            &response,
+            &cursor_tx,
+            &updates,
+            &observed_gen,
+            &local_clip_tx,
+            input_rx,
+            send_clip,
+            &channels.locked,
+        ) => result,
         result = supervise(conn, &channels, &tx, public_since) => result,
-        result = receive(recv, &access, ep, conn, &channels, &tx) => result,
+        result = receive(recv, &access, &channels, &tx) => result,
         result = transmit(send, messages, cursor_rx, &tx) => result,
         result = share::audio(conn, &channels, listen, tx.audio_red_level()) => result,
         result = share::file_streams(conn, files.as_ref()) => result,
@@ -642,7 +799,15 @@ async fn media_workers(
     tokio::select! {
         biased;
         result = &mut video => { result??; capture.await? }
-        result = &mut capture => { result??; video.await? }
+        result = &mut capture => {
+            let res = result?;
+            if res.as_ref().is_err_and(|e| e.is::<crate::wayland::Locked>()) {
+                let _ = video.await;
+                return res;
+            }
+            res?;
+            video.await?
+        }
     }
 }
 
@@ -877,8 +1042,6 @@ impl Channels {
 async fn receive(
     mut recv: RecvStream,
     access: &Access,
-    ep: &iroh::Endpoint,
-    conn: &iroh::endpoint::Connection,
     ch: &Channels,
     tx: &VideoTx,
 ) -> Result<()> {
@@ -898,12 +1061,12 @@ async fn receive(
                     }
                 }
                 result=&mut read=>{
-                    handle(result?,access,ep,conn,ch,tx,&mut pending).await?;
+                    handle(result?, access, ch, tx, &mut pending).await?;
                     continue;
                 }
             }
         }
-        handle(read.await?, access, ep, conn, ch, tx, &mut pending).await?;
+        handle(read.await?, access, ch, tx, &mut pending).await?;
     }
 }
 
@@ -917,8 +1080,6 @@ fn normalize_ime_up(msg: Msg) -> Msg {
 async fn handle(
     msg: Msg,
     access: &Access,
-    ep: &iroh::Endpoint,
-    conn: &iroh::endpoint::Connection,
     ch: &Channels,
     tx: &VideoTx,
     pending: &mut Option<Motion>,
@@ -938,14 +1099,6 @@ async fn handle(
             if ch.key.load(Ordering::Acquire) {
                 ch.key_wake.notify_one();
             }
-        }
-        Msg::KeyReady { epoch, frame } => tx.on_key_ready(epoch, frame),
-        Msg::PathEpoch { epoch, path_id } => {
-            let ok = ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), None).await;
-            if ok {
-                tx.set_path_epoch(u64::from(epoch));
-            }
-            ch.response.send(Msg::PathEpochAck { epoch, ok }).await?;
         }
         Msg::SetCodec { hevc, yuv444, epoch } => {
             ch.quality.send_if_modified(|s| s.codec.update(hevc, yuv444, epoch));
@@ -1031,10 +1184,52 @@ async fn handle(
                     .into(),
             );
         }
+        Msg::Unlock { mut secret, auto, .. } => {
+            if !ch.allow_lock_wait || !ch.gate.enabled() {
+                crate::unlock::wipe_string(&mut secret);
+                ch.response.send(Msg::UnlockReply { ok: false, reason: proto::UNLOCK_DISABLED }).await?;
+            } else if !ch.locked.load(Ordering::Acquire) {
+                crate::unlock::wipe_string(&mut secret);
+                ch.response.send(Msg::UnlockReply { ok: true, reason: proto::UNLOCK_NOT_LOCKED }).await?;
+            } else if (auto && AUTO_ATTEMPTED_WHILE_LOCKED.load(Ordering::Acquire))
+                || ch.unlock_busy.swap(true, Ordering::AcqRel)
+            {
+                crate::unlock::wipe_string(&mut secret);
+                ch.response.send(Msg::UnlockReply { ok: false, reason: proto::UNLOCK_RATE_LIMITED }).await?;
+            } else {
+                let response = ch.response.clone();
+                let busy = ch.unlock_busy.clone();
+                let locked = ch.locked.clone();
+                tokio::spawn(async move {
+                    let reason = tokio::task::spawn_blocking(move || {
+                        let code = crate::unlock::request_unlock(&secret);
+                        crate::unlock::wipe_string(&mut secret);
+                        code
+                    })
+                    .await
+                    .unwrap_or(proto::UNLOCK_DISABLED);
+                    busy.store(false, Ordering::Release);
+                    let ok = reason == proto::UNLOCK_OK;
+                    if ok {
+                        AUTO_ATTEMPTED_WHILE_LOCKED.store(false, Ordering::Release);
+                    } else if auto {
+                        AUTO_ATTEMPTED_WHILE_LOCKED.store(true, Ordering::Release);
+                    }
+                    if reason == proto::UNLOCK_DISABLED && locked.load(Ordering::Acquire) {
+                        let _ = response.send(Msg::LockState { locked: true, can_unlock: false }).await;
+                    }
+                    let _ = response.send(Msg::UnlockReply { ok, reason }).await;
+                });
+            }
+        }
+        Msg::LockKeys { .. } if active && matches!(access.display, Display::X11) => {
+            ch.queue(pending, generation, msg).await?
+        }
         Msg::MouseMove { .. }
         | Msg::MouseButton { .. }
         | Msg::MouseDelta { .. }
         | Msg::Wheel { .. }
+        | Msg::Magnify { .. }
         | Msg::Key { .. }
         | Msg::TextInput { .. }
         | Msg::ReleaseAll
@@ -1183,6 +1378,9 @@ mod tests {
             audio: watch::channel(proto::AudioCfg { enabled: false, ..Default::default() }).0,
             audio_wanted: AtomicBool::new(false),
             clips: watch::channel(None).0,
+            allow_lock_wait: false,
+            locked: Arc::new(AtomicBool::new(false)),
+            unlock_busy: Arc::new(AtomicBool::new(false)),
         };
         (channels, rx)
     }
@@ -1316,7 +1514,7 @@ mod tests {
 
     #[tokio::test]
     async fn initial_audio_request_before_first_frame_is_honored_and_survives_away() -> Result<()> {
-        let (host, _peer, local, _remote) =
+        let (_host, _peer, local, _remote) =
             test_pair(Default::default(), Default::default()).await?;
         let (ch, _rx) = test_channels();
         ch.ready.store(false, Ordering::Release);
@@ -1339,8 +1537,6 @@ mod tests {
         handle(
             Msg::Audio(proto::AudioCfg::default()),
             &access,
-            &host,
-            &local,
             &ch,
             &tx,
             &mut pending,
@@ -1349,7 +1545,7 @@ mod tests {
         assert!(audio_rx.borrow().enabled, "initial audio enable should not be swallowed before ready");
 
         let cfg = proto::AudioCfg { channels: 1, lossless: true, max_rate_hz: 96_000, ..Default::default() };
-        handle(Msg::Audio(cfg), &access, &host, &local, &ch, &tx, &mut pending).await?;
+        handle(Msg::Audio(cfg), &access, &ch, &tx, &mut pending).await?;
         assert_eq!(*audio_rx.borrow(), cfg);
 
         // Going away pauses audio without forgetting the viewer's audio preference.
@@ -1358,8 +1554,6 @@ mod tests {
                 fps: proto::THROTTLE_AWAY,
             },
             &access,
-            &host,
-            &local,
             &ch,
             &tx,
             &mut pending,
@@ -1368,7 +1562,7 @@ mod tests {
         assert!(!audio_rx.borrow().enabled);
 
         // Returning from away restores audio.
-        handle(Msg::Throttle { fps: 60 }, &access, &host, &local, &ch, &tx, &mut pending).await?;
+        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
         assert_eq!(*audio_rx.borrow(), cfg);
 
         // Explicitly disabling audio stays disabled across away/resume.
@@ -1378,8 +1572,6 @@ mod tests {
                 ..Default::default()
             }),
             &access,
-            &host,
-            &local,
             &ch,
             &tx,
             &mut pending,
@@ -1391,14 +1583,12 @@ mod tests {
                 fps: proto::THROTTLE_AWAY,
             },
             &access,
-            &host,
-            &local,
             &ch,
             &tx,
             &mut pending,
         )
         .await?;
-        handle(Msg::Throttle { fps: 60 }, &access, &host, &local, &ch, &tx, &mut pending).await?;
+        handle(Msg::Throttle { fps: 60 }, &access, &ch, &tx, &mut pending).await?;
         assert!(!audio_rx.borrow().enabled);
 
         // View-only gate rejects audio enable.
@@ -1406,8 +1596,6 @@ mod tests {
         handle(
             Msg::Audio(proto::AudioCfg::default()),
             &access,
-            &host,
-            &local,
             &ch,
             &tx,
             &mut pending,

@@ -14,6 +14,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use egui::ViewportId;
 use egui_wgpu::wgpu;
+use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -195,30 +196,26 @@ impl BgUniforms {
         size_px: [f32; 2],
         corner_radius_px: f32,
     ) -> Self {
+        let glass_alpha = || if backdrop_opaque { 1.0 } else { bg.base_alpha };
         let (base, base_alpha, glow_boost) = if bg.solid {
             (bg.base, bg.base_alpha, bg.glow_boost)
         } else if bg.vivid <= 0.001 {
+            let alpha = glass_alpha();
             if light {
                 (
                     [0xF4 as f32 / 255.0, 0xF6 as f32 / 255.0, 0xFA as f32 / 255.0],
-                    if backdrop_opaque { 1.0 } else { 0.62 },
+                    alpha,
                     0.0,
                 )
             } else {
                 (
                     [0x14 as f32 / 255.0, 0x16 as f32 / 255.0, 0x1F as f32 / 255.0],
-                    if backdrop_opaque { 1.0 } else { 0.68 },
+                    alpha,
                     0.0,
                 )
             }
         } else {
-            let alpha = if backdrop_opaque {
-                1.0
-            } else if light {
-                0.62
-            } else {
-                0.68
-            };
+            let alpha = glass_alpha();
             let boost = (bg.glow_boost * 1.22).min(0.48);
             (bg.base, alpha, boost)
         };
@@ -674,6 +671,8 @@ impl Gpu {
 }
 
 struct ActiveHost<A: LobbyApp> {
+    // Declared before `window` so `smithay_clipboard::Clipboard` drops while `wl_display` is still valid.
+    _wayland_clipboard: Option<crate::clipboard::WaylandClipboardGuard>,
     window: Arc<Window>,
     _blur_guard: Option<compositor_blur::WindowBlurGuard>,
     egui_ctx: egui::Context,
@@ -864,6 +863,13 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
             .with_transparent(true)
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(attrs).context("create lobby window")?);
+        let wayland_clipboard = window.display_handle().ok().and_then(|h| match h.as_raw() {
+            RawDisplayHandle::Wayland(wl) => {
+                // SAFETY: `_wayland_clipboard` is dropped before `window` in `ActiveHost`.
+                Some(unsafe { crate::clipboard::attach_wayland(wl.display.as_ptr()) })
+            }
+            _ => None,
+        });
         let blur_guard = compositor_blur::attach_window(&window);
         let gpu = Gpu::new(event_loop.owned_display_handle(), window.clone())?;
 
@@ -890,6 +896,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
         tray::install();
 
         let mut host = ActiveHost {
+            _wayland_clipboard: wayland_clipboard,
             window,
             _blur_guard: blur_guard,
             egui_ctx,

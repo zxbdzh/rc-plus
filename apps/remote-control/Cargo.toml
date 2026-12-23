@@ -39,6 +39,7 @@ desktop = [
     "dep:pollster",
     "dep:ksni",
     "dep:arboard",
+    "dep:smithay-clipboard",
     "tokio/process",
     "dep:libpulse-binding",
     "rc-node/doctor",
@@ -105,6 +106,7 @@ winit = { version = "0.30.13", default-features = false, features = ["x11", "way
 egui-wgpu = { version = "0.35", features = ["winit"], optional = true }
 pollster = { version = "0.4", optional = true }
 arboard = { version = "3", default-features = false, optional = true }
+smithay-clipboard = { version = "0.7", optional = true }
 ksni = { version = "0.3", features = ["blocking"], optional = true }
 libpulse-binding = { version = "2.30", optional = true }
 
@@ -199,6 +201,7 @@ block2 = "0.6"
 dispatch2 = "0.3"
 # Re-exports the wgpu it was built with (`egui_wgpu::wgpu`), Metal only.
 egui-wgpu = { version = "0.35", default-features = false, features = ["macos-window-resize-jitter-fix"], optional = true }
+gilrs = "0.11"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-av-foundation = "0.3"

@@ -5,15 +5,17 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     fs,
     io::{self, ErrorKind},
     os::unix::{
         fs::{DirBuilderExt, DirEntryExt, FileTypeExt, MetadataExt},
+        io::{AsRawFd, RawFd},
         net::UnixDatagram,
     },
     path::{Path, PathBuf},
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -25,7 +27,7 @@ use objc2::{
     runtime::{AnyObject, NSObject},
     sel,
 };
-use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
+use objc2_app_kit::{NSCellImagePosition, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
 use objc2_foundation::NSString;
 
 use crate::{
@@ -216,6 +218,16 @@ define_class!(
             tell_host(Cmd::Restore);
         }
 
+        #[unsafe(method(disconnectHosting:))]
+        fn disconnect_hosting(&self, sender: &NSMenuItem) {
+            let id = sender.tag() as u64;
+            let action = HOSTING.with(|h| h.borrow().get(&id)
+                .filter(|e| !e.gone.load(Ordering::Acquire)).map(|e| e.disconnect.clone()));
+            if let Some(action) = action {
+                let _ = std::thread::Builder::new().name("tray-disconnect".into()).spawn(move || action());
+            }
+        }
+
         #[unsafe(method(quitLobby:))]
         fn quit_lobby(&self, _sender: Option<&AnyObject>) {
             std::thread::spawn(quit);
@@ -231,12 +243,145 @@ impl Target {
 }
 
 struct Item {
-    _item: Retained<NSStatusItem>,
-    _target: Retained<Target>,
+    item: Retained<NSStatusItem>,
+    target: Retained<Target>,
+    menu: Retained<NSMenu>,
+    stop: Option<Retained<NSMenuItem>>,
 }
 
 thread_local! {
     static ITEM: RefCell<Option<Item>> = const { RefCell::new(None) };
+    static HOSTING: RefCell<BTreeMap<u64, Indicator>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+struct Indicator {
+    name: String,
+    gone: Arc<AtomicBool>,
+    disconnect: Arc<dyn Fn() + Send + Sync>,
+    notified: bool,
+}
+
+fn current_indicator(states: &BTreeMap<u64, Indicator>) -> Option<(u64, &Indicator)> {
+    states.iter().rev().find(|(_, entry)| !entry.gone.load(Ordering::Acquire)).map(|(id, e)| (*id, e))
+}
+
+pub(crate) fn set_hosting_indicator(id: u64, name: String, gone: Arc<AtomicBool>, disconnect: Arc<dyn Fn() + Send + Sync>) {
+    if cfg!(feature = "preview") { return; }
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        if gone.load(Ordering::Acquire) { return; }
+        HOSTING.with(|h| { h.borrow_mut().entry(id).or_insert(Indicator { name, gone, disconnect, notified: false }); });
+        refresh_indicator(MainThreadMarker::new().expect("main queue"));
+    });
+}
+
+pub(crate) fn clear_hosting_indicator(id: u64) {
+    if cfg!(feature = "preview") { return; }
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        if HOSTING.with(|h| h.borrow_mut().remove(&id).is_some()) {
+            refresh_indicator(MainThreadMarker::new().expect("main queue"));
+        }
+    });
+}
+
+// Unlike ordinary lobby notifications, the local person should be told
+// even if the lobby is visible. Never interpolate peer data in AppleScript.
+fn notify_hosting(gone: Arc<AtomicBool>) {
+    let script = tr(r#"display notification "这台 Mac 正在被远程控制，可从菜单栏断开。" with title "Remote Control""#,
+        r#"display notification "This Mac is being controlled remotely. Disconnect from the menu bar." with title "Remote Control""#);
+    let _ = std::thread::Builder::new().name("hosting-notify".into()).spawn(move || {
+        if !gone.load(Ordering::Acquire) && !QUITTING.load(Ordering::Acquire) &&
+            !std::process::Command::new("/usr/bin/osascript").args(["-e", script]).status().is_ok_and(|s| s.success()) {
+            crate::log!("lobby: hosting notification unavailable");
+        }
+    });
+}
+
+fn indicator_labels(name: &str, en: bool) -> (String, String) {
+    let active = if en { "Remote control active" } else { "正在被远程控制" };
+    let disconnect = if en { "Disconnect" } else { "断开控制" };
+    let name = name.trim();
+    if name.is_empty() { return (active.into(), disconnect.into()); }
+    let title = if en { format!("{disconnect} ({name})") } else { format!("{disconnect}（{name}）") };
+    (format!("{active} · {name}"), title)
+}
+
+fn refresh_indicator(mtm: MainThreadMarker) {
+    ITEM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(ui) = slot.as_mut() else { return }; // install() replays live sessions.
+        let current = HOSTING.with(|h| {
+            let mut h = h.borrow_mut();
+            for e in h.values_mut().filter(|e| !e.notified && !e.gone.load(Ordering::Acquire)) {
+                e.notified = true;
+                notify_hosting(e.gone.clone());
+            }
+            current_indicator(&h).map(|(id, e)| (id, indicator_labels(&e.name, crate::i18n::is_en())))
+        });
+        if let Some(old) = ui.stop.take() {
+            unsafe { old.setTarget(None); }
+            ui.menu.removeItem(&old);
+        }
+        if let Some(button) = ui.item.button(mtm) {
+            if let Some((_, (tooltip, _))) = &current {
+                let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str("record.circle.fill"),
+                    Some(&NSString::from_str(tooltip)),
+                )
+                .or_else(|| {
+                    NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                        &NSString::from_str("display.2"),
+                        Some(&NSString::from_str(tooltip)),
+                    )
+                });
+                if let Some(image) = image.as_ref() { image.setTemplate(true); }
+                button.setImage(image.as_deref());
+                button.setImagePosition(if image.is_some() {
+                    NSCellImagePosition::ImageLeading
+                } else {
+                    NSCellImagePosition::NoImage
+                });
+                button.setTitle(&NSString::from_str(tr(" 被控", " Controlled")));
+                button.setToolTip(Some(&NSString::from_str(tooltip)));
+            } else {
+                let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str("display.2"), Some(&NSString::from_str("Remote Control")));
+                if let Some(image) = image.as_ref() { image.setTemplate(true); }
+                button.setImage(image.as_deref());
+                button.setImagePosition(if image.is_some() {
+                    NSCellImagePosition::ImageOnly
+                } else {
+                    NSCellImagePosition::NoImage
+                });
+                button.setTitle(&NSString::from_str(if image.is_some() { "" } else { "RC" }));
+                button.setToolTip(Some(&NSString::from_str("Remote Control")));
+            }
+        }
+        if let Some((id, (_, title))) = current {
+            let stop = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm),
+                &NSString::from_str(&title), Some(sel!(disconnectHosting:)), &NSString::from_str("")) };
+            stop.setTag(id as isize);
+            unsafe { stop.setTarget(Some(&ui.target)); }
+            ui.menu.insertItem_atIndex(&stop, 0);
+            ui.stop = Some(stop);
+        }
+    });
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::indicator_labels;
+
+    #[test]
+    fn active_and_disconnect_labels_do_not_need_a_peer_name() {
+        for (name, en, tooltip, title) in [
+            ("", false, "正在被远程控制", "断开控制"),
+            ("  ", true, "Remote control active", "Disconnect"),
+            ("Mac", false, "正在被远程控制 · Mac", "断开控制（Mac）"),
+            ("Mac", true, "Remote control active · Mac", "Disconnect (Mac)"),
+        ] {
+            assert_eq!(indicator_labels(name, en), (tooltip.into(), title.into()));
+        }
+    }
 }
 
 /// Puts the item in the menu bar (main thread; once). Not in the preview.
@@ -246,20 +391,6 @@ pub(crate) fn install(mtm: MainThreadMarker) {
     }
     let target = Target::new(mtm);
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-    if let Some(button) = item.button(mtm) {
-        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str("display.2"),
-            Some(&NSString::from_str("Remote Control")),
-        );
-        match image {
-            Some(img) => {
-                img.setTemplate(true);
-                button.setImage(Some(&img));
-            }
-            None => button.setTitle(&NSString::from_str("RC")),
-        }
-        button.setToolTip(Some(&NSString::from_str("Remote Control")));
-    }
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Remote Control"));
     let entry = |title: &str, action, key: &str| {
         let it = unsafe {
@@ -271,9 +402,10 @@ pub(crate) fn install(mtm: MainThreadMarker) {
     menu.addItem(&entry(tr("打开 Remote Control", "Open Remote Control"), sel!(openLobby:), ""));
     menu.addItem(&entry(tr("恢复最小化窗口", "Restore minimized windows"), sel!(restoreWindows:), ""));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    menu.addItem(&entry(tr("退出", "Quit"), sel!(quitLobby:), ""));
+    menu.addItem(&entry(tr("退出 Remote Control", "Quit Remote Control"), sel!(quitLobby:), "q"));
     item.setMenu(Some(&menu));
-    ITEM.with(|i| *i.borrow_mut() = Some(Item { _item: item, _target: target }));
+    ITEM.with(|i| *i.borrow_mut() = Some(Item { item, target, menu, stop: None }));
+    refresh_indicator(mtm);
     if let Err(e) = set_boss_key(START_KEY.get().copied().flatten()) {
         crate::log!("lobby: global shortcut unavailable: {e:#}");
     }
@@ -432,6 +564,12 @@ pub(crate) struct ViewerSocket {
     path: PathBuf,
 }
 
+impl AsRawFd for ViewerSocket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.socket.as_raw_fd()
+    }
+}
+
 impl ViewerSocket {
     pub(crate) fn open(profile: u64) -> std::io::Result<Self> {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos();
@@ -576,6 +714,21 @@ pub(super) fn set_group_minimized(minimize: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosting_generation_restores_previous_and_ignores_stale_clear() {
+        let make = || Indicator { name: "peer".into(), gone: Arc::new(AtomicBool::new(false)), disconnect: Arc::new(|| {}), notified: false };
+        let mut states = BTreeMap::from([(7, make()), (9, make()), (8, make())]);
+        let current = |s: &BTreeMap<u64, Indicator>| current_indicator(s).map(|(id, _)| id);
+        assert_eq!(current(&states), Some(9));
+        states.remove(&8);
+        assert_eq!(current(&states), Some(9));
+        states[&9].gone.store(true, Ordering::Release);
+        assert_eq!(current(&states), Some(7));
+        states.remove(&9);
+        states.remove(&7);
+        assert_eq!(current(&states), None);
+    }
 
     #[test]
     fn viewer_paths_budget_the_full_socket_name_in_bytes() {

@@ -120,7 +120,7 @@ pub const CAN_DETACHED_DISPLAY: u8 = 8;
 pub const CAN_PRIVATE_POPOUT: u8 = 16;
 /// This viewer understands the host-to-viewer RelativeMouse hint (tag 35).
 pub const CAN_RELATIVE_MOUSE: u8 = 32;
-/// Interactive Windows viewer supports LockKeysReady / LockKeys (tags 46/47).
+/// Interactive desktop viewer supports LockKeysReady / LockKeys (tags 46/47).
 pub const CAN_LOCK_KEYS: u8 = 64;
 /// Viewer accepts a snapshot and acknowledgements for its own temporary displays.
 pub const CAN_VDISPLAY_MEMORY: u8 = 128;
@@ -190,6 +190,119 @@ impl CursorImage {
             && self.disp_h <= 2048
             && (self.color.is_empty() || self.color.len() == w * h * 4)
             && self.mask.len() == Self::stride(self.width) * self.mask_rows()
+    }
+
+    /// Converts this color or monochrome cursor into top-down premultiplied
+    /// 32-bit BGRA pixels (for Windows D3D11 and macOS CoreGraphics).
+    pub fn to_premul_bgra(&self) -> Vec<u8> {
+        self.to_premul_pixels(false)
+    }
+
+    /// Converts this color or monochrome cursor into top-down premultiplied
+    /// 32-bit RGBA pixels (for Linux WGPU and mobile viewers).
+    pub fn to_premul_rgba(&self) -> Vec<u8> {
+        self.to_premul_pixels(true)
+    }
+
+    fn to_premul_pixels(&self, rgba: bool) -> Vec<u8> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        let stride = Self::stride(self.width);
+        let mask_bit = |row: usize, x: usize| -> bool {
+            self.mask
+                .get(row * stride + (x >> 3))
+                .is_some_and(|b| (b & (0x80 >> (x & 7))) != 0)
+        };
+        let pack = |r: u8, g: u8, b: u8, a: u8| -> [u8; 4] {
+            if rgba { [r, g, b, a] } else { [b, g, r, a] }
+        };
+
+        let mut out = vec![0u8; w * h * 4];
+        // Pixels Windows draws by inverting the screen (AND bit 1, XOR value non-zero).
+        // Overlay/compositor cursors cannot invert what is under them, so draw light
+        // strokes with a subtle 1px dark halo so they stay visible on any background.
+        let mut invert_pts = vec![false; w * h];
+        let invert_px = pack(245, 245, 248, 245);
+        let halo_px = pack(14, 14, 18, 185);
+
+        if self.is_color() && self.color.len() == w * h * 4 {
+            let has_alpha = self.color.chunks_exact(4).any(|px| px[3] != 0);
+            let straight = has_alpha
+                && self
+                    .color
+                    .chunks_exact(4)
+                    .any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    let [b, g, r, a] = [
+                        self.color[i],
+                        self.color[i + 1],
+                        self.color[i + 2],
+                        self.color[i + 3],
+                    ];
+                    if !has_alpha {
+                        if !mask_bit(y, x) {
+                            out[i..i + 4].copy_from_slice(&pack(r, g, b, 255));
+                        } else if (r, g, b) != (0, 0, 0) {
+                            // No alpha channel: the colour bitmap is the XOR mask, so AND 1 with
+                            // a non-zero colour inverts (e.g. Windows IDC_IBEAM scaled to 32 bpp).
+                            invert_pts[y * w + x] = true;
+                            out[i..i + 4].copy_from_slice(&invert_px);
+                        }
+                    } else if straight {
+                        let a16 = a as u16;
+                        out[i..i + 4].copy_from_slice(&pack(
+                            ((r as u16 * a16 + 127) / 255) as u8,
+                            ((g as u16 * a16 + 127) / 255) as u8,
+                            ((b as u16 * a16 + 127) / 255) as u8,
+                            a,
+                        ));
+                    } else {
+                        out[i..i + 4].copy_from_slice(&pack(r, g, b, a));
+                    }
+                }
+            }
+        } else if !self.is_color() {
+            for y in 0..h {
+                for x in 0..w {
+                    let and_b = mask_bit(y, x);
+                    let xor_b = mask_bit(h + y, x);
+                    let i = (y * w + x) * 4;
+                    let px = match (and_b, xor_b) {
+                        (false, false) => pack(0, 0, 0, 255),
+                        (false, true) => pack(255, 255, 255, 255),
+                        (true, false) => [0, 0, 0, 0],
+                        (true, true) => {
+                            invert_pts[y * w + x] = true;
+                            invert_px
+                        }
+                    };
+                    out[i..i + 4].copy_from_slice(&px);
+                }
+            }
+        }
+
+        if invert_pts.iter().any(|&v| v) {
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = y * w + x;
+                    if out[idx * 4 + 3] != 0 {
+                        continue;
+                    }
+                    let touches_invert = (x > 0 && invert_pts[idx - 1])
+                        || (x + 1 < w && invert_pts[idx + 1])
+                        || (y > 0 && invert_pts[idx - w])
+                        || (y + 1 < h && invert_pts[idx + w]);
+                    if touches_invert {
+                        out[idx * 4..idx * 4 + 4].copy_from_slice(&halo_px);
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -541,6 +654,21 @@ impl VdisplayHello {
 /// Windows per-monitor scale steps, ordered by DisplayConfigDpiGet relative index.
 pub const DPI_SCALE_STEPS: &[u16] = &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
 
+const MONITOR_FLAG_PRIVACY_AUTO: u8 = 1 << 0;
+const MONITOR_FLAG_DPI_TWO_STEP: u8 = 1 << 1;
+
+/// Valid scale steps for `m`, or empty when scaling is unavailable.
+pub fn dpi_steps_for(m: &MonitorDesc) -> &'static [u16] {
+    if m.dpi_percent == 0 || m.dpi_min_percent == 0 || m.dpi_max_percent < m.dpi_min_percent {
+        return &[];
+    }
+    if m.dpi_two_step {
+        return &[100, 200];
+    }
+    let steps = DPI_SCALE_STEPS;
+    &steps[steps.partition_point(|&d| d < m.dpi_min_percent)..steps.partition_point(|&d| d <= m.dpi_max_percent)]
+}
+
 /// One of the host's displays, as placed on its virtual desktop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MonitorDesc {
@@ -563,10 +691,12 @@ pub struct MonitorDesc {
     pub kind: u8,
     /// 1-based virtual display slot (`虚拟屏 1`, ...); 0 for physical displays.
     pub slot: u8,
-    /// Effective Windows scale and range; zero means unavailable.
+    /// Effective display scale and range; zero means unavailable.
     pub dpi_percent: u16,
     pub dpi_min_percent: u16,
     pub dpi_max_percent: u16,
+    /// True when only 100% (1x) and 200% (2x) scale steps are supported (macOS virtual displays).
+    pub dpi_two_step: bool,
     /// True when closing this display is forbidden (sole active display under physical privacy).
     pub protected: bool,
     /// True for the auto-created privacy display (slot 0), which does not count toward the normal limit.
@@ -588,6 +718,12 @@ pub struct WindowDesc {
     pub rw: u16,
     pub rh: u16,
 }
+
+/// Pinch-to-zoom gesture phase carried by `Msg::Magnify`.
+pub const MAGNIFY_BEGAN: u8 = 0;
+pub const MAGNIFY_CHANGED: u8 = 1;
+pub const MAGNIFY_ENDED: u8 = 2;
+pub const MAGNIFY_CANCELLED: u8 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
@@ -617,12 +753,14 @@ pub enum Msg {
     ImeProbe { seq: u32, x: u16, y: u16 },
     /// Wheel delta in WHEEL_DELTA units (120 per notch).
     Wheel { delta: i16, horizontal: bool },
+    /// Trackpad pinch-to-zoom gesture: `phase` (`MAGNIFY_*`), `delta` in 1/10000 magnification units.
+    Magnify { phase: u8, delta: i16 },
     /// Set-1 scan code; 0xE0xx for extended keys.
     Key { scan: u16, down: bool },
     /// Host -> capable viewer, after accepting interactive input on this connection.
-    LockKeysReady,
-    /// Viewer -> host: desired toggles (Caps=1, Num=2, Scroll=4), not key presses.
-    LockKeys { mask: u8 },
+    LockKeysReady { supported: u8 },
+    /// Viewer -> host: known toggles and their values (Caps=1, Num=2, Scroll=4).
+    LockKeys { valid: u8, mask: u8 },
     /// Viewer -> host: direct UTF-8 text input (Chinese/voice IME), injected via KEYEVENTF_UNICODE.
     TextInput { text: String },
     /// Viewer -> host: stylus/pen input (`phase`: 0 hover, 1 down, 2 move, 3 up, 4 cancel).
@@ -635,14 +773,6 @@ pub enum Msg {
     ReleaseAll,
     /// Viewer requests one reliable recovery frame for this epoch.
     NeedKey { epoch: u32 },
-    /// Viewer decoded the requested frame and can accept dependent frames.
-    KeyReady { epoch: u32, frame: u32 },
-    /// Viewer -> host: client switched or nominated QUIC `path_id` for this `epoch`; host applies
-    /// local Available/Backup priority on that connection, clears Layer 3 observation window /
-    /// old-epoch debt, and replies with `PathEpochAck { epoch, ok }`.
-    PathEpoch { epoch: u32, path_id: u32 },
-    /// Host -> viewer: confirms `PathEpoch { epoch, path_id }` was applied on the host.
-    PathEpochAck { epoch: u32, ok: bool },
     Ping { t_us: u64 },
     Pong { t_us: u64 },
     /// Host -> viewer, sent before the first frame and whenever the stream changes.
@@ -1078,15 +1208,13 @@ impl Msg {
             Msg::MouseMove { .. } => 2,
             Msg::MouseButton { .. } => 3,
             Msg::Wheel { .. } => 4,
+            Msg::Magnify { .. } => 49,
             Msg::Key { .. } => 5,
-            Msg::LockKeysReady => 46,
+            Msg::LockKeysReady { .. } => 46,
             Msg::LockKeys { .. } => 47,
             Msg::TouchFrame(_) => 48,
             Msg::ReleaseAll => 6,
             Msg::NeedKey { .. } => 7,
-            Msg::KeyReady { .. } => 103,
-            Msg::PathEpoch { .. } => 104,
-            Msg::PathEpochAck { .. } => 105,
             Msg::Ping { .. } => 8,
             Msg::Pong { .. } => 9,
             Msg::Info { .. } => 10,
@@ -1169,7 +1297,7 @@ impl Msg {
         let reserve = match self {
             Msg::MouseMove { .. } | Msg::MouseDelta { .. } | Msg::InputTick { .. } | Msg::ImeTapUp { .. } => 9,
             Msg::ImeTarget { .. } | Msg::ImeProbe { .. } => 13,
-            Msg::Key { .. } | Msg::Wheel { .. } => 8,
+            Msg::Key { .. } | Msg::Wheel { .. } | Msg::Magnify { .. } => 8,
             Msg::MouseButton { .. } => 7,
             Msg::Pen { .. } => 15,
             Msg::GamepadState(_) => 20,
@@ -1196,8 +1324,9 @@ impl Msg {
                 });
             }
             Msg::Quality(q) => q.write(&mut w),
-            Msg::Waiting | Msg::LockKeysReady => {}
-            Msg::LockKeys { mask } => { w.u8(*mask); }
+            Msg::Waiting => {}
+            Msg::LockKeysReady { supported } => { w.u8(*supported); }
+            Msg::LockKeys { valid, mask } => { w.u8(*valid).u8(*mask); }
             Msg::Paused { on } => {
                 w.u8(*on as u8);
             }
@@ -1218,6 +1347,9 @@ impl Msg {
             }
             Msg::Wheel { delta, horizontal } => {
                 w.u16(*delta as u16).u8(*horizontal as u8);
+            }
+            Msg::Magnify { phase, delta } => {
+                w.u8(*phase).u16(*delta as u16);
             }
             Msg::Key { scan, down } => {
                 w.u16(*scan).u8(*down as u8);
@@ -1253,9 +1385,6 @@ impl Msg {
                 w.u8(*active as u8);
             }
             Msg::NeedKey { epoch } => { w.u32(*epoch); }
-            Msg::KeyReady { epoch, frame } => { w.u32(*epoch).u32(*frame); }
-            Msg::PathEpoch { epoch, path_id } => { w.u32(*epoch).u32(*path_id); }
-            Msg::PathEpochAck { epoch, ok } => { w.u32(*epoch).u8(*ok as u8); }
             Msg::ReleaseAll
             | Msg::SendSas
             | Msg::CursorHidden
@@ -1358,7 +1487,8 @@ impl Msg {
                         .u16(m.dpi_min_percent)
                         .u16(m.dpi_max_percent)
                         .u8(m.protected as u8)
-                        .u8(m.is_privacy_auto as u8);
+                        .u8((if m.is_privacy_auto { MONITOR_FLAG_PRIVACY_AUTO } else { 0 })
+                            | (if m.dpi_two_step { MONITOR_FLAG_DPI_TWO_STEP } else { 0 }));
                 }
             }
             Msg::SelectMonitor { index } | Msg::Hint { what: index } => {
@@ -1510,6 +1640,11 @@ impl Msg {
             2 => Msg::MouseMove { x: r.u16()?, y: r.u16()? },
             3 => Msg::MouseButton { button: r.u8()?, down: r.u8()? != 0 },
             4 => Msg::Wheel { delta: r.u16()? as i16, horizontal: r.u8()? != 0 },
+            49 => {
+                let (phase, delta) = (r.u8()?, r.u16()? as i16);
+                if phase > MAGNIFY_CANCELLED { bail!("invalid magnify phase"); }
+                Msg::Magnify { phase, delta }
+            }
             5 => Msg::Key { scan: r.u16()?, down: r.u8()? != 0 },
             48 => {
                 let n = usize::from(r.u8()?);
@@ -1524,19 +1659,21 @@ impl Msg {
                 }
                 Msg::TouchFrame(TouchFrame::new(contacts)?)
             }
-            46 => Msg::LockKeysReady,
-            47 => Msg::LockKeys { mask: r.u8()? },
+            46 => {
+                let supported = r.u8()?;
+                if supported & !7 != 0 || !r.0.is_empty() { bail!("invalid lock-key capability"); }
+                Msg::LockKeysReady { supported }
+            }
+            47 => {
+                let (valid, mask) = (r.u8()?, r.u8()?);
+                if valid & !7 != 0 || mask & !valid != 0 || !r.0.is_empty() { bail!("invalid lock-key state"); }
+                Msg::LockKeys { valid, mask }
+            }
             6 => Msg::ReleaseAll,
-            7 | 103 | 104 | 105 => {
+            7 => {
                 let epoch = r.u32()?;
-                let msg = match tag {
-                    7 => Msg::NeedKey { epoch },
-                    103 => Msg::KeyReady { epoch, frame: r.u32()? },
-                    104 => Msg::PathEpoch { epoch, path_id: r.u32()? },
-                    _ => Msg::PathEpochAck { epoch, ok: r.u8()? != 0 },
-                };
-                if !r.0.is_empty() { bail!("trailing key/path epoch bytes"); }
-                msg
+                if !r.0.is_empty() { bail!("trailing key epoch bytes"); }
+                Msg::NeedKey { epoch }
             }
             8 => Msg::Ping { t_us: r.u64()? },
             9 => Msg::Pong { t_us: r.u64()? },
@@ -1644,9 +1781,11 @@ impl Msg {
                     let (primary, rotation, name) = (r.u8()? != 0, r.u16()?, r.str()?);
                     let (id, hz, is_virtual, kind, slot) = (r.str()?, r.u16()?, r.u8()? != 0, r.u8()?, r.u8()?);
                     let (dpi_percent, dpi_min_percent, dpi_max_percent) = (r.u16()?, r.u16()?, r.u16()?);
-                    let (protected, is_privacy_auto) = (r.u8()? != 0, r.u8()? != 0);
+                    let (protected, flags) = (r.u8()? != 0, r.u8()?);
+                    let is_privacy_auto = flags & MONITOR_FLAG_PRIVACY_AUTO != 0;
+                    let dpi_two_step = flags & MONITOR_FLAG_DPI_TWO_STEP != 0;
                     list.push(MonitorDesc { name, id, x, y, width, height, primary, rotation, hz, is_virtual, kind, slot,
-                        dpi_percent, dpi_min_percent, dpi_max_percent, protected, is_privacy_auto });
+                        dpi_percent, dpi_min_percent, dpi_max_percent, dpi_two_step, protected, is_privacy_auto });
                 }
                 Msg::Monitors { list, current }
             }
@@ -1839,14 +1978,34 @@ mod tests {
     }
 
     #[test]
+    fn lock_keys_validate_wire_masks_and_exact_lengths() {
+        for supported in 0u8..=7 {
+            let msg = Msg::LockKeysReady { supported };
+            assert_eq!(&msg.encode()[4..], &[46, supported]);
+            assert_eq!(Msg::decode(&[46, supported]).unwrap(), msg);
+            for mask in 0..=7 {
+                let body = [47, supported, mask];
+                if mask & !supported == 0 {
+                    let msg = Msg::LockKeys { valid: supported, mask };
+                    assert_eq!(&msg.encode()[4..], &body);
+                    assert_eq!(Msg::decode(&body).unwrap(), msg);
+                } else {
+                    assert!(Msg::decode(&body).is_err());
+                }
+            }
+        }
+        for body in [&[46][..], &[46, 8], &[46, 7, 0], &[47, 1], &[47, 8, 0], &[47, 7, 8], &[47, 7, 0, 0]] {
+            assert!(Msg::decode(body).is_err(), "{body:?}");
+        }
+        assert_eq!(&Msg::Key { scan: 0xE01D, down: true }.encode()[4..], &[5, 0xE0, 0x1D, 1]);
+    }
+
+    #[test]
     fn key_recovery_wire_contract() {
         let epoch = 0x0102_0304;
         let frame = 0x90ab_cdef;
         for (msg, wire) in [
             (Msg::NeedKey { epoch }, vec![0, 0, 0, 5, 7, 1, 2, 3, 4]),
-            (Msg::KeyReady { epoch, frame }, vec![0, 0, 0, 9, 103, 1, 2, 3, 4, 0x90, 0xab, 0xcd, 0xef]),
-            (Msg::PathEpoch { epoch, path_id: frame }, vec![0, 0, 0, 9, 104, 1, 2, 3, 4, 0x90, 0xab, 0xcd, 0xef]),
-            (Msg::PathEpochAck { epoch, ok: true }, vec![0, 0, 0, 6, 105, 1, 2, 3, 4, 1]),
         ] {
             assert_eq!(msg.encode(), wire);
             let body = &wire[4..];
@@ -1987,13 +2146,15 @@ mod tests {
             Msg::MouseMove { x: 1, y: 65535 },
             Msg::MouseButton { button: 2, down: true },
             Msg::Wheel { delta: -120, horizontal: false },
+            Msg::Magnify { phase: MAGNIFY_BEGAN, delta: 0 },
+            Msg::Magnify { phase: MAGNIFY_CHANGED, delta: -250 },
+            Msg::Magnify { phase: MAGNIFY_ENDED, delta: 0 },
             Msg::Key { scan: 0xE01D, down: false },
-            Msg::LockKeysReady,
-            Msg::LockKeys { mask: 0 },
-            Msg::LockKeys { mask: 7 },
+            Msg::LockKeysReady { supported: 1 },
+            Msg::LockKeys { valid: 2, mask: 0 },
+            Msg::LockKeys { valid: 7, mask: 7 },
             Msg::ReleaseAll,
             Msg::NeedKey { epoch: 9 },
-            Msg::KeyReady { epoch: 9, frame: 17 },
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
             Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false, ..Default::default() } },
@@ -2034,9 +2195,9 @@ mod tests {
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
                 list: vec![
-                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 225, protected: false, is_privacy_auto: false },
-                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 500, protected: false, is_privacy_auto: false },
-                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1, protected: true, is_privacy_auto: false, ..Default::default() },
+                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 225, dpi_two_step: false, protected: false, is_privacy_auto: false },
+                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 500, dpi_two_step: false, protected: false, is_privacy_auto: false },
+                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1, dpi_percent: 200, dpi_min_percent: 100, dpi_max_percent: 200, dpi_two_step: true, protected: true, is_privacy_auto: true },
                 ],
                 current: 1,
             },
@@ -2194,6 +2355,42 @@ mod tests {
     }
 
     #[test]
+    fn dpi_steps_for_handles_ranges_two_step_and_unavailable() {
+        let mut m = MonitorDesc {
+            dpi_percent: 150,
+            dpi_min_percent: 100,
+            dpi_max_percent: 250,
+            ..Default::default()
+        };
+        assert_eq!(dpi_steps_for(&m), &[100, 125, 150, 175, 200, 225, 250]);
+
+        // Two-step macOS virtual display exposes only 100% and 200%, never intermediate steps.
+        m.dpi_min_percent = 100;
+        m.dpi_max_percent = 200;
+        m.dpi_two_step = true;
+        assert_eq!(dpi_steps_for(&m), &[100, 200]);
+
+        // Zero current DPI disables scaling even if dpi_two_step is set.
+        m.dpi_percent = 0;
+        assert!(dpi_steps_for(&m).is_empty());
+
+        // Read-only session (zero range) disables scaling even if dpi_two_step is set.
+        m.dpi_percent = 200;
+        m.dpi_min_percent = 0;
+        m.dpi_max_percent = 0;
+        assert!(dpi_steps_for(&m).is_empty());
+
+        // Unavailable or inverted ranges return empty.
+        m.dpi_two_step = false;
+        m.dpi_percent = 100;
+        m.dpi_min_percent = 0;
+        assert!(dpi_steps_for(&m).is_empty());
+        m.dpi_min_percent = 200;
+        m.dpi_max_percent = 100;
+        assert!(dpi_steps_for(&m).is_empty());
+    }
+
+    #[test]
     fn detached_display_is_one_bit_in_the_existing_info_flags() {
         for can444 in [false, true] {
             for yuv444 in [false, true] {
@@ -2323,5 +2520,70 @@ mod tests {
         v.push(9);
         assert_eq!(FrameHeader::parse(&v), Some((h, &[9u8][..])));
         assert!(FrameHeader::parse(&v[..4]).is_none());
+    }
+
+    #[test]
+    fn cursor_to_premul_preserves_32bpp_xor_invert_ibeam_in_bgra_and_rgba() {
+        // Simulates Windows 32bpp IDC_IBEAM: all alpha == 0, AND == 1 everywhere,
+        // non-zero RGB strokes at x=2 (BGRA=[255,255,255,0]), plus an opaque red pixel at x=0 (AND=0).
+        let mut color = vec![0u8; 16 * 4];
+        color[0..4].copy_from_slice(&[0, 0, 255, 0]); // x0: red in BGRA
+        color[8..12].copy_from_slice(&[255, 255, 255, 0]); // x2: XOR invert stroke
+        let img = CursorImage {
+            width: 16,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            disp_w: 16,
+            disp_h: 1,
+            color,
+            mask: 0b0111_1111_1111_1111u16.to_be_bytes().to_vec(),
+        };
+        let bgra = img.to_premul_bgra();
+        assert_eq!(&bgra[0..4], &[0, 0, 255, 255]); // opaque red in BGRA
+        assert_eq!(&bgra[4..8], &[18, 14, 14, 185]); // dark halo in BGRA
+        assert_eq!(&bgra[8..12], &[248, 245, 245, 245]); // visible invert stroke in BGRA
+        assert_eq!(&bgra[12..16], &[18, 14, 14, 185]); // dark halo in BGRA
+        assert_eq!(&bgra[16..20], &[0, 0, 0, 0]); // transparent away from stroke
+
+        let rgba = img.to_premul_rgba();
+        assert_eq!(&rgba[0..4], &[255, 0, 0, 255]); // opaque red in RGBA
+        assert_eq!(&rgba[4..8], &[14, 14, 18, 185]); // dark halo in RGBA
+        assert_eq!(&rgba[8..12], &[245, 245, 248, 245]); // visible invert stroke in RGBA
+        assert_eq!(&rgba[12..16], &[14, 14, 18, 185]);
+        assert_eq!(&rgba[16..20], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn cursor_to_premul_handles_straight_and_premultiplied_alpha() {
+        let mut straight_color = vec![0u8; 16 * 4];
+        straight_color[0..4].copy_from_slice(&[200, 100, 50, 128]); // b > a => straight alpha
+        let straight_img = CursorImage {
+            width: 16,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            disp_w: 16,
+            disp_h: 1,
+            color: straight_color,
+            mask: 0xFFFFu16.to_be_bytes().to_vec(),
+        };
+        assert_eq!(&straight_img.to_premul_bgra()[0..4], &[100, 50, 25, 128]);
+        assert_eq!(&straight_img.to_premul_rgba()[0..4], &[25, 50, 100, 128]);
+
+        let mut premul_color = vec![0u8; 16 * 4];
+        premul_color[0..4].copy_from_slice(&[100, 50, 25, 128]); // all <= a => already premul
+        let premul_img = CursorImage {
+            width: 16,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            disp_w: 16,
+            disp_h: 1,
+            color: premul_color,
+            mask: 0xFFFFu16.to_be_bytes().to_vec(),
+        };
+        assert_eq!(&premul_img.to_premul_bgra()[0..4], &[100, 50, 25, 128]);
+        assert_eq!(&premul_img.to_premul_rgba()[0..4], &[25, 50, 100, 128]);
     }
 }

@@ -17,7 +17,8 @@ pub(super) fn chrome_menu_motion(ui: &egui::Ui) {
     ctx.data_mut(|d| d.insert_temp(key, pass));
     let Some(st) = egui::AreaState::load(ctx, layer.id) else { return };
     let frame = if st.size.is_some() { st.rect() } else { ui.max_rect().expand(6.0) };
-    ctx.layer_painter(layer).add(chrome_top_light(frame, 16.0, pal().btn_rim));
+    let menu_rad = if cfg!(target_os = "macos") { 10.0 } else { 16.0 };
+    ctx.layer_painter(layer).add(chrome_top_light(frame, menu_rad, pal().btn_rim));
     let t = st.last_became_visible_at.map_or(1.0, |t0| ((ctx.input(|i| i.time) - t0) / 0.38) as f32);
     let p = chrome_spring_soft(t.clamp(0.0, 1.0));
     // Under every foreground layer, so under the menu.
@@ -27,7 +28,7 @@ pub(super) fn chrome_menu_motion(ui: &egui::Ui) {
     } else {
         (frame.shrink(8.0).translate(vec2(0.0, 18.0)), rgba(0x000000, 0.6))
     };
-    ctx.layer_painter(shade).add(chrome_shadow(rect, 16.0, 92.0, color.gamma_multiply(p.clamp(0.0, 1.0))));
+    ctx.layer_painter(shade).add(chrome_shadow(rect, menu_rad, 92.0, color.gamma_multiply(p.clamp(0.0, 1.0))));
     if t >= 1.0 {
         ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
         ctx.set_transform_layer(shade, egui::emath::TSTransform::IDENTITY);
@@ -294,15 +295,21 @@ pub(super) fn chrome_nav_ind(ui: &egui::Ui, slot: egui::layers::ShapeIdx, on: Op
     }
     let c = pal();
     let rad: f32 = if h <= 32.0 { 9.0 } else { 10.0 };
-    let shadow = chrome_shadow(rect.shrink(4.0).translate(vec2(0.0, 4.0)), (rad - 4.0).max(2.0), 28.0, chrome_nav_shadow());
     let fill = egui::Shape::rect_filled(rect, rad, c.nav_ind);
-    let mut shapes = vec![shadow, fill, chrome_top_light(rect, rad, c.btn_rim)];
-    if c.tinted {
-        let bar_h = if h <= 32.0 { 14.0 } else { 18.0 };
-        let bar = Rect::from_center_size(pos2(rect.left() + 4.5, rect.center().y), vec2(3.0, bar_h));
-        shapes.push(chrome_shadow(bar, 1.5, 8.0, c.accent_glow));
-        shapes.push(egui::Shape::rect_filled(bar, 1.5, c.accent));
-    }
+    #[cfg(target_os = "macos")]
+    let shapes = vec![fill, chrome_top_light(rect, rad, c.btn_rim)];
+    #[cfg(not(target_os = "macos"))]
+    let shapes = {
+        let shadow = chrome_shadow(rect.shrink(4.0).translate(vec2(0.0, 4.0)), (rad - 4.0).max(2.0), 28.0, chrome_nav_shadow());
+        let mut shapes = vec![shadow, fill, chrome_top_light(rect, rad, c.btn_rim)];
+        if c.tinted {
+            let bar_h = if h <= 32.0 { 14.0 } else { 18.0 };
+            let bar = Rect::from_center_size(pos2(rect.left() + 4.5, rect.center().y), vec2(3.0, bar_h));
+            shapes.push(chrome_shadow(bar, 1.5, 8.0, c.accent_glow));
+            shapes.push(egui::Shape::rect_filled(bar, 1.5, c.accent));
+        }
+        shapes
+    };
     ui.painter().set(slot, egui::Shape::Vec(shapes));
 }
 
@@ -370,12 +377,17 @@ pub(super) fn chrome_scrollbar(ui: &mut egui::Ui, out: &egui::scroll_area::Scrol
     if let Some(y) = set
         && let Some(mut st) = egui::scroll_area::State::load(&ctx, out.id)
     {
-        st.offset.y = y.clamp(0.0, max);
-        st.store(&ctx, out.id);
-        ctx.request_repaint();
+        let next_y = y.clamp(0.0, max);
+        if (next_y - st.offset.y).abs() > f32::EPSILON {
+            st.offset.y = next_y;
+            st.store(&ctx, out.id);
+            ctx.request_repaint();
+        }
     }
     let idle = bar.kicked.is_some_and(|k| now - k > 1.5) && bar.drag.is_none();
-    if let Some(k) = bar.kicked.filter(|_| !idle) {
+    if bar.drag.is_none()
+        && let Some(k) = bar.kicked.filter(|_| !idle)
+    {
         ctx.request_repaint_after(Duration::from_secs_f64((1.5 - (now - k)).max(0.0) + 0.01));
     }
     ctx.data_mut(|d| d.insert_temp(id, bar));
@@ -568,19 +580,19 @@ pub(super) fn chrome_app_icon(p: &egui::Painter, at: Pos2) {
 /// host makes it drag the window and hands it the buttons' pointer state.
 pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
     let bar = ui.max_rect();
-    // macOS: the window's own traffic lights are on the left; the bar moves
-    // the window, a double click zooms it.
+    // macOS: the window's own traffic lights sit in the left safe zone;
+    // the rest of the bar drags the window and follows AppleActionOnDoubleClick.
     #[cfg(target_os = "macos")]
     {
-        let r = ui.interact(bar, Id::new("chrome-drag"), Sense::click_and_drag());
+        let drag_rect = Rect::from_min_max(pos2((bar.left() + 84.0).min(bar.right()), bar.top()), bar.max);
+        let r = ui.interact(drag_rect, Id::new("chrome-drag"), Sense::click_and_drag());
         if r.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         if r.double_clicked() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!host::maximized()));
+            mac_titlebar_double_click(ui.ctx());
         }
         let p = ui.painter();
-        chrome_app_icon(p, pos2(bar.left() + 84.0, bar.center().y - 8.0));
         p.text(
             pos2(bar.left() + 109.0, bar.center().y),
             Align2::LEFT_CENTER,
@@ -678,6 +690,23 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
 }
 
 
+#[cfg(target_os = "macos")]
+fn mac_titlebar_double_click(ctx: &egui::Context) {
+    let action = objc2::rc::autoreleasepool(|_| {
+        objc2_foundation::NSUserDefaults::standardUserDefaults()
+            .stringForKey(&objc2_foundation::NSString::from_str("AppleActionOnDoubleClick"))
+            .map(|s| s.to_string())
+    });
+    match action.as_deref() {
+        Some(s) if s.eq_ignore_ascii_case("Minimize") => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        Some(s) if s.eq_ignore_ascii_case("None") => {}
+        _ => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!host::maximized()));
+        }
+    }
+}
 /// Inline 30px create/rename input row inside the sidebar groups section.
 /// Returns `(committed, cancelled)`.
 fn sidebar_group_inline_input(ui: &mut egui::Ui, id: Id, text: &mut String, hint: &str) -> (bool, bool) {
@@ -719,6 +748,10 @@ fn sidebar_group_inline_input(ui: &mut egui::Ui, id: Id, text: &mut String, hint
 
 impl App {
     pub(super) fn left(&mut self, ui: &mut egui::Ui, snap: &Snap) {
+        #[cfg(target_os = "macos")]
+        if host::take_open_settings() {
+            self.set_page(Page::Settings);
+        }
         ui.spacing_mut().item_spacing.y = 0.0;
         let ctx = ui.ctx().clone();
         // This computer (`.me`): a click goes to its name in Settings.
@@ -734,18 +767,28 @@ impl App {
             let c = pal();
             let av = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), Vec2::splat(40.0));
             let (av_bg, av_edge, av_fg) = if c.tinted { (c.av_tint, c.av_ring, c.av_fg) } else { (c.av, c.stroke, c.text) };
-            p.rect(av, 10.0, av_bg, Stroke::new(1.0, av_edge), StrokeKind::Inside);
+            let av_r = if cfg!(target_os = "macos") { 13.0 } else { 10.0 };
+            p.rect(av, av_r, av_bg, Stroke::new(1.0, av_edge), StrokeKind::Inside);
             glyph(p, av.center(), self_form_icon(snap.form), 17.0, av_fg);
             let x = av.right() + 12.0;
             let name = if snap.name.is_empty() { "…" } else { &snap.name };
             let g = one_line(ui, name, bold(16.0), pal().text, rect.right() - x - 8.0);
             p.galley(pos2(x, rect.top() + 19.3 - g.size().y / 2.0), g, pal().text);
             let state = if snap.me.is_empty() {
-                tr("本机 · 正在启动", "This PC · Starting")
+                #[cfg(target_os = "macos")]
+                { tr("本机 · 正在启动", "This Mac · Starting") }
+                #[cfg(not(target_os = "macos"))]
+                { tr("本机 · 正在启动", "This PC · Starting") }
             } else if snap.host_only {
-                tr("本机 · 只被控", "This PC · Host Only")
+                #[cfg(target_os = "macos")]
+                { tr("本机 · 只被控", "This Mac · Host Only") }
+                #[cfg(not(target_os = "macos"))]
+                { tr("本机 · 只被控", "This PC · Host Only") }
             } else {
-                tr("本机", "This PC")
+                #[cfg(target_os = "macos")]
+                { tr("本机", "This Mac") }
+                #[cfg(not(target_os = "macos"))]
+                { tr("本机", "This PC") }
             };
             p.text(pos2(x, rect.top() + 38.0), Align2::LEFT_CENTER, state, font(12.0), pal().text2);
         });
@@ -816,7 +859,7 @@ impl App {
             foot_h += 10.0;
         }
 
-        ui.add_space(14.0);
+        ui.add_space(if cfg!(target_os = "macos") { 20.0 } else { 14.0 });
         let max_groups_h = (ui.available_height() - foot_h - 26.0).max(0.0);
         self.sidebar_groups(ui, snap, &mut active_rect, &mut active_clip, max_groups_h);
         chrome_nav_ind(ui, ind, active_rect, active_clip);
@@ -869,9 +912,11 @@ impl App {
                     })
                     .collect();
                 let r = chrome_side_card(ui, tr("虚拟屏", "Virtual Displays"), &lines, tr("管理虚拟屏", "Manage virtual displays"));
-                if r.on_hover_text(tr("本机当前开启了虚拟屏，点击管理", "Virtual displays are active on this PC — click to manage"))
-                    .clicked()
-                {
+                #[cfg(target_os = "macos")]
+                let vd_tip = tr("本机当前开启了虚拟屏，点击管理", "Virtual displays are active on this Mac — click to manage");
+                #[cfg(not(target_os = "macos"))]
+                let vd_tip = tr("本机当前开启了虚拟屏，点击管理", "Virtual displays are active on this PC — click to manage");
+                if r.on_hover_text(vd_tip).clicked() {
                     self.jump_settings(SettingsTarget::Vdisplay);
                 }
             }
@@ -927,7 +972,9 @@ impl App {
         }
 
         let right_edge = head_rect.right() - 5.0;
-        let chev_rect = has_groups.then(|| Rect::from_min_size(pos2(head_rect.left() + 12.0, head_rect.top()), vec2(24.0, 24.0)));
+        let chev_left = if cfg!(target_os = "macos") { 8.0 } else { 12.0 };
+        let chev_w = if cfg!(target_os = "macos") { 20.0 } else { 24.0 };
+        let chev_rect = has_groups.then(|| Rect::from_min_size(pos2(head_rect.left() + chev_left, head_rect.top()), vec2(chev_w, 24.0)));
         let add_rect = Rect::from_min_size(pos2(right_edge - 24.0, head_rect.top()), vec2(24.0, 24.0));
         let title_click_left = chev_rect.map_or(head_rect.left(), |r| r.right());
         let title_click_rect = Rect::from_min_max(pos2(title_click_left, head_rect.top()), pos2(add_rect.left() - 2.0, head_rect.bottom()));
@@ -945,9 +992,19 @@ impl App {
             p.rect_filled(head_rect, 7.0, pal().av_tint);
         }
 
-        let title_color = if has_groups && head_hot { pal().text2 } else { pal().text3 };
+        let title_color = if has_groups && head_hot {
+            pal().text2
+        } else if cfg!(target_os = "macos") && !theme::light() {
+            pal().text2.gamma_multiply(0.75)
+        } else {
+            pal().text3
+        };
         let title_g = p.layout_no_wrap(tr("分组", "Groups").to_string(), bold(11.5), title_color);
-        let title_x = head_rect.left() + if has_groups { 44.0 } else { 16.0 };
+        let title_x = head_rect.left() + if has_groups {
+            if cfg!(target_os = "macos") { 28.0 } else { 44.0 }
+        } else {
+            16.0
+        };
         let title_y = head_rect.center().y - title_g.size().y / 2.0;
         p.galley(pos2(title_x, title_y), title_g, title_color);
 
@@ -1117,7 +1174,7 @@ impl App {
 
                     let cnt_str = cnt.to_string();
                     let cnt_col = pal().text3.lerp_to_gamma(pal().text2, lit_t);
-                    let cnt_g = rp.layout_no_wrap(cnt_str, font(11.5), cnt_col);
+                    let cnt_g = rp.layout_no_wrap(cnt_str, font(11.0), cnt_col);
                     let cnt_x = paint_rect.right() - 12.0 - cnt_g.size().x;
                     rp.galley(pos2(cnt_x, paint_rect.center().y - cnt_g.size().y / 2.0), cnt_g, cnt_col);
 
@@ -1192,7 +1249,7 @@ impl App {
             lp.add(chrome_top_light(lift, 9.0, pal().btn_rim));
             let icon_col = if was_on && pal().tinted { pal().accent_text } else { pal().text };
             glyph(&lp, pos2(lift.left() + 24.0, lift.center().y), ic::FOLDER, 14.5, icon_col);
-            let cnt_g = lp.layout_no_wrap(cnt.to_string(), font(11.5), pal().text2);
+            let cnt_g = lp.layout_no_wrap(cnt.to_string(), font(11.0), pal().text2);
             let cnt_x = lift.right() - 12.0 - cnt_g.size().x;
             lp.galley(pos2(cnt_x, lift.center().y - cnt_g.size().y / 2.0), cnt_g, pal().text2);
             let max_lbl_w = (cnt_x - (lift.left() + 44.0) - 8.0).max(20.0);
@@ -1278,22 +1335,25 @@ impl App {
         let text = self.cards.busy.clone();
         dev_reveal(ui, Id::new("card-busy"), busy.is_some(), GAP, |ui| banner(ui, Tint::Blue, Lead::Spin, &text, |_| {}));
 
-        if let Some(n) = &snap.hosting {
-            self.cards.hosting = if is_en() {
-                format!("\"{n}\" is controlling this PC")
-            } else {
-                format!("「{n}」正在控制本机")
-            };
-        }
-        let text = self.cards.hosting.clone();
         let b = self.b.clone();
-        dev_reveal(ui, Id::new("card-hosting"), snap.hosting.is_some(), GAP, |ui| {
-            banner(ui, Tint::Red, Lead::Icon(self_form_icon(snap.form)), &text, |ui| {
-                if Btn::new(tr("断开", "Disconnect")).look(Look::Danger).show(ui).clicked() {
-                    b.act("disconnect");
-                }
-            })
-        });
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(n) = &snap.hosting {
+                self.cards.hosting = if is_en() {
+                    format!("\"{n}\" is controlling this PC")
+                } else {
+                    format!("「{n}」正在控制本机")
+                };
+            }
+            let text = self.cards.hosting.clone();
+            dev_reveal(ui, Id::new("card-hosting"), snap.hosting.is_some(), GAP, |ui| {
+                banner(ui, Tint::Red, Lead::Icon(self_form_icon(snap.form)), &text, |ui| {
+                    if Btn::new(tr("断开", "Disconnect")).look(Look::Danger).show(ui).clicked() {
+                        b.act("disconnect");
+                    }
+                })
+            });
+        }
 
         if let Some(n) = &snap.asking {
             self.cards.asking = n.clone();
@@ -1376,23 +1436,30 @@ impl App {
             let mut open_trans = false;
             let mut dismiss_trans = false;
             dev_reveal(ui, Id::new("card-trans"), show_trans_tip, GAP, |ui| {
-                banner(
-                    ui,
-                    Tint::Blue,
-                    Lead::Icon(ic::THEME),
+                #[cfg(target_os = "macos")]
+                let (tip, btn_label) = (
+                    tr(
+                        "关闭 macOS「减弱透明度」可体验毛玻璃界面",
+                        "Turn off macOS \"Reduce transparency\" for the translucent glass look",
+                    ),
+                    tr("前往设置", "Open Settings"),
+                );
+                #[cfg(not(target_os = "macos"))]
+                let (tip, btn_label) = (
                     tr(
                         "开启 Windows「透明效果」可体验毛玻璃界面",
                         "Turn on Windows \"Transparency effects\" for the translucent glass look",
                     ),
-                    |ui| {
-                        if Btn::new(tr("去开启", "Open Settings")).look(Look::Primary).show(ui).clicked() {
-                            open_trans = true;
-                        }
-                        if Btn::new(tr("不再提示", "Dismiss")).look(Look::Ghost).show(ui).clicked() {
-                            dismiss_trans = true;
-                        }
-                    },
-                )
+                    tr("去开启", "Open Settings"),
+                );
+                banner(ui, Tint::Blue, Lead::Icon(ic::THEME), tip, |ui| {
+                    if Btn::new(btn_label).look(Look::Primary).show(ui).clicked() {
+                        open_trans = true;
+                    }
+                    if Btn::new(tr("不再提示", "Dismiss")).look(Look::Ghost).show(ui).clicked() {
+                        dismiss_trans = true;
+                    }
+                })
             });
             if open_trans {
                 self.open_transparency_settings();
@@ -1477,15 +1544,38 @@ impl App {
     }
 
     pub(super) fn open_transparency_settings(&mut self) {
-        let res = crate::doctor::open_shell_target("ms-settings:easeofaccess-visualeffects")
-            .or_else(|_| crate::doctor::open_shell_target("ms-settings:personalization-colors"));
-        if let Err(e) = res {
-            let msg = if is_en() {
-                format!("Could not open Windows Settings: {e:#}")
-            } else {
-                format!("无法打开 Windows 设置：{e:#}")
-            };
-            self.toast(Tone::Err, msg);
+        #[cfg(target_os = "macos")]
+        {
+            let target = "x-apple.systempreferences:com.apple.Accessibility-Settings.extension";
+            match std::process::Command::new("/usr/bin/open").arg(target).spawn() {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                Err(e) => {
+                    let msg = if is_en() {
+                        format!("Could not open System Settings: {e}")
+                    } else {
+                        format!("无法打开系统设置：{e}")
+                    };
+                    self.toast(Tone::Err, msg);
+                }
+            }
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let res = crate::doctor::open_shell_target("ms-settings:easeofaccess-visualeffects")
+                .or_else(|_| crate::doctor::open_shell_target("ms-settings:personalization-colors"));
+            if let Err(e) = res {
+                let msg = if is_en() {
+                    format!("Could not open Windows Settings: {e:#}")
+                } else {
+                    format!("无法打开 Windows 设置：{e:#}")
+                };
+                self.toast(Tone::Err, msg);
+            }
         }
     }
 
@@ -1499,17 +1589,10 @@ impl App {
         }
         let now = Instant::now();
         let screen = ctx.content_rect();
-        // Repaint at full rate only while moving; a still toast wakes when its time is up.
-        let mut animating = false;
-        let mut next_due: Option<Duration> = None;
         let mut y = screen.top() + host::CAPTION_H + 8.0;
         let mut undone = Vec::new();
         for t in &mut self.toasts {
-            // Frames come at least once a second while shown; a longer gap was minimized.
-            let dt = now.saturating_duration_since(t.last_tick).as_secs_f32().min(1.0);
-            t.last_tick = now;
-            let age = t.born.elapsed().as_secs_f32();
-            animating |= age < TOAST_IN || t.closing.is_some();
+            let age = now.saturating_duration_since(t.born).as_secs_f32();
             // In: the transform eases over the whole .6 s; the opacity is
             // full by 45 % of it (`@keyframes island`).
             let p = chrome_spring_soft((age / TOAST_IN).min(1.0));
@@ -1518,7 +1601,7 @@ impl App {
             if let Some(c) = t.closing {
                 // Out: `opacity .25s`, `transform .3s var(--ease)`, cut off
                 // when the toast is taken away.
-                let s = c.elapsed().as_secs_f32();
+                let s = now.saturating_duration_since(c).as_secs_f32();
                 let k = chrome_ease_demo((s / 0.3).min(1.0));
                 (sx, sy, ty) = (sx * (1.0 - 0.15 * k), sy * (1.0 - 0.4 * k), ty - 10.0 * k);
                 alpha *= 1.0 - chrome_ease((s / 0.25).min(1.0));
@@ -1581,52 +1664,160 @@ impl App {
                     ));
                     ui.painter().set(bg, egui::Shape::Vec(vec![shadow, fill, chrome_top_light(island, rad, rim_col)]));
                 });
-            let hovered = r.response.contains_pointer();
-            if t.closing.is_none() {
-                // Frames come with pointer moves: the pointer on it at the last
-                // frame stayed until this one.
-                if !t.hovered {
-                    t.shown += dt;
-                }
-                t.hovered = hovered;
-                if undo {
-                    t.acted = true;
-                    if let Some(id) = t.undo.take() {
-                        undone.push(id);
-                    }
-                }
-                if close || undo || t.shown >= t.life {
-                    t.closing = Some(now);
-                    animating = true;
-                } else if !hovered {
-                    let rem = Duration::from_secs_f32(t.life - t.shown);
-                    next_due = Some(next_due.map_or(rem, |m| m.min(rem)));
-                }
+            if t.closing.is_none() && undo && let Some(id) = t.undo.take() {
+                undone.push(id);
             }
+            t.advance(now, r.response.contains_pointer(), close || undo);
             y += r.response.rect.height().max(40.0) + 8.0;
         }
         for id in undone {
             self.b.cancel_undoable(id);
         }
-        // Gone: a deletion without 撤回 is carried out now.
-        let mut gone = Vec::new();
-        self.toasts.retain_mut(|t| {
-            let done = t.closing.is_some_and(|c| c.elapsed().as_secs_f32() >= TOAST_OUT);
-            if done
-                && !t.acted
-                && let Some(id) = t.undo.take()
-            {
-                gone.push(id);
+        match finish_toast_frame(&mut self.toasts, now, |id| self.b.commit_undoable(id)) {
+            Some(Duration::ZERO) => ctx.request_repaint(),
+            Some(delay) => ctx.request_repaint_after(delay),
+            None => {}
+        }
+    }
+}
+
+impl Toast {
+    fn advance(&mut self, now: Instant, hovered: bool, dismiss: bool) {
+        if self.closing.is_some() {
+            return;
+        }
+        let dt = now.saturating_duration_since(self.last_tick);
+        // Count a requested idle sleep in full, allowing scheduler jitter. A much
+        // later frame can be a restore: preserve the user's remaining undo time.
+        if !self.hovered && dt <= self.expected_wait.saturating_add(Duration::from_secs(1)) {
+            self.remaining = self.remaining.saturating_sub(dt);
+        }
+        self.last_tick = now;
+        self.hovered = hovered;
+        if dismiss || self.remaining.is_zero() {
+            self.closing = Some(now);
+        }
+    }
+}
+
+fn finish_toast_frame(toasts: &mut Vec<Toast>, now: Instant, mut commit: impl FnMut(u64)) -> Option<Duration> {
+    let mut next: Option<Duration> = None;
+    toasts.retain_mut(|t| {
+        let delay = if let Some(c) = t.closing {
+            if now.saturating_duration_since(c) >= Duration::from_secs_f32(TOAST_OUT) {
+                if let Some(id) = t.undo.take() {
+                    commit(id);
+                }
+                // This frame still painted the departing toast; clear it on the next.
+                next = Some(Duration::ZERO);
+                return false;
             }
-            !done
-        });
-        for id in gone {
-            self.b.commit_undoable(id);
+            Duration::ZERO
+        } else if now.saturating_duration_since(t.born) < Duration::from_secs_f32(TOAST_IN) {
+            Duration::ZERO
+        } else if !t.hovered {
+            t.remaining
+        } else {
+            return true;
+        };
+        next = Some(next.map_or(delay, |d| d.min(delay)));
+        true
+    });
+    for t in toasts {
+        t.expected_wait = next.unwrap_or_default();
+    }
+    next
+}
+
+#[cfg(test)]
+mod toast_clock_tests {
+    use super::*;
+
+    fn frame(toasts: &mut Vec<Toast>, now: Instant, hovered: bool, commits: &mut Vec<u64>) -> Option<Duration> {
+        for t in &mut *toasts {
+            t.advance(now, hovered, false);
         }
-        if animating {
-            ctx.request_repaint();
-        } else if let Some(d) = next_due {
-            ctx.request_repaint_after(d);
-        }
+        finish_toast_frame(toasts, now, |id| commits.push(id))
+    }
+
+    #[test]
+    fn ordinary_idle_toast_closes_at_its_first_deadline() {
+        let start = Instant::now();
+        let (enter, life) = (Duration::from_secs_f32(TOAST_IN), Duration::from_secs_f32(TOAST_LIFE));
+        let mut ts = vec![Toast::new(1, Tone::Info, String::new(), None, start)];
+        let mut commits = Vec::new();
+        assert_eq!(frame(&mut ts, start, false, &mut commits), Some(Duration::ZERO));
+        assert_eq!(frame(&mut ts, start + enter, false, &mut commits), Some(life - enter));
+        let end = start + life;
+        assert_eq!(frame(&mut ts, end, false, &mut commits), Some(Duration::ZERO));
+        assert_eq!(ts[0].closing, Some(end));
+        frame(&mut ts, end + Duration::from_secs_f32(TOAST_OUT), false, &mut commits);
+        assert!(ts.is_empty() && commits.is_empty());
+    }
+
+    #[test]
+    fn idle_undo_commits_exactly_once_after_fading() {
+        let start = Instant::now();
+        let (enter, life) = (Duration::from_secs_f32(TOAST_IN), Duration::from_secs_f32(TOAST_UNDO_LIFE));
+        let mut ts = vec![Toast::new(1, Tone::Info, String::new(), Some(42), start)];
+        let mut commits = Vec::new();
+        assert_eq!(frame(&mut ts, start + enter, false, &mut commits), Some(life - enter));
+        // A slightly late timer is still a normal scheduled wake.
+        let due = start + life + Duration::from_millis(45);
+        frame(&mut ts, due, false, &mut commits);
+        assert_eq!(ts[0].closing, Some(due));
+        let faded = due + Duration::from_secs_f32(TOAST_OUT);
+        frame(&mut ts, faded - Duration::from_millis(1), false, &mut commits);
+        assert!(commits.is_empty());
+        frame(&mut ts, faded, false, &mut commits);
+        assert_eq!(frame(&mut ts, faded, false, &mut commits), None);
+        assert_eq!(commits, [42]);
+    }
+
+    #[test]
+    fn hover_pauses_then_schedules_only_the_remaining_time() {
+        let start = Instant::now();
+        let mut ts = vec![Toast::new(1, Tone::Info, String::new(), None, start)];
+        let mut commits = Vec::new();
+        let life = ts[0].remaining;
+        frame(&mut ts, start + Duration::from_millis(650), false, &mut commits);
+        let used = Duration::from_secs(2);
+        assert_eq!(frame(&mut ts, start + used, true, &mut commits), None);
+        let left = life - used;
+        let leave = start + Duration::from_secs(90);
+        assert_eq!(frame(&mut ts, leave, false, &mut commits), Some(left));
+        let end = leave + left;
+        frame(&mut ts, end, false, &mut commits);
+        assert_eq!(ts[0].closing, Some(end));
+    }
+
+    #[test]
+    fn missed_wake_during_suspend_preserves_the_undo_window() {
+        let start = Instant::now();
+        let mut ts = vec![Toast::new(1, Tone::Info, String::new(), Some(7), start)];
+        let mut commits = Vec::new();
+        let wake = frame(&mut ts, start + Duration::from_millis(650), false, &mut commits).unwrap();
+        let restored = start + Duration::from_secs(600);
+        assert_eq!(frame(&mut ts, restored, false, &mut commits), Some(wake));
+        assert!(ts[0].closing.is_none() && commits.is_empty());
+        frame(&mut ts, restored + wake, false, &mut commits);
+        assert_eq!(ts[0].closing, Some(restored + wake));
+    }
+
+    #[test]
+    fn stacked_toasts_remember_the_same_earliest_requested_wake() {
+        let start = Instant::now();
+        let mut ts = vec![Toast::new(1, Tone::Info, String::new(), None, start)];
+        let mut commits = Vec::new();
+        let later = start + Duration::from_secs(3);
+        frame(&mut ts, start + Duration::from_millis(650), false, &mut commits);
+        ts.push(Toast::new(2, Tone::Info, String::new(), Some(2), later));
+        assert_eq!(frame(&mut ts, later, false, &mut commits), Some(Duration::ZERO));
+        let delay = frame(&mut ts, later + Duration::from_millis(650), false, &mut commits).unwrap();
+        assert!(delay < Duration::from_secs(2));
+        assert_eq!(delay, ts[1].expected_wait);
+        let remaining = ts[1].remaining;
+        frame(&mut ts, later + Duration::from_secs(4), false, &mut commits);
+        assert_eq!(ts[1].remaining, remaining);
     }
 }

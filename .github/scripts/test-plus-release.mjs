@@ -35,7 +35,7 @@ try {
     const url = `https://github.com/zxbdzh/rc-plus/releases/download/plus-v1.3.6-10/${name}`;
     assert.equal(part.version, '1.3.6-10');
     assert.equal(part.sha256, createHash('sha256').update(data).digest('hex'));
-    assert.deepEqual(part.urls, [`https://ghfast.top/${url}`, `https://gh-proxy.com/${url}`, url]);
+    assert.deepEqual(part.urls, [`https://gh-proxy.com/${url}`, url]);
   }
   const payload = Buffer.from(`remote-control-update-v1\n1.3.6-10\n${m.sha256}\n`);
   assert(verify(null, payload, publicKey, Buffer.from(m.sig, 'hex')));

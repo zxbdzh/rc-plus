@@ -454,7 +454,11 @@ class MainActivity : FragmentActivity() {
             }
 
             CompositionLocalProvider(LocalFeedbackPrefs provides state.feedbackPrefs) {
-            RcTheme(darkTheme = isDark, strings = strings) {
+            RcTheme(
+                darkTheme = isDark,
+                glassTranslucency = state.glassTranslucency,
+                strings = strings,
+            ) {
                 val receivedTexts by RcViewModel.receivedTexts.collectAsState()
                 val textPreview by vm.textPreview.collectAsState()
                 val isFullscreenOverlay = state.layer == AppLayer.Fullscreen
@@ -529,6 +533,8 @@ class MainActivity : FragmentActivity() {
                                         onSetName = { vm.setDeviceName(it) },
                                         themeMode = state.themeMode,
                                         onSetThemeMode = { vm.setThemeMode(it) },
+                                        glassTranslucency = state.glassTranslucency,
+                                        onSetGlassTranslucency = { v, commit -> vm.setGlassTranslucency(v, commit) },
                                         appLanguage = state.appLanguage,
                                         onSetAppLanguage = { vm.setAppLanguage(it) },
                                         ownRelays = state.ownRelays,
@@ -655,6 +661,7 @@ class MainActivity : FragmentActivity() {
                                     onSetPrivacyOverlay = { vm.setPrivacyOverlay(it) },
                                     onToggleLockOnDisconnect = { vm.toggleLockOnDisconnect() },
                                     onUnlockNow = { vm.requestManualUnlock() },
+                                    onSubmitUnlockPassword = { secret, save -> vm.submitUnlockPassword(secret, save) },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
                                     onImeTapUp = vm::sendImeTapUp,

@@ -73,11 +73,12 @@ use windows::{
             Input::KeyboardAndMouse::{GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
             WindowsAndMessaging::{
                 CallWindowProcW, EnableMenuItem, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
-                GetClientRect, GetSystemMenu, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, HTCAPTION, HTCLIENT,
+                GetClientRect, GetForegroundWindow, GetSystemMenu, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+                HTCAPTION, HTCLIENT,
                 HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsIconic, IsWindowVisible, IsZoomed, MF_BYCOMMAND,
                 MF_ENABLED, MF_GRAYED, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, SC_CLOSE, SC_KEYMENU,
                 SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, STYLESTRUCT, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetMenuDefaultItem,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetMenuDefaultItem,
                 SetWindowLongPtrW, SetWindowLongW, SetWindowPos, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu,
                 WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
                 WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
@@ -133,6 +134,7 @@ pub struct Config {
 
 enum UserEvent {
     RequestRepaint { when: Instant },
+    Show,
 }
 
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
@@ -698,7 +700,7 @@ float4 ps_bg(BgVsOut i) : SV_Target {
             } else {
                 float out_a = mix_a + base_a * (1.0 - mix_a);
                 rgb = (g * mix_a + base_solid.rgb * base_a * (1.0 - mix_a)) / max(out_a, 1e-4);
-                a = min(0.68, out_a);
+                a = min(max(0.68, base_a + 0.10), min(max(0.90, base_a), out_a));
             }
         }
     }
@@ -745,9 +747,6 @@ struct GpuTexture {
     width: u32,
     height: u32,
     options: TextureOptions,
-    /// CPU-side RGBA8 backup so GPU driver reset / device-lost can recreate
-    /// the font atlas and any UI textures without losing state.
-    pixels: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -805,6 +804,7 @@ struct Renderer {
     cached_draws: Vec<DrawCall>,
     cached_locals: Locals,
     has_cached_frame: bool,
+    textures_lost: bool,
 }
 
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext, D3D_FEATURE_LEVEL)> {
@@ -1136,6 +1136,7 @@ impl Renderer {
             cached_draws: Vec::new(),
             cached_locals: Locals { screen_size_in_points: [1.0, 1.0], _pad: [0.0, 0.0] },
             has_cached_frame: false,
+            textures_lost: false,
         })
     }
 
@@ -1185,6 +1186,10 @@ impl Renderer {
         self.gpu.max_texture_side
     }
 
+    fn take_textures_lost(&mut self) -> bool {
+        std::mem::take(&mut self.textures_lost)
+    }
+
     fn recreate_after_device_lost(&mut self) -> Result<()> {
         let had_sequential_recovery = self.gpu.sequential_recovery_at.is_some();
         self.release_swap_target();
@@ -1192,29 +1197,15 @@ impl Renderer {
         if had_sequential_recovery && self.swap_mode == SwapMode::FlipDiscard {
             new_gpu.sequential_recovery_at = Some(Instant::now() + SEQUENTIAL_RECOVERY_BASE_DELAY);
         }
-        let mut rebuilt = HashMap::with_capacity(self.textures.len());
-        for (id, old) in &self.textures {
-            let (tex, srv) = create_texture_and_srv(&new_gpu.device, old.width, old.height, &old.pixels)?;
-            rebuilt.insert(
-                *id,
-                GpuTexture {
-                    tex,
-                    srv,
-                    width: old.width,
-                    height: old.height,
-                    options: old.options,
-                    pixels: old.pixels.clone(),
-                },
-            );
-        }
         self.gpu = new_gpu;
-        self.textures = rebuilt;
+        self.textures.clear();
+        self.textures_lost = true;
         Ok(())
     }
 
     /// After a failed paint: a device that is gone (a driver reset or
-    /// update) is made again, with the textures. Any call can be the first to
-    /// fail then (`Map`, `CreateTexture2D`), not only `Present`.
+    /// update) is made again, and textures are marked for re-upload. Any call
+    /// can be the first to fail then (`Map`, `CreateTexture2D`), not only `Present`.
     fn recover(&mut self) -> Result<bool> {
         if unsafe { self.gpu.device.GetDeviceRemovedReason() }.is_ok() {
             return Ok(false);
@@ -1273,14 +1264,6 @@ impl Renderer {
             let x = x as u32;
             let y = y as u32;
             if x + w <= entry.width && y + h <= entry.height {
-                let dst_stride = (entry.width * 4) as usize;
-                let src_stride = (w * 4) as usize;
-                for row in 0..h as usize {
-                    let dst_off = (y as usize + row) * dst_stride + (x as usize) * 4;
-                    let src_off = row * src_stride;
-                    entry.pixels[dst_off..dst_off + src_stride]
-                        .copy_from_slice(&src_bytes[src_off..src_off + src_stride]);
-                }
                 let bx = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
                 unsafe {
                     self.gpu
@@ -1293,10 +1276,7 @@ impl Renderer {
         }
 
         let (tex, srv) = create_texture_and_srv(&self.gpu.device, w, h, src_bytes)?;
-        self.textures.insert(
-            id,
-            GpuTexture { tex, srv, width: w, height: h, options: delta.options, pixels: src_bytes.to_vec() },
-        );
+        self.textures.insert(id, GpuTexture { tex, srv, width: w, height: h, options: delta.options });
         Ok(())
     }
 
@@ -1589,6 +1569,30 @@ const SEQUENTIAL_RECOVERY_BASE_DELAY: Duration = Duration::from_millis(500);
 const SEQUENTIAL_RECOVERY_MAX_ATTEMPTS: u32 = 3;
 const SEQUENTIAL_STABLE_RESET: Duration = Duration::from_secs(10);
 
+fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
+    now.checked_add(delay)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BgFrame { Stop, Full, Cached }
+
+fn next_bg_frame(active: bool, cached: bool) -> BgFrame {
+    if !active { BgFrame::Stop } else if cached { BgFrame::Cached } else { BgFrame::Full }
+}
+
+fn bg_tick_after_paint(painted: bool, active: bool, now: Instant) -> Option<Instant> {
+    (painted && active).then(|| now + BG_FRAME_INTERVAL)
+}
+
+fn bg_step(last: &mut Option<Instant>, active: bool, now: Instant) -> f32 {
+    if !active {
+        *last = None;
+        return 0.0;
+    }
+    // Resume at the old phase and bound a stalled frame, not the animation's lifetime.
+    last.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1))
+}
+
 struct ActiveHost<A: LobbyApp> {
     window: Arc<Window>,
     hwnd: HWND,
@@ -1603,8 +1607,9 @@ struct ActiveHost<A: LobbyApp> {
     /// frame unless egui or input actually asked for another one.
     skip_next_redraw: bool,
     window_focused: bool,
+    was_minimized: bool,
     bg_time: f32,
-    bg_last_step: Instant,
+    bg_last_step: Option<Instant>,
     next_bg_tick: Option<Instant>,
 }
 
@@ -1623,10 +1628,29 @@ impl<A: LobbyApp> ActiveHost<A> {
         }
     }
 
+    fn reupload_textures(&mut self) {
+        if !self.renderer.take_textures_lost() {
+            return;
+        }
+        let font_image = self.egui_ctx.fonts(|f| f.image());
+        let tex_manager = self.egui_ctx.tex_manager();
+        let mut mgr = tex_manager.write();
+        let id = TextureId::default();
+        if let Some(meta) = mgr.meta(id) {
+            let options = meta.options;
+            mgr.set(id, epaint::ImageDelta::full(font_image, options));
+        }
+        drop(mgr);
+        self.egui_ctx.forget_all_images();
+    }
+
     fn handle_present_outcome(&mut self, outcome: PresentOutcome) {
         match outcome {
             PresentOutcome::Skipped => {}
-            PresentOutcome::Recreated => self.schedule_repaint(Instant::now()),
+            PresentOutcome::Recreated => {
+                self.reupload_textures();
+                self.schedule_repaint(Instant::now());
+            }
             PresentOutcome::Ok => {
                 let mode = self.renderer.swap_mode();
                 let drawable = self.is_window_drawable();
@@ -1722,21 +1746,38 @@ impl<A: LobbyApp> ActiveHost<A> {
         unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
     }
 
-    fn advance_bg_time(&mut self, bg: &BgAmbient) {
-        let now = Instant::now();
-        if bg.animate && self.window_focused && self.is_window_drawable() {
-            let dt = now.saturating_duration_since(self.bg_last_step).as_secs_f32().min(0.1);
-            self.bg_time = (self.bg_time + dt * bg.motion_speed) % 10_000.0;
+    fn try_restore_sequential(&mut self) {
+        if !self.is_window_drawable() {
+            return;
         }
-        self.bg_last_step = now;
+        self.renderer.gpu.occluded_streak = 0;
+        self.renderer.gpu.flip_fallback_failed = false;
+        if self.renderer.swap_mode() == SwapMode::FlipDiscard {
+            match self.renderer.switch_swap_mode(SwapMode::Sequential) {
+                Ok(()) => {
+                    self.renderer.gpu.present_occluded = false;
+                    crate::log!("lobby: restored swap chain to Sequential");
+                    self.schedule_repaint(Instant::now());
+                }
+                Err(e) => {
+                    crate::log!("lobby: failed to restore swap chain to Sequential: {e:#}");
+                }
+            }
+        }
     }
 
-    fn update_bg_schedule(&mut self, bg: &BgAmbient) {
-        if bg.animate && self.window_focused && self.is_window_drawable() {
-            self.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
-        } else {
-            self.next_bg_tick = None;
-        }
+    fn bg_active(&self, bg: &BgAmbient) -> bool {
+        bg.animate
+            && self.window_focused
+            && self.is_window_drawable()
+            && !self.renderer.gpu.present_occluded
+            && unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    fn advance_bg_time(&mut self, bg: &BgAmbient) {
+        let active = self.bg_active(bg);
+        let dt = bg_step(&mut self.bg_last_step, active, Instant::now());
+        self.bg_time = (self.bg_time + dt * bg.motion_speed) % 10_000.0;
     }
 
     fn paste_text(&mut self) {
@@ -1762,6 +1803,7 @@ impl<A: LobbyApp> ActiveHost<A> {
             self.retry_missing_target();
             return;
         }
+        self.reupload_textures();
 
         egui_winit::update_viewport_info(&mut self.viewport_info, &self.egui_ctx, &self.window, false);
         let mut raw_input = self.egui_state.take_egui_input(&self.window);
@@ -1827,13 +1869,18 @@ impl<A: LobbyApp> ActiveHost<A> {
         // redirection surface without stalling the modal drag loop; normal
         // frames VSync with Present(1, 0).
         let sync_interval = if in_resize { 0 } else { 1 };
-        match self.renderer.paint(clear, &bg, self.bg_time, ppp, &full_output.textures_delta, &primitives, sync_interval) {
+        let result = self.renderer.paint(clear, &bg, self.bg_time, ppp, &full_output.textures_delta, &primitives, sync_interval);
+        let painted = result.is_ok();
+        match result {
             Ok(outcome) => self.handle_present_outcome(outcome),
             Err(e) => {
+                // Recovery owns the retry; don't advance the animation over the failed interval.
+                self.bg_last_step = None;
                 crate::log!("lobby paint failed: {e:#}");
                 match self.renderer.recover() {
                     Ok(true) => {
                         crate::log!("lobby: graphics device lost; made again");
+                        self.reupload_textures();
                         self.schedule_repaint(Instant::now());
                     }
                     Ok(false) => {}
@@ -1842,12 +1889,10 @@ impl<A: LobbyApp> ActiveHost<A> {
                 self.retry_missing_target();
             }
         }
-        self.update_bg_schedule(&bg);
+        self.next_bg_tick = bg_tick_after_paint(painted, self.bg_active(&bg), Instant::now());
 
-        if repaint_delay == Duration::ZERO {
-            self.schedule_repaint(Instant::now());
-        } else if repaint_delay < Duration::from_secs(3600) {
-            self.schedule_repaint(Instant::now() + repaint_delay);
+        if let Some(when) = repaint_deadline(Instant::now(), repaint_delay) {
+            self.schedule_repaint(when);
         }
     }
 }
@@ -1909,8 +1954,9 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
         let egui_ctx = egui::Context::default();
         let proxy = self.proxy.clone();
         egui_ctx.set_request_repaint_callback(move |info| {
-            let when = Instant::now().checked_add(info.delay).unwrap_or_else(Instant::now);
-            let _ = proxy.send_event(UserEvent::RequestRepaint { when });
+            if let Some(when) = repaint_deadline(Instant::now(), info.delay) {
+                let _ = proxy.send_event(UserEvent::RequestRepaint { when });
+            }
         });
 
         let egui_state = egui_winit::State::new(
@@ -1938,9 +1984,10 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             app,
             next_repaint: None,
             skip_next_redraw: false,
-            window_focused: true,
+            window_focused: unsafe { GetForegroundWindow() == hwnd },
+            was_minimized: false,
             bg_time: 0.0,
-            bg_last_step: Instant::now(),
+            bg_last_step: None,
             next_bg_tick: None,
         };
 
@@ -1949,6 +1996,10 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
         host.paint(event_loop, false);
         if !self.cfg.hidden || super::tray::want_visible() {
             host.window.set_visible(true);
+            unsafe {
+                let _ = SetForegroundWindow(host.hwnd);
+            }
+            host.window_focused = host.window.has_focus();
             host.window.request_redraw();
         }
         Ok(host)
@@ -1957,7 +2008,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
 
 impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserEvent> for Runner<A, F> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.host.is_some() {
+        if self.host.is_some() || (self.cfg.hidden && !super::tray::want_visible()) {
             return;
         }
         match self.create_host(event_loop) {
@@ -1969,12 +2020,32 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        let Some(host) = self.host.as_mut() else {
-            return;
-        };
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::RequestRepaint { when } => host.schedule_repaint(when),
+            UserEvent::RequestRepaint { when } => {
+                if let Some(host) = self.host.as_mut() {
+                    host.schedule_repaint(when);
+                }
+            }
+            UserEvent::Show => {
+                if let Some(host) = self.host.as_mut() {
+                    host.window.set_visible(true);
+                    unsafe {
+                        let _ = SetForegroundWindow(host.hwnd);
+                    }
+                    host.was_minimized = false;
+                    host.try_restore_sequential();
+                    host.window.request_redraw();
+                } else {
+                    match self.create_host(event_loop) {
+                        Ok(host) => self.host = Some(host),
+                        Err(e) => {
+                            self.init_err = Some(e);
+                            event_loop.exit();
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1989,22 +2060,35 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             WindowEvent::Resized(size) => {
                 let _ = host.egui_state.on_window_event(&host.window, &event);
                 if size.width > 0 && size.height > 0 {
+                    if std::mem::take(&mut host.was_minimized) {
+                        host.try_restore_sequential();
+                    }
                     host.paint(event_loop, true);
                     // Avoid an immediately redundant WM_PAINT for the same
                     // frame unless egui already scheduled an immediate repaint.
                     host.skip_next_redraw = host.next_repaint.is_none_or(|t| t > Instant::now());
+                } else {
+                    host.was_minimized = true;
                 }
             }
             WindowEvent::Focused(focused) => {
                 host.window_focused = focused;
-                if !focused { host.app.on_focus_lost(); }
-                host.bg_last_step = Instant::now();
-                let bg = host.app.bg_ambient();
-                host.update_bg_schedule(&bg);
-                let resp = host.egui_state.on_window_event(&host.window, &event);
-                if resp.repaint {
-                    host.schedule_repaint(Instant::now());
+                if focused {
+                    host.try_restore_sequential();
+                } else {
+                    host.app.on_focus_lost();
                 }
+                host.bg_last_step = None;
+                let bg = host.app.bg_ambient();
+                host.next_bg_tick = host.bg_active(&bg).then(|| Instant::now() + BG_FRAME_INTERVAL);
+                let _ = host.egui_state.on_window_event(&host.window, &event);
+                host.schedule_repaint(Instant::now());
+            }
+            WindowEvent::Occluded(occluded) => {
+                if !occluded {
+                    host.try_restore_sequential();
+                }
+                let _ = host.egui_state.on_window_event(&host.window, &event);
             }
             WindowEvent::RedrawRequested => {
                 if host.skip_next_redraw {
@@ -2045,6 +2129,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(host) = self.host.as_mut() else {
+            event_loop.set_control_flow(ControlFlow::Wait);
             return;
         };
         host.skip_next_redraw = false;
@@ -2066,21 +2151,32 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             && bg_when <= now
         {
             let bg = host.app.bg_ambient();
-            if bg.animate && host.window_focused && host.is_window_drawable() && host.renderer.has_cached_frame {
-                host.advance_bg_time(&bg);
-                match host.renderer.paint_bg_only(&bg, host.bg_time) {
-                    Ok(outcome) => host.handle_present_outcome(outcome),
-                    Err(e) => {
-                        crate::log!("lobby bg paint failed: {e:#}");
-                        if let Ok(true) = host.renderer.recover() {
-                            host.schedule_repaint(Instant::now());
-                        }
-                        host.retry_missing_target();
-                    }
+            let active = host.bg_active(&bg);
+            match next_bg_frame(active, host.renderer.has_cached_frame) {
+                BgFrame::Stop => {
+                    host.next_bg_tick = None;
+                    host.bg_last_step = None;
                 }
-                host.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
-            } else {
-                host.next_bg_tick = None;
+                BgFrame::Full => {
+                    // A freed texture invalidates the cached draws; a static UI won't repaint itself.
+                    host.next_bg_tick = None;
+                    host.window.request_redraw();
+                }
+                BgFrame::Cached => {
+                    host.advance_bg_time(&bg);
+                    match host.renderer.paint_bg_only(&bg, host.bg_time) {
+                        Ok(outcome) => host.handle_present_outcome(outcome),
+                        Err(e) => {
+                            crate::log!("lobby bg paint failed: {e:#}");
+                            if let Ok(true) = host.renderer.recover() {
+                                host.reupload_textures();
+                                host.schedule_repaint(Instant::now());
+                            }
+                            host.retry_missing_target();
+                        }
+                    }
+                    host.next_bg_tick = host.bg_active(&bg).then(|| Instant::now() + BG_FRAME_INTERVAL);
+                }
             }
         }
         let wake = match (host.next_repaint, host.next_bg_tick) {
@@ -2111,8 +2207,14 @@ where
     // viewer's WH_KEYBOARD_LL hook delivery and collides with game_mouse Raw Input.
     event_loop.listen_device_events(DeviceEvents::Never);
     let proxy = event_loop.create_proxy();
+    let wake_proxy = proxy.clone();
+    super::tray::set_host_wake(move || {
+        let _ = wake_proxy.send_event(UserEvent::Show);
+    });
     let mut runner = Runner { cfg, proxy, init: Some(init), host: None, init_err: None };
-    event_loop.run_app(&mut runner).context("EventLoop::run_app")?;
+    let res = event_loop.run_app(&mut runner).context("EventLoop::run_app");
+    super::tray::clear_host_wake();
+    res?;
     if let Some(err) = runner.init_err {
         return Err(err);
     }
@@ -2122,6 +2224,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lobby_repaint_deadline_and_cached_frame_boundaries() {
+        let now = Instant::now();
+        for delay in [Duration::ZERO, Duration::from_secs(3600), Duration::from_secs(3601)] {
+            assert_eq!(repaint_deadline(now, delay), Some(now + delay));
+        }
+        assert_eq!(repaint_deadline(now, Duration::MAX), None);
+        assert_eq!(next_bg_frame(false, false), BgFrame::Stop);
+        assert_eq!(next_bg_frame(false, true), BgFrame::Stop);
+        assert_eq!(next_bg_frame(true, false), BgFrame::Full);
+        assert_eq!(next_bg_frame(true, true), BgFrame::Cached);
+    }
+
+    #[test]
+    fn lobby_repaint_failed_paint_does_not_renew_bg_tick() {
+        let now = Instant::now();
+        assert_eq!(bg_tick_after_paint(false, true, now), None);
+        assert_eq!(bg_tick_after_paint(true, true, now), Some(now + BG_FRAME_INTERVAL));
+        assert_eq!(bg_tick_after_paint(true, false, now), None);
+    }
+
+    #[test]
+    fn lobby_repaint_bg_clock_pauses_without_catching_up_on_restore() {
+        let now = Instant::now();
+        let mut last = None;
+        assert_eq!(bg_step(&mut last, true, now), 0.0);
+        let frame = now + BG_FRAME_INTERVAL;
+        assert_eq!(bg_step(&mut last, true, frame), BG_FRAME_INTERVAL.as_secs_f32());
+        assert_eq!(bg_step(&mut last, true, frame + Duration::from_secs(1)), 0.1);
+        assert_eq!(bg_step(&mut last, false, frame + Duration::from_secs(2)), 0.0);
+        assert_eq!(bg_step(&mut last, true, frame + Duration::from_secs(3600)), 0.0);
+    }
 
     #[test]
     fn lobby_and_bg_ambient_hlsl_shaders_compile() {

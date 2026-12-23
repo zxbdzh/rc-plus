@@ -7,7 +7,8 @@ use std::{
 
 use iroh::endpoint::Connection;
 pub use rc_proto::reorder::Delivered;
-use rc_viewer::video_rx::{self, FramePush, Sample};
+pub use rc_viewer::video_rx::FramePush;
+use rc_viewer::video_rx::{self, Sample};
 use tokio::sync::mpsc;
 
 use crate::proto::Msg;
@@ -52,6 +53,7 @@ struct FrameQueueState {
     generation: u64,
     first_idr: Option<Instant>,
     frames: Vec<Delivered>,
+    dropped_pframes: u64,
     queued_bytes: usize,
     woken: bool,
     closed: bool,
@@ -64,8 +66,15 @@ impl FrameQueue {
         s.generation = s.generation.checked_add(1).expect("reader generation exhausted");
         s.first_idr = None;
         s.frames.clear();
+        s.dropped_pframes = 0;
         s.queued_bytes = 0;
         s.generation
+    }
+
+    /// Returns and clears the count of P-frames dropped due to queue overflow.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn take_dropped_pframes(&self) -> u64 {
+        std::mem::take(&mut self.inner.lock().unwrap().dropped_pframes)
     }
 
     /// Original completion time, even if another keyframe superseded the first before rendering.
@@ -88,6 +97,7 @@ impl FrameQueue {
             s.frames.clear();
             s.queued_bytes = 0;
         } else if s.frames.len() >= FRAME_QUEUE_CAP || s.queued_bytes + f.data.len() > FRAME_QUEUE_BYTE_CAP {
+            s.dropped_pframes += 1;
             return FramePush::DroppedPFrame;
         }
         s.queued_bytes += f.data.len();
@@ -148,11 +158,10 @@ pub fn run(
     rx_events: Option<mpsc::UnboundedReceiver<video_rx::RxEvent>>,
     counters: Arc<Mutex<RxCounters>>,
     sim: Option<crate::lossim::LossSim>,
-    audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
-    referee: Option<mpsc::UnboundedSender<rc_net::referee::DeliverySnapshot>>,
+    audio: Option<mpsc::Sender<bytes::Bytes>>,
 ) -> impl Future<Output = ()> {
     let generation = frames.reset_generation();
-    run_reader(conn, frames, generation, first_video, ctrl, rx_events, counters, sim, audio, referee)
+    run_reader(conn, frames, generation, first_video, ctrl, rx_events, counters, sim, audio)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -165,8 +174,7 @@ async fn run_reader(
     rx_events: Option<mpsc::UnboundedReceiver<video_rx::RxEvent>>,
     counters: Arc<Mutex<RxCounters>>,
     mut sim: Option<crate::lossim::LossSim>,
-    audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
-    referee: Option<mpsc::UnboundedSender<rc_net::referee::DeliverySnapshot>>,
+    audio: Option<mpsc::Sender<bytes::Bytes>>,
 ) {
     let mut last_first: Option<u32> = None;
     let mut first = Some(first_video);
@@ -189,7 +197,7 @@ async fn run_reader(
         },
         |d| {
             if let Some(a) = &audio {
-                let _ = a.send(d);
+                crate::uni_demux::offer_audio(a, d);
             }
         },
         || {
@@ -239,29 +247,13 @@ async fn run_reader(
                 resend_asked,
                 resend_saved,
                 failed,
-                path_epoch,
-                rx_bytes_delta,
-                span,
             } => {
-                {
-                    let mut k = counters.lock().unwrap();
-                    k.key_requests += key_requests;
-                    k.lost += lost;
-                    k.resend_asked += resend_asked;
-                    k.resend_saved += resend_saved;
-                    k.failed += failed as u64;
-                }
-                if let Some(ref_tx) = &referee {
-                    let _ = ref_tx.send(rc_net::referee::DeliverySnapshot {
-                        path_epoch: path_epoch as u32,
-                        offered_bytes: rx_bytes_delta,
-                        rx_bytes: rx_bytes_delta,
-                        valid_frames: 0,
-                        offered_frames: 0,
-                        span,
-                        control_ok: true,
-                    });
-                }
+                let mut k = counters.lock().unwrap();
+                k.key_requests += key_requests;
+                k.lost += lost;
+                k.resend_asked += resend_asked;
+                k.resend_saved += resend_saved;
+                k.failed += failed as u64;
             }
         },
     ).await;
@@ -400,7 +392,37 @@ mod tests {
         assert!(batch[0].header.key);
 
         q.close();
-        assert!(!q.push(mk_frame(10, true)));
+        assert!(matches!(q.push_inner(None, mk_frame(10, true)), FramePush::Closed));
         assert!(q.take_wait(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn frame_queue_drops_pframes_at_cap_and_recovers_on_keyframe() {
+        let q = FrameQueue::default();
+        assert!(q.push(mk_frame(1, true)));
+        for i in 2..=(FRAME_QUEUE_CAP as u32) {
+            assert!(q.push(mk_frame(i, false)));
+        }
+        assert!(matches!(q.push_inner(None, mk_frame(99, false)), FramePush::DroppedPFrame));
+        assert!(matches!(q.push_inner(None, mk_frame(100, false)), FramePush::DroppedPFrame));
+
+        // A recovery keyframe clears the queued frames, but dropped_pframes stays
+        // observable until the render loop consumes it.
+        assert!(q.push(mk_frame(101, true)));
+        assert_eq!(q.take_dropped_pframes(), 2);
+        assert_eq!(q.take_dropped_pframes(), 0);
+
+        let batch = q.take_wait(Duration::ZERO).expect("queue open");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].frame, 101);
+        assert!(batch[0].header.key);
+
+        // Generation reset clears any unconsumed dropped_pframes count.
+        for i in 0..FRAME_QUEUE_CAP as u32 {
+            assert!(q.push(mk_frame(200 + i, false)));
+        }
+        assert!(matches!(q.push_inner(None, mk_frame(300, false)), FramePush::DroppedPFrame));
+        q.reset_generation();
+        assert_eq!(q.take_dropped_pframes(), 0);
     }
 }

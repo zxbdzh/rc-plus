@@ -16,7 +16,7 @@ mod qr;
 #[cfg_attr(target_os = "linux", path = "../linux/lobby_tray.rs")]
 mod tray;
 #[cfg(target_os = "macos")]
-pub(crate) use tray::ViewerSocket;
+pub(crate) use tray::{ViewerSocket, clear_hosting_indicator, set_hosting_indicator};
 #[cfg(any(target_os = "macos", all(unix, test)))]
 pub(crate) use tray::profile_id;
 mod ui;
@@ -176,8 +176,9 @@ fn leave_own_console(log: &std::path::Path) -> bool {
 
 #[cfg(unix)]
 /// One lobby per data directory. Keep the returned file locked until shutdown;
-/// a second launch asks only that directory's tray to show its window.
-fn first_lobby(key: &std::path::Path) -> Result<Option<std::fs::File>> {
+/// a second launch asks only that directory's tray to show its window unless
+/// started with `--hidden` (e.g. LaunchAgent bootstrap while already in tray).
+fn first_lobby(key: &std::path::Path, hidden: bool) -> Result<Option<std::fs::File>> {
     use std::{fs::TryLockError, time::{Duration, Instant}};
 
     let path = crate::store::data_dir(key).join("lobby.lock");
@@ -189,12 +190,19 @@ fn first_lobby(key: &std::path::Path) -> Result<Option<std::fs::File>> {
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        if backend::PREVIEW || tray::open_running(key) || Instant::now() >= deadline {
+        if backend::PREVIEW || hidden || tray::open_running(key) || Instant::now() >= deadline {
             return Ok(None);
         }
         // A previous lobby might still be shutting down. Wait for its lock.
         std::thread::sleep(Duration::from_millis(80));
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_running_instance_locked() -> bool {
+    let path = crate::store::data_dir(&net::default_key_path()).join("lobby.lock");
+    std::fs::OpenOptions::new().write(true).open(path)
+        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
 #[cfg(unix)]
@@ -203,9 +211,10 @@ fn lobby_lock_excludes_other_keys_only_in_the_same_directory() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("rc-lobby-lock-{}", std::process::id()));
     let other = dir.join("other");
     std::fs::create_dir_all(&other)?;
-    assert!(first_lobby(&dir.join("missing/device.key")).is_err());
-    let first = first_lobby(&dir.join("custom.key"))?.unwrap();
-    let second = first_lobby(&other.join("custom.key"))?.unwrap();
+    assert!(first_lobby(&dir.join("missing/device.key"), false).is_err());
+    let first = first_lobby(&dir.join("custom.key"), false)?.unwrap();
+    assert!(first_lobby(&dir.join("custom.key"), true)?.is_none());
+    let second = first_lobby(&other.join("custom.key"), false)?.unwrap();
     let lock = std::fs::OpenOptions::new().write(true).open(dir.join("lobby.lock"))?;
     assert!(matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
     drop(first);
@@ -244,7 +253,7 @@ pub fn run(a: LobbyArgs) -> Result<()> {
         return Ok(());
     }
     #[cfg(unix)]
-    let Some(_lobby_lock) = first_lobby(&key)? else { return Ok(()) };
+    let Some(_lobby_lock) = first_lobby(&key, a.hidden)? else { return Ok(()) };
     #[cfg(windows)]
     if leave_own_console(&log) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -299,19 +308,9 @@ pub fn run(a: LobbyArgs) -> Result<()> {
         let (shown, quit) = (b.clone(), b.clone());
         tray::spawn(&key, move || shown.set_visible(true), move || quit.quit());
     }
-    {
-        // Closing the window (or Windows ending the session) ends the
-        // sessions this computer hosts, with a reason.
-        let b = b.clone();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-            let code = rt.block_on(crate::goaway::wait());
-            b.flush_undoables();
-            b.goodbye(code);
-            crate::goaway::done();
-            std::process::exit(0);
-        });
-    }
+    // Closing the window (or Windows ending the session) ends the
+    // sessions this computer hosts, with a reason.
+    b.spawn_goaway_watcher();
     let r = ui::run(b.clone(), hidden);
     b.flush_undoables();
     b.goodbye(net::CLOSE_STOPPED);

@@ -222,8 +222,16 @@ struct Hosting {
     _bar: ctlbar::Bar,
     uses: u32,
     idle_since: Option<Instant>,
+    /// Terminal/Agent consent granted for a non-auto-accept device (10 min idle grace).
+    term_granted: bool,
     /// 【断开】 was clicked: it ends as soon as nothing is running.
     cut: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Hosting {
+    fn linger(&self) -> Duration {
+        if self.term_granted { hosting::TERM_LINGER } else { hosting::LINGER }
+    }
 }
 
 struct St {
@@ -288,10 +296,10 @@ impl Drop for TermLease {
 
 struct Shared {
     opts: Options,
-    #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
+    #[cfg(feature = "desktop")]
     easytier: Arc<crate::plugin_easytier::Plugin>,
     files: crate::files::Host,
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     pending_update: tokio::sync::Semaphore,
     secret: SecretKey,
     me: EndpointId,
@@ -327,6 +335,8 @@ struct Shared {
     /// Serializes bind/swap/close and relay edits. The value tracks the installed map,
     /// including public fallback, not the last settings request.
     applied_relays: tokio::sync::Mutex<Vec<RelayUrl>>,
+    /// Expresses exclusive ownership of primary desktop capture across takeovers.
+    pub(super) primary_desktop_lock: tokio::sync::Mutex<()>,
     /// Wakes `fallback_loop` to probe the relays now (re-test, relay list changed).
     fallback_wake: Notify,
     #[cfg(win_mac_desktop)]

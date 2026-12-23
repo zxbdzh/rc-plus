@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["apps/remote-control", "apps/rc-relay", "crates/rc-ident", "crates/rc-stream", "crates/rc-proto", "crates/rc-unlock", "crates/rc-logon", "crates/rc-audio", "crates/rc-net", "crates/rc-node", "crates/rc-viewer", "crates/rc-mobile", "crates/rc-android", "crates/rc-ios", "spikes/nettest", "spikes/netshape"]
-exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev", "vendor/netwatch", "vendor/winit"]
+members = ["apps/remote-control", "apps/rc-relay", "crates/rc-ident", "crates/rc-stream", "crates/rc-proto", "crates/rc-unlock", "crates/rc-logon", "crates/rc-audio", "crates/rc-net", "crates/rc-node", "crates/rc-viewer", "crates/rc-mobile", "crates/rc-android", "crates/rc-ios", "crates/rc-ohos"]
+exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev", "vendor/netwatch", "vendor/noq-proto", "vendor/winit"]
 
 [workspace.package]
 edition = "2024"
 license = "AGPL-3.0-only"
-version = "1.3.6"
+version = "1.5.0"
 publish = false
 
 [profile.release]
@@ -31,6 +31,11 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.reed-solomon-simd]
+opt-level = 3
+
+# Reconstructing a missing shard in a large screen update otherwise blocks
+# debug viewers' receive loops for several frame intervals.
+[profile.dev.package.reed-solomon-simd]
 opt-level = 3
 
 [profile.release.package.rusty-opus]
@@ -112,6 +117,33 @@ lto = "fat"
 codegen-units = 1
 strip = "none"
 
+# Fast-compiling optimized profile for HarmonyOS static library `librc_ohos.a`.
+# Keep `strip = "none"` because static library symbols are needed by the C++ linker.
+[profile.ohos-fast]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+strip = "none"
+
+[profile.ohos-fast.package."*"]
+opt-level = 2
+
+[profile.ohos-fast.package.rc-stream]
+opt-level = 3
+
+[profile.ohos-fast.package.rc-audio]
+opt-level = 3
+
+[profile.ohos-fast.package.noq-proto]
+opt-level = 3
+
+[profile.ohos-fast.package.reed-solomon-simd]
+opt-level = 3
+
+[profile.ohos-fast.package.rusty-opus]
+opt-level = 3
+
 # Our relay needs hooks iroh-relay does not have (see vendor/iroh-relay/PATCHES.md).
 # iroh's client side uses the same crate, so everything builds against the patched copy.
 [patch.crates-io]
@@ -126,3 +158,5 @@ netdev = { path = "vendor/netdev" }
 netwatch = { path = "vendor/netwatch" }
 # Wayland touch serial support for interactive drag_window and drag_resize_window.
 winit = { path = "vendor/winit" }
+# Native BBRv3 effective bandwidth_estimate and persistent-congestion Startup reset (see vendor/noq-proto/PATCHES.md).
+noq-proto = { path = "vendor/noq-proto" }

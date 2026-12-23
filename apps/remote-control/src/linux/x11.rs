@@ -26,6 +26,7 @@ use x11rb::{
         Event as XEvent,
         screensaver::{self, ConnectionExt as _},
         xfixes::{ConnectionExt as _, CursorNotifyMask},
+        xkb::ConnectionExt as _,
         xproto::ConnectionExt as _,
     },
     rust_connection::RustConnection,
@@ -53,6 +54,29 @@ fn local_session() -> Result<()> {
     ensure!(native_display(&session, &display, std::env::var_os("WAYLAND_DISPLAY").is_some()),
         "Xorg sharing requires a local X11 session; Wayland must use the portal");
     Ok(())
+}
+
+fn open_native_x11_lock() -> Option<(RustConnection, controls::XkbLockMap)> {
+    local_session().ok()?;
+    let (conn, _) = RustConnection::connect(None).ok()?;
+    if conn.query_extension(b"XWAYLAND").ok()?.reply().ok()?.present {
+        return None;
+    }
+    if !conn.xkb_use_extension(1, 0).ok()?.reply().ok()?.supported {
+        return None;
+    }
+    let map = controls::XkbLockMap::probe(&conn).ok()?;
+    Some((conn, map))
+}
+
+pub(crate) fn viewer_lock_keys_supported() -> u8 {
+    open_native_x11_lock().map_or(0, |(_, map)| map.supported_mask())
+}
+
+pub(crate) fn viewer_lock_keys() -> Option<(u8, u8)> {
+    let (conn, map) = open_native_x11_lock()?;
+    let (valid, mask) = map.read_state(&conn).ok()?;
+    (valid != 0).then_some((valid, mask))
 }
 
 fn screen_active(conn: &RustConnection, root: u32) -> Result<()> {
@@ -227,6 +251,11 @@ fn apply(
     controls: &mut controls::Controls<'_>, msg: &Msg, width: u16, height: u16,
     mut allowed: impl FnMut() -> Result<()>,
 ) -> Result<Option<String>> {
+    if let Msg::LockKeys { valid, mask } = *msg {
+        allowed()?;
+        controls.sync_lock_keys(valid, mask)?;
+        return Ok(None);
+    }
     let events = match input::translate(msg, width.into(), height.into()) {
         Ok(events) => events,
         Err(reason) => {
@@ -242,6 +271,7 @@ fn apply(
 
 pub fn run(
     control: bool,
+    wants_lock_keys: bool,
     sink: CaptureSink,
     mut input: Receiver<Input>,
     stopped: Arc<AtomicBool>,
@@ -252,6 +282,7 @@ pub fn run(
     response: Sender<Msg>,
     cursor: watch::Sender<CursorSync>,
     target_fps: Arc<AtomicU32>,
+    mut refresh: impl FnMut() -> bool,
 ) -> Result<()> {
     local_session()?;
     ensure!(control || clipboard.is_none(), "clipboard requires an explicit control grant");
@@ -271,10 +302,18 @@ pub fn run(
     let root = screen.root;
     ensure!(!conn.query_extension(b"XWAYLAND")?.reply()?.present, "XWayland is not a desktop capture backend");
     watch_saver(&conn, root)?;
-    let image = image::Image::new(&conn, screen)?;
+    let mut image = image::Image::new(&conn, screen)?;
     let mut cursor = X11Cursor::new(&conn, root, image.width, image.height, cursor);
     let cursor_dirty = Cell::new(false);
     let mut controls = control.then(|| controls::Controls::new(&conn, root)).transpose()?;
+    if wants_lock_keys
+        && let Some(ref c) = controls
+    {
+        let supported = c.lock_keys_supported();
+        if supported != 0 {
+            let _ = response.try_send(Msg::LockKeysReady { supported });
+        }
+    }
     if let Some(incoming) = clipboard {
         clipboard::Clipboard::spawn(incoming, local_clips, local_gen, ready, stopped.clone())?;
     }
@@ -323,9 +362,11 @@ pub fn run(
             if !(sink.paused)() {
                 match frames.try_reserve() {
                     Ok(slot) => {
-                        let frame = image.capture(sink.pool.try_recv().unwrap_or_default())?;
+                        let frame = image.capture(refresh(), || sink.pool.try_recv().unwrap_or_default())?;
                         guard(&input)?;
-                        slot.send(frame);
+                        if let Some(frame) = frame {
+                            slot.send(frame);
+                        }
                     }
                     Err(TrySendError::Full(_)) => {} // Skip capture, never enqueue latency.
                     Err(TrySendError::Closed(_)) => break,
@@ -748,11 +789,11 @@ mod tests {
         let screen = &conn.setup().roots[screen];
         let root = screen.root;
         watch_saver(&conn, root)?;
-        let image = image::Image::new(&conn, screen)?;
+        let mut image = image::Image::new(&conn, screen)?;
         let gc = conn.generate_id()?;
         conn.create_gc(gc, root, &CreateGCAux::new().foreground(0x123456))?.check()?;
         conn.poly_fill_rectangle(root, gc, &[Rectangle { x: 0, y: 0, width: 8, height: 8 }])?.check()?;
-        let frame = image.capture(Vec::new())?;
+        let frame = image.capture(false, Vec::new)?.expect("first frame");
         assert_eq!(&frame.bgra[..3], &[0x56, 0x34, 0x12]);
         let visible = frame.stride * frame.height as usize;
         assert_eq!(&frame.bgra[visible..], &[0; 16]);

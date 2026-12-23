@@ -79,20 +79,14 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
             ],
         ),
         HINT_LOCKED => (
-            tr("对方已锁屏，请对方解锁", "Remote PC is locked — ask them to unlock"),
-            vec![
-                row(
-                    tr("画面", "Display"),
-                    tr("对方解锁后自动回来", "Will return automatically once unlocked"),
+            tr("对方已锁屏或正在显示屏保", "Remote screen is locked or showing a screensaver"),
+            vec![row(
+                tr("恢复", "Resume"),
+                tr(
+                    "请对方在自己的电脑上退出屏保；如系统提示，请先解锁",
+                    "Ask someone at the remote computer to dismiss the screensaver or unlock the screen if prompted",
                 ),
-                row(
-                    tr("以后", "Tip"),
-                    tr(
-                        "Windows 端安装后台服务后，锁屏时也能远程解锁",
-                        "On Windows, install the background service to unlock remotely",
-                    ),
-                ),
-            ],
+            )],
         ),
         HINT_NO_SAS => (
             tr("Ctrl+Alt+Del 没发过去", "Could not send Ctrl+Alt+Del"),
@@ -514,118 +508,6 @@ pub(super) async fn stats_loop(
     bail!("unreachable")
 }
 
-async fn apply_referee_decision(
-    sh: &Shared,
-    conn: &Connection,
-    prev_active: u32,
-    decision: rc_net::referee::RefereeDecision,
-) {
-    use rc_net::referee::RefereeDecision;
-    match decision {
-        RefereeDecision::Keep => {}
-        RefereeDecision::Failover { epoch, path_id, reason }
-        | RefereeDecision::StartTrial { epoch, path_id, reason }
-        | RefereeDecision::RollbackTrial { epoch, path_id, reason } => {
-            let keep_backup = matches!(decision, RefereeDecision::StartTrial { .. })
-                .then(|| iroh::endpoint::PathId::from(prev_active));
-            let ep = sh.active_ep.lock().unwrap().endpoint.clone();
-            let _ = ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), keep_backup).await;
-            send_rx_event(sh, rc_viewer::video_rx::RxEvent::ExpectPathEpoch(u64::from(epoch)));
-            let _ = sh.ctrl.send(Msg::PathEpoch { epoch, path_id });
-            log!(
-                "path_referee: {:?} epoch={} path_id={} reason={} paths={}",
-                decision,
-                epoch,
-                path_id,
-                reason,
-                net::describe_paths(conn),
-            );
-        }
-        RefereeDecision::CommitTrial { epoch, path_id, reason } => {
-            log!(
-                "path_referee: CommitTrial epoch={} path_id={} reason={} paths={}",
-                epoch,
-                path_id,
-                reason,
-                net::describe_paths(conn),
-            );
-        }
-    }
-}
-
-pub(super) async fn referee_loop(
-    sh: Arc<Shared>,
-    mut delivery_rx: mpsc::UnboundedReceiver<rc_net::referee::DeliverySnapshot>,
-    mut ack_rx: mpsc::UnboundedReceiver<(u32, bool)>,
-    primary_relays: Vec<RelayUrl>,
-) {
-    enum RefereeInput {
-        Delivery(rc_net::referee::DeliverySnapshot),
-        Ack(u32, bool),
-        Tick,
-    }
-
-    let initial_conn = sh.active_conn.lock().unwrap().clone();
-    let mut last_conn_id = initial_conn.stable_id();
-    let mut referee = rc_net::referee::PathReferee::new(rc_net::referee::initial_path_id(&initial_conn));
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    tick.tick().await;
-    loop {
-        let input = tokio::select! {
-            ev = delivery_rx.recv() => match ev {
-                Some(snap) => RefereeInput::Delivery(snap),
-                None => return,
-            },
-            ev = ack_rx.recv() => match ev {
-                Some((epoch, ok)) => RefereeInput::Ack(epoch, ok),
-                None => return,
-            },
-            _ = tick.tick() => RefereeInput::Tick,
-        };
-        if sh.quit.load(Ordering::Relaxed) { return; }
-        let conn = sh.active_conn.lock().unwrap().clone();
-        let conn_id = conn.stable_id();
-        if conn_id != last_conn_id {
-            last_conn_id = conn_id;
-            referee = rc_net::referee::PathReferee::new(rc_net::referee::initial_path_id(&conn));
-        }
-        if sh.reconnecting.load(Ordering::Relaxed) || conn.close_reason().is_some() {
-            continue;
-        }
-        let prev_active = referee.active_path();
-        let now = Instant::now();
-        let decision = match input {
-            RefereeInput::Delivery(mut snap) => {
-                snap.control_ok = sh.last_heard.lock().unwrap().elapsed() < Duration::from_secs(2);
-                referee.on_delivery(now, snap)
-            }
-            RefereeInput::Ack(epoch, ok) => {
-                let decision = referee.on_nomination_ack(now, epoch, ok);
-                if ok && (epoch == referee.active_epoch() || referee.trial_path().is_some_and(|(e, _)| e == epoch)) {
-                    send_rx_event(&sh, rc_viewer::video_rx::RxEvent::PathEpoch(u64::from(epoch)));
-                } else if !ok && referee.trial_path().is_none() {
-                    log!("path_referee: host rejected non-trial nomination epoch={epoch}");
-                }
-                decision
-            }
-            RefereeInput::Tick => {
-                let candidates = rc_net::referee::candidates_from_conn(
-                    &conn,
-                    &primary_relays,
-                    net::on_own_link,
-                );
-                let demanded_bps = sh.demanded_bps.load(Ordering::Relaxed);
-                let active = !sh.paused.load(Ordering::Relaxed)
-                    && !sh.waiting.load(Ordering::Relaxed)
-                    && demanded_bps > 0;
-                let demand = rc_net::referee::ActiveDemand { demanded_bps, active };
-                referee.tick(now, &candidates, demand)
-            }
-        };
-        apply_referee_decision(&sh, &conn, prev_active, decision).await;
-    }
-}
-
 /// Moves the host's pointer to a few points and reports where it landed.
 async fn run_probe(sh: &Shared) {
     let points = [(0.1, 0.1), (0.5, 0.5), (0.9, 0.2), (0.25, 0.85), (0.999, 0.999)];
@@ -660,14 +542,14 @@ async fn run_probe(sh: &Shared) {
 }
 
 /// Runs the lines of `--script` as they are appended (see `ViewArgs::script`).
-pub(super) async fn script_loop(sh: &Shared, path: &std::path::Path) {
+pub(super) async fn script_loop(sh: &Shared, frames: &FrameQueue, path: &std::path::Path) {
     let mut done = 0usize;
     while !sh.quit.load(Ordering::Relaxed) {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let Ok(text) = std::fs::read_to_string(path) else { continue };
         let lines: Vec<&str> = text.split_inclusive('\n').filter(|l| l.ends_with('\n')).collect();
         for line in lines.iter().skip(done) {
-            script_line(sh, line.trim()).await;
+            script_line(sh, frames, line.trim()).await;
         }
         done = done.max(lines.len());
     }
@@ -700,7 +582,7 @@ fn picture_line(f: &[&str]) -> bool {
     true
 }
 
-async fn script_line(sh: &Shared, line: &str) {
+async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
     let f: Vec<&str> = line.split_whitespace().collect();
     let pos = |i: usize| f.get(i)?.parse::<f64>().ok().map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16);
     let pause = || tokio::time::sleep(Duration::from_millis(40));
@@ -734,6 +616,7 @@ async fn script_line(sh: &Shared, line: &str) {
         Some("shot") if f.len() >= 2 => {
             // The rest of the line, so the path may contain spaces.
             *sh.shot.lock().unwrap() = Some(PathBuf::from(line["shot".len()..].trim()));
+            frames.wake();
             true
         }
         Some("sas") => {
@@ -791,6 +674,14 @@ async fn script_line(sh: &Shared, line: &str) {
 mod tests {
     use super::*;
     use net::PathKind;
+
+    #[test]
+    fn locked_hint_covers_screensavers_and_points_to_local_recovery() {
+        let (badge, rows) = hint_text(crate::proto::HINT_LOCKED).unwrap();
+        assert!(badge.contains(tr("屏保", "screensaver")));
+        assert!(rows.iter().any(|(_, text)| text.contains(tr("自己的电脑", "remote computer"))));
+        assert!(rows.iter().all(|(_, text)| !text.contains(tr("服务", "service"))));
+    }
 
     #[test]
     fn paused_public_relay_without_frames_keeps_the_network_estimate() {

@@ -8,6 +8,7 @@ import com.rc.android.input.KBM_MAX_SHARE_BYTES
 import com.rc.android.input.KbmImportErrorCode
 import com.rc.android.input.KbmStrings
 import com.rc.android.model.AppLanguage
+import com.rc.android.model.MonitorInfo
 import java.util.Locale
 
 @Immutable
@@ -30,6 +31,7 @@ data class RcStrings(
     val themeSystem: String,
     val themeLight: String,
     val themeDark: String,
+    val glassTranslucencyTitle: String,
     val langTitle: String,
     val langSystem: String,
     val langZh: String,
@@ -385,10 +387,15 @@ data class RcStrings(
     fun countDevices(n: Int): String = if (isEn) "$n" else "$n $unitDevices"
     fun incomingAskTitle(name: String): String =
         if (isEn) "\"$name\" wants to remember this device" else "「$name」想记住这台手机"
-    fun monitorTitle(index: Int, primary: Boolean, isVirtual: Boolean, slot: Int): String = when {
-        isVirtual -> if (slot > 0) "$monVirtual $slot" else "$monVirtual ${index + 1}"
-        primary -> "$monPrimary ${index + 1}"
-        else -> "$monScreen ${index + 1}"
+    fun monitorTitle(monitors: List<MonitorInfo>, position: Int): String {
+        val cur = monitors[position]
+        return if (cur.isVirtual) {
+            val n = (0..position).count { monitors[it].isVirtual }
+            "$monVirtual $n"
+        } else {
+            val n = (0..position).count { !monitors[it].isVirtual }
+            if (cur.primary) "$monPrimary $n" else "$monScreen $n"
+        }
     }
     fun monitorKind(kind: Int): String = when (kind) {
         1 -> monKindPersistent
@@ -643,6 +650,7 @@ val ZhRcStrings = RcStrings(
     themeSystem = "跟随系统",
     themeLight = "浅色",
     themeDark = "深色",
+    glassTranslucencyTitle = "背景通透度",
     langTitle = "语言",
     langSystem = "跟随系统",
     langZh = "中文",
@@ -894,6 +902,7 @@ val EnRcStrings = RcStrings(
     themeSystem = "Auto",
     themeLight = "Light",
     themeDark = "Dark",
+    glassTranslucencyTitle = "Background Translucency",
     langTitle = "Language",
     langSystem = "Auto",
     langZh = "中文",

@@ -263,7 +263,7 @@ class VideoDecoder(
         }
     }
 
-    private fun prepareFrameQueuedLocked(key: Boolean, framePtsUs: Long) {
+    private fun prepareFrameQueuedLocked(key: Boolean, framePtsUs: Long, epoch: Int = 0, frame: Int = 0) {
         if (key && waitingForKeyframe && retry != null) {
             recoveryPtsUs.set(framePtsUs)
         }
@@ -486,7 +486,17 @@ class VideoDecoder(
         }
     }
 
-    fun submitFrame(token: Long, codecType: Int, key: Boolean, width: Int, height: Int, data: ByteBuffer, hostUs: Long) {
+    fun submitFrame(
+        token: Long,
+        codecType: Int,
+        key: Boolean,
+        width: Int,
+        height: Int,
+        data: ByteBuffer,
+        hostUs: Long,
+        epoch: Int = 0,
+        frame: Int = 0,
+    ) {
         val size = data.remaining()
         synchronized(inputQueueLock) {
             if (token != sessionGen.get() || executor.isShutdown) return
@@ -497,11 +507,11 @@ class VideoDecoder(
                 return
             }
             val bytes = takeFrame(size).also { data.get(it, 0, size) }
-            val frame = InputFrame(token, codecType, key, width, height, bytes, size, hostUs)
+            val input = InputFrame(token, codecType, key, width, height, bytes, size, hostUs, epoch, frame)
             try {
-                executor.execute(frame)
+                executor.execute(input)
                 queuedFrames++
-                queueTail = frame
+                queueTail = input
             } catch (e: RejectedExecutionException) {
                 recycleFrame(bytes)
                 if (!executor.isShutdown) throw e
@@ -511,13 +521,15 @@ class VideoDecoder(
 
     private inner class InputFrame(
         val token: Long, val codecType: Int, val key: Boolean, val width: Int, val height: Int,
-        val data: ByteArray, val size: Int, val hostUs: Long,
+        val data: ByteArray, val size: Int, val hostUs: Long, val epoch: Int, val frame: Int,
     ) : Runnable {
         var recoverAfter = Long.MIN_VALUE
 
         override fun run() {
             try {
-                if (token == sessionGen.get()) submitFrameLocked(codecType, key, width, height, data, size, hostUs)
+                if (token == sessionGen.get()) {
+                    submitFrameLocked(codecType, key, width, height, data, size, hostUs, epoch, frame)
+                }
             } finally {
                 val recovery = synchronized(inputQueueLock) {
                     recycleFrame(data)
@@ -530,7 +542,17 @@ class VideoDecoder(
         }
     }
 
-    private fun submitFrameLocked(codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray, size: Int, hostUs: Long) {
+    private fun submitFrameLocked(
+        codecType: Int,
+        key: Boolean,
+        width: Int,
+        height: Int,
+        data: ByteArray,
+        size: Int,
+        hostUs: Long,
+        epoch: Int = 0,
+        frame: Int = 0,
+    ) {
         if (codecType == 1 && hevcFallbackRequested) return
         if (codecType == 0) awaitingH264 = false
         if (key && size > 0) {
@@ -609,7 +631,7 @@ class VideoDecoder(
                             }
                             lastKeySubmittedMs = SystemClock.uptimeMillis()
                             DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height, activeStreamGen)
-                            prepareFrameQueuedLocked(true, ptsUs)
+                            prepareFrameQueuedLocked(true, ptsUs, epoch, frame)
                             c2.queueInputBuffer(inIdx2, 0, size, ptsUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
                             finishFrameQueuedLocked()
                             return
@@ -631,7 +653,7 @@ class VideoDecoder(
             }
             DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height, activeStreamGen)
             val flags = if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            prepareFrameQueuedLocked(key, ptsUs)
+            prepareFrameQueuedLocked(key, ptsUs, epoch, frame)
             c.queueInputBuffer(inIdx, 0, size, ptsUs, flags)
             finishFrameQueuedLocked()
 

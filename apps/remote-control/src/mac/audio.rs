@@ -8,8 +8,8 @@ use std::{
     collections::VecDeque,
     ffi::c_void,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime},
@@ -23,7 +23,7 @@ use rc_audio::{
     volume_gain,
 };
 use rc_stream::wire::T_AUDIO_PCM24;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error::TryRecvError};
+use tokio::sync::mpsc::{Receiver, Sender, error::TryRecvError};
 
 use super::codec::{
     CODEC_OPUS, CODEC_PCM24, DownmixResampler, Encoder, FRAME_SAMPLES, MAX_PACKET_BYTES,
@@ -110,6 +110,18 @@ unsafe extern "C" {
     -> i32;
     fn AudioObjectHasProperty(obj: u32, addr: *const PropAddr) -> u8;
     fn AudioObjectIsPropertySettable(obj: u32, addr: *const PropAddr, out_is_settable: *mut u8) -> i32;
+    fn AudioObjectAddPropertyListenerBlock(
+        obj: u32,
+        addr: *const PropAddr,
+        queue: *const c_void,
+        listener: *const c_void,
+    ) -> i32;
+    fn AudioObjectRemovePropertyListenerBlock(
+        obj: u32,
+        addr: *const PropAddr,
+        queue: *const c_void,
+        listener: *const c_void,
+    ) -> i32;
 }
 
 #[link(name = "AudioToolbox", kind = "framework")]
@@ -266,6 +278,10 @@ impl HostVolumeGuard {
         self.last_applied = None;
     }
 
+    pub fn has_target(&self) -> bool {
+        self.target <= 100
+    }
+
     pub fn is_output_silenced(&self) -> bool {
         self.last_reported.is_some_and(|(vol, muted)| muted || vol == 0)
     }
@@ -348,6 +364,7 @@ pub struct CaptureState {
     pub host_volume: AtomicU8,
     pub host_volume_gen: AtomicU32,
     pub red_level: Arc<AtomicU8>,
+    wake: Arc<(Mutex<()>, Condvar)>,
 }
 
 impl CaptureState {
@@ -365,10 +382,92 @@ impl CaptureState {
             host_volume: AtomicU8::new(HOST_VOL_UNCHANGED),
             host_volume_gen: AtomicU32::new(0),
             red_level,
+            wake: Arc::new((Mutex::new(()), Condvar::new())),
         }
     }
 
-    pub fn notify(&self) {}
+    pub fn notify(&self) {
+        let _g = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake.1.notify_all();
+    }
+}
+
+struct VolumeWatch {
+    queue: dispatch2::DispatchRetained<dispatch2::DispatchQueue>,
+    sys_block: block2::RcBlock<dyn Fn(u32, *const c_void)>,
+    dev_block: block2::RcBlock<dyn Fn(u32, *const c_void)>,
+    dev: Option<u32>,
+    dev_addrs: Vec<PropAddr>,
+    sys_registered: bool,
+}
+
+impl VolumeWatch {
+    fn new(wake: Arc<(Mutex<()>, Condvar)>, hw_dirty: Arc<AtomicBool>, dev_dirty: Arc<AtomicBool>) -> Self {
+        let queue = dispatch2::DispatchQueue::new("remote-control.audio.vol", None);
+        let sys_wake = wake.clone();
+        let sys_hw = hw_dirty.clone();
+        let sys_block = block2::RcBlock::new(move |_count: u32, _addrs: *const c_void| {
+            sys_hw.store(true, Ordering::Release);
+            dev_dirty.store(true, Ordering::Release);
+            let _g = sys_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            sys_wake.1.notify_all();
+        });
+        let dev_block = block2::RcBlock::new(move |_count: u32, _addrs: *const c_void| {
+            hw_dirty.store(true, Ordering::Release);
+            let _g = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            wake.1.notify_all();
+        });
+        let mut this = Self { queue, sys_block, dev_block, dev: None, dev_addrs: Vec::new(), sys_registered: false };
+        let sys_addr = PropAddr { selector: DEFAULT_OUTPUT_DEVICE, scope: SCOPE_GLOBAL, element: ELEMENT_MAIN };
+        let q_ptr = (&*this.queue as *const dispatch2::DispatchQueue).cast::<c_void>();
+        let sys_b_ptr = (&*this.sys_block as *const block2::Block<dyn Fn(u32, *const c_void)>).cast::<c_void>();
+        if unsafe { AudioObjectAddPropertyListenerBlock(SYSTEM_OBJECT, &sys_addr, q_ptr, sys_b_ptr) } == 0 {
+            this.sys_registered = true;
+        }
+        this.rebind_device();
+        this
+    }
+
+    fn rebind_device(&mut self) {
+        let q_ptr = (&*self.queue as *const dispatch2::DispatchQueue).cast::<c_void>();
+        let dev_b_ptr = (&*self.dev_block as *const block2::Block<dyn Fn(u32, *const c_void)>).cast::<c_void>();
+        if let Some(old_dev) = self.dev.take() {
+            for addr in self.dev_addrs.drain(..) {
+                unsafe { AudioObjectRemovePropertyListenerBlock(old_dev, &addr, q_ptr, dev_b_ptr) };
+            }
+        }
+        let Some(dev) = default_output_device() else { return };
+        let candidates = [
+            PropAddr { selector: VIRTUAL_MAIN_VOLUME, scope: SCOPE_OUTPUT, element: ELEMENT_MAIN },
+            PropAddr { selector: VOLUME_SCALAR, scope: SCOPE_OUTPUT, element: ELEMENT_MAIN },
+            PropAddr { selector: MUTE, scope: SCOPE_OUTPUT, element: ELEMENT_MAIN },
+        ];
+        for addr in candidates {
+            if unsafe { AudioObjectHasProperty(dev, &addr) } != 0
+                && unsafe { AudioObjectAddPropertyListenerBlock(dev, &addr, q_ptr, dev_b_ptr) } == 0
+            {
+                self.dev_addrs.push(addr);
+            }
+        }
+        self.dev = Some(dev);
+    }
+}
+
+impl Drop for VolumeWatch {
+    fn drop(&mut self) {
+        let q_ptr = (&*self.queue as *const dispatch2::DispatchQueue).cast::<c_void>();
+        let dev_b_ptr = (&*self.dev_block as *const block2::Block<dyn Fn(u32, *const c_void)>).cast::<c_void>();
+        if let Some(dev) = self.dev.take() {
+            for addr in self.dev_addrs.drain(..) {
+                unsafe { AudioObjectRemovePropertyListenerBlock(dev, &addr, q_ptr, dev_b_ptr) };
+            }
+        }
+        if self.sys_registered {
+            let sys_b_ptr = (&*self.sys_block as *const block2::Block<dyn Fn(u32, *const c_void)>).cast::<c_void>();
+            let sys_addr = PropAddr { selector: DEFAULT_OUTPUT_DEVICE, scope: SCOPE_GLOBAL, element: ELEMENT_MAIN };
+            unsafe { AudioObjectRemovePropertyListenerBlock(SYSTEM_OBJECT, &sys_addr, q_ptr, sys_b_ptr) };
+        }
+    }
 }
 
 pub enum CaptureEvent<'a> {
@@ -442,6 +541,9 @@ pub struct CaptureLoop;
 impl CaptureLoop {
     /// Runs the capture loop and emits encoded audio packets and host speaker volume/mute updates.
     pub fn run(shared: &CaptureState, mut emit: impl FnMut(CaptureEvent<'_>) -> bool) -> Result<()> {
+        let hw_dirty = Arc::new(AtomicBool::new(false));
+        let dev_dirty = Arc::new(AtomicBool::new(false));
+        let mut vol_watch = VolumeWatch::new(Arc::clone(&shared.wake), Arc::clone(&hw_dirty), Arc::clone(&dev_dirty));
         let mut vol_guard = HostVolumeGuard::new();
         let mut last_vol_gen = shared.host_volume_gen.load(Ordering::Relaxed);
         let init_state = match vol_guard.set_target(shared.host_volume.load(Ordering::Relaxed)) {
@@ -479,10 +581,32 @@ impl CaptureLoop {
             {
                 return Ok(());
             }
+            if dev_dirty.swap(false, Ordering::AcqRel) {
+                vol_watch.rebind_device();
+            }
             if !shared.enabled.load(Ordering::Relaxed) {
                 tap_recovery = TapRecovery::default();
-                std::thread::sleep(Duration::from_millis(50));
-                if last_idle_poll.elapsed() >= Duration::from_secs(1) {
+                let wait = if vol_guard.has_target() {
+                    Duration::from_secs(1).saturating_sub(last_idle_poll.elapsed())
+                } else {
+                    Duration::from_secs(60)
+                };
+                if !wait.is_zero() && !hw_dirty.load(Ordering::Acquire) {
+                    let guard = shared.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = shared.wake.1.wait_timeout_while(guard, wait, |_| {
+                        !shared.stop.load(Ordering::Relaxed)
+                            && !shared.enabled.load(Ordering::Relaxed)
+                            && shared.host_volume_gen.load(Ordering::Relaxed) == last_vol_gen
+                            && !hw_dirty.load(Ordering::Acquire)
+                            && !dev_dirty.load(Ordering::Acquire)
+                    });
+                }
+                if dev_dirty.swap(false, Ordering::AcqRel) {
+                    vol_watch.rebind_device();
+                }
+                let need_poll = hw_dirty.swap(false, Ordering::AcqRel)
+                    || (vol_guard.has_target() && last_idle_poll.elapsed() >= Duration::from_secs(1));
+                if need_poll {
                     last_idle_poll = Instant::now();
                     if let Some((volume, muted)) = vol_guard.poll()
                         && !emit(CaptureEvent::HostState { volume, muted })
@@ -614,13 +738,20 @@ impl CaptureLoop {
                     }
                     last_tap_cb = cb;
                 }
-                if last_dev_check.elapsed().unwrap_or(Duration::MAX) >= Duration::from_secs(1) {
-                    last_dev_check = SystemTime::now();
+                if dev_dirty.swap(false, Ordering::AcqRel) {
+                    vol_watch.rebind_device();
+                }
+                let hw_changed = hw_dirty.swap(false, Ordering::AcqRel);
+                let tick_1s = last_dev_check.elapsed().unwrap_or(Duration::MAX) >= Duration::from_secs(1);
+                if hw_changed || (tick_1s && vol_guard.has_target()) {
                     if let Some((volume, muted)) = vol_guard.poll()
                         && !emit(CaptureEvent::HostState { volume, muted })
                     {
                         return Ok(());
                     }
+                }
+                if tick_1s {
+                    last_dev_check = SystemTime::now();
                     if let CaptureGuard::Tap(tap) = &mut cap && tap.format_changed() {
                         log!("audio capture: output device or tap format changed; reopening");
                         break 'reopen;
@@ -685,7 +816,7 @@ impl CaptureLoop {
 
 /// Reads framed lossless PCM24 packets from a `STREAM_AUDIO` unidirectional QUIC stream
 /// and forwards them into the viewer's audio player channel.
-pub async fn recv_lossless_stream(mut r: RecvStream, tx: UnboundedSender<Bytes>) {
+pub async fn recv_lossless_stream(mut r: RecvStream, tx: Sender<Bytes>) {
     let mut len_buf = [0u8; 4];
     loop {
         if r.read_exact(&mut len_buf).await.is_err() {
@@ -704,20 +835,53 @@ pub async fn recv_lossless_stream(mut r: RecvStream, tx: UnboundedSender<Bytes>)
             continue;
         }
         body[0] = T_AUDIO_PCM24;
-        if tx.send(Bytes::from(body)).is_err() {
+        if !crate::uni_demux::offer_audio(&tx, Bytes::from(body)) {
             let _ = r.stop(0u32.into());
             break;
         }
     }
 }
 
-fn drain_rx(rx: &mut UnboundedReceiver<Bytes>) -> bool {
-    loop {
-        match rx.try_recv() {
-            Ok(_) => {}
-            Err(TryRecvError::Empty) => return true,
-            Err(TryRecvError::Disconnected) => return false,
+/// Config changes, reset and stop can wake a player even without any packets.
+pub(crate) struct PlaybackSignal {
+    control: super::PlayerSignal,
+    wake: tokio::sync::Notify,
+}
+
+enum PlayerEvent { Packet(Bytes), Control, Timeout, Closed }
+
+impl PlaybackSignal {
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self { control: super::PlayerSignal::new()?, wake: tokio::sync::Notify::new() })
+    }
+    pub(crate) fn notify(&self) { self.wake.notify_one(); }
+    pub(crate) fn request_stop(&self) { self.control.request_stop(); self.notify(); }
+    pub(crate) fn request_reset(&self) { self.control.request_reset(); self.notify(); }
+
+    async fn wait(&self, rx: &mut Receiver<Bytes>, until: Option<Instant>) -> PlayerEvent {
+        let timer = async {
+            match until {
+                Some(t) => tokio::time::sleep_until(t.into()).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = self.wake.notified() => PlayerEvent::Control,
+            _ = timer => PlayerEvent::Timeout,
+            p = rx.recv() => p.map_or(PlayerEvent::Closed, PlayerEvent::Packet),
         }
+    }
+
+    // Packets arriving during a device failure are stale by the next attempt.
+    // Their arrival must not shorten the backoff; stop and channel closure can.
+    async fn retry(&self, rx: &mut Receiver<Bytes>, delay: Duration) -> bool {
+        let until = Instant::now() + delay;
+        while !self.control.stop.load(Ordering::Acquire) && !rx.is_closed() {
+            if Instant::now() >= until { return true; }
+            if matches!(self.wait(rx, Some(until)).await, PlayerEvent::Closed) { break; }
+        }
+        false
     }
 }
 
@@ -750,10 +914,59 @@ fn fade_out_tail(pcm_queue: &mut VecDeque<f32>, rate: u32, ch: usize) {
 
 // ---- playback
 
-/// Samples waiting for the output unit (interleaved stereo f32). The render
-/// callback takes from the front; what it finds missing plays as silence.
+/// One playback worker publishes interleaved samples; one output callback
+/// consumes them. Only their respective owners advance the two cursors.
 struct Ring {
-    q: Mutex<VecDeque<f32>>,
+    slots: Box<[AtomicU32]>,
+    read: AtomicUsize,
+    written: AtomicUsize,
+}
+
+impl Ring {
+    fn new(min_samples: usize) -> Self {
+        let cap = min_samples.max(2).next_power_of_two();
+        Self {
+            slots: (0..cap).map(|_| AtomicU32::new(0)).collect(),
+            read: AtomicUsize::new(0),
+            written: AtomicUsize::new(0),
+        }
+    }
+
+    // Called by the producer. The consumer can only make more room.
+    fn queued(&self) -> usize {
+        self.written.load(Ordering::Relaxed).wrapping_sub(self.read.load(Ordering::Acquire))
+    }
+
+    fn push(&self, samples: impl Iterator<Item = f32>, limit: usize) -> usize {
+        let w = self.written.load(Ordering::Relaxed);
+        let occupied = w.wrapping_sub(self.read.load(Ordering::Acquire));
+        let room = self.slots.len().saturating_sub(occupied);
+        let mask = self.slots.len() - 1;
+        let mut n = 0;
+        for sample in samples.take(room.min(limit)) {
+            self.slots[w.wrapping_add(n) & mask].store(sample.to_bits(), Ordering::Relaxed);
+            n += 1;
+        }
+        self.written.store(w.wrapping_add(n), Ordering::Release);
+        n
+    }
+
+    fn render(&self, dst: &mut [f32]) {
+        let r = self.read.load(Ordering::Relaxed);
+        let available = self.written.load(Ordering::Acquire).wrapping_sub(r);
+        let n = dst.len().min(available);
+        let mask = self.slots.len() - 1;
+        for (i, sample) in dst.iter_mut().take(n).enumerate() {
+            *sample = f32::from_bits(self.slots[r.wrapping_add(i) & mask].load(Ordering::Relaxed));
+        }
+        dst[n..].fill(0.0);
+        self.read.store(r.wrapping_add(n), Ordering::Release);
+    }
+
+    // Only after a successful AudioOutputUnitStop (or before first start).
+    fn clear_stopped(&self) {
+        self.read.store(self.written.load(Ordering::Relaxed), Ordering::Release);
+    }
 }
 
 unsafe extern "C" fn render(
@@ -764,41 +977,40 @@ unsafe extern "C" fn render(
     frames: u32,
     data: *mut AudioBufferList,
 ) -> i32 {
-    let ring = unsafe { &*(refcon as *const Ring) };
+    if refcon.is_null() || data.is_null() { return 0; }
+    // SAFETY: Output owns this stable Arc allocation until the unit is disposed.
+    let ring = unsafe { &*refcon.cast::<Ring>() };
+    // SAFETY: CoreAudio lends the output buffer list exclusively for this callback.
     let list = unsafe { &mut *data };
-    if list.count == 0 {
-        return 0;
-    }
+    if list.count == 0 { return 0; }
     let b = &mut list.buffers[0];
-    let n = (frames as usize * 2).min(b.size as usize / 4);
-    let out = unsafe { std::slice::from_raw_parts_mut(b.data as *mut f32, n) };
-    let mut q = ring.q.lock().unwrap_or_else(|e| e.into_inner());
-    let (s1, s2) = q.as_slices();
-    let take1 = s1.len().min(n);
-    out[..take1].copy_from_slice(&s1[..take1]);
-    let take2 = s2.len().min(n - take1);
-    if take2 > 0 {
-        out[take1..take1 + take2].copy_from_slice(&s2[..take2]);
-    }
-    let total = take1 + take2;
-    if total < n {
-        out[total..n].fill(0.0);
-    }
-    q.drain(..total);
+    let ptr = b.data.cast::<f32>();
+    if ptr.is_null() || !ptr.is_aligned() { return 0; }
+    let n = (frames as usize).min(b.size as usize / (4 * CHANNELS)) * CHANNELS;
+    // SAFETY: the unit uses interleaved stereo f32; n is within mDataByteSize.
+    ring.render(unsafe { std::slice::from_raw_parts_mut(ptr, n) });
     0
 }
 
 /// The default output audio unit (it follows the system's output device).
 struct Output {
     unit: *mut c_void,
-    ring: *const Ring,
-    rate: u32,
+    ring: Arc<Ring>,
     running: bool,
 }
 
 const CHANNELS: usize = 2;
 
-impl Output {
+// The playback loop can also be exercised with an in-memory output device.
+trait PlaybackOutput: Sized {
+    fn open(rate: u32) -> Result<Self>;
+    fn ring(&self) -> &Ring;
+    fn start(&mut self) -> Result<()>;
+    fn stop(&mut self) -> Result<()>;
+    fn refresh_device_rate();
+}
+
+impl PlaybackOutput for Output {
     fn open(rate: u32) -> Result<Output> {
         let desc = ComponentDesc {
             kind: fcc(b"auou"),
@@ -807,6 +1019,8 @@ impl Output {
             flags: 0,
             flags_mask: 0,
         };
+        // SAFETY: these C layouts match the audio-unit properties; the callback
+        // refcon is retained by Output across initialization, running and disposal.
         unsafe {
             let comp = AudioComponentFindNext(std::ptr::null_mut(), &desc);
             if comp.is_null() {
@@ -817,8 +1031,8 @@ impl Output {
             if st != 0 || unit.is_null() {
                 bail!("AudioComponentInstanceNew: {st}");
             }
-            let ring = Arc::into_raw(Arc::new(Ring { q: Mutex::new(VecDeque::new()) }));
-            let out = Output { unit, ring, rate, running: false };
+            let ring = Arc::new(Ring::new((rate as usize / 5) * CHANNELS));
+            let out = Output { unit, ring, running: false };
             let fmt = StreamDesc {
                 sample_rate: rate as f64,
                 format_id: fcc(b"lpcm"),
@@ -835,7 +1049,7 @@ impl Output {
             if st != 0 {
                 bail!("output stream format {rate} Hz: {st}");
             }
-            let cb = RenderCallbackStruct { proc_: render, refcon: ring as *mut c_void };
+            let cb = RenderCallbackStruct { proc_: render, refcon: Arc::as_ptr(&out.ring) as *mut c_void };
             // kAudioUnitProperty_SetRenderCallback, input scope, bus 0.
             let st = AudioUnitSetProperty(unit, 23, 1, 0, &cb as *const _ as *const c_void, std::mem::size_of::<RenderCallbackStruct>() as u32);
             if st != 0 {
@@ -849,17 +1063,15 @@ impl Output {
         }
     }
 
-    fn ring(&self) -> &Ring {
-        unsafe { &*self.ring }
-    }
+    fn ring(&self) -> &Ring { &self.ring }
 
-    /// Frames queued and not played yet.
-    fn padding(&self) -> usize {
-        self.ring().q.lock().unwrap().len() / CHANNELS
+    fn refresh_device_rate() {
+        if let Some((_, r)) = default_render_rate() { super::config::set_viewer_rate_hz(r); }
     }
 
     fn start(&mut self) -> Result<()> {
         if !self.running {
+            // SAFETY: this unit is initialized and its callback context is alive.
             let st = unsafe { AudioOutputUnitStart(self.unit) };
             if st != 0 {
                 bail!("AudioOutputUnitStart: {st}");
@@ -869,22 +1081,26 @@ impl Output {
         Ok(())
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self) -> Result<()> {
         if self.running {
-            unsafe { AudioOutputUnitStop(self.unit) };
+            // SAFETY: stop this owned unit before reusing the consumer cursor.
+            let st = unsafe { AudioOutputUnitStop(self.unit) };
+            if st != 0 { bail!("AudioOutputUnitStop: {st}"); }
             self.running = false;
         }
-        self.ring().q.lock().unwrap().clear();
+        self.ring.clear_stopped();
+        Ok(())
     }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
+        // SAFETY: the unit belongs to this Output; dispose it before dropping
+        // the callback's ring, including after a partially successful start.
         unsafe {
             AudioOutputUnitStop(self.unit);
             AudioUnitUninitialize(self.unit);
             AudioComponentInstanceDispose(self.unit);
-            drop(Arc::from_raw(self.ring));
         }
     }
 }
@@ -894,93 +1110,82 @@ pub struct Player;
 impl Player {
     /// Runs the audio player with an explicit `reset` signal (set on reconnect or
     /// host handoff so sequence numbers restarting from 0 are accepted immediately).
-    pub fn run_with_reset(mut rx: UnboundedReceiver<Bytes>, signal: Arc<super::PlayerSignal>) {
-        if let Err(e) = Self::run_inner(&mut rx, &signal.stop, &signal.reset) {
+    pub(crate) fn run_with_reset(mut rx: Receiver<Bytes>, signal: Arc<PlaybackSignal>) {
+        if let Err(e) = Self::run_inner::<Output>(&mut rx, &signal) {
             log!("audio playback ended: {e:#}");
         }
     }
 
-    fn run_inner(rx: &mut UnboundedReceiver<Bytes>, stop: &AtomicBool, reset: &AtomicBool) -> Result<()> {
+    fn run_inner<D: PlaybackOutput>(rx: &mut Receiver<Bytes>, signal: &PlaybackSignal) -> Result<()> {
+        let rt = tokio::runtime::Handle::current(); // Called on this runtime's blocking pool.
+        let (stop, reset) = (&signal.control.stop, &signal.control.reset);
+        let mut first = None;
         let mut playout = AudioPlayout::new(false)?;
         let mut resampler = DownmixResampler::new();
         let mut pcm_queue: VecDeque<f32> = VecDeque::new();
         let mut pcm24_f32: Vec<f32> = Vec::new();
         let mut resampled_buf: Vec<f32> = Vec::new();
 
-        while !stop.load(Ordering::Relaxed) {
+        D::refresh_device_rate();
+        while !stop.load(Ordering::Acquire) && !rx.is_closed() {
             if reset.swap(false, Ordering::AcqRel) {
                 playout.reset();
-                pcm_queue.clear();
-                resampler.reset();
+                first = None;
+            }
+            if !super::config::playback_enabled() {
+                playout.reset();
+                first = None;
+            }
+            if first.is_none() && !playout.has_pending() {
+                match rt.block_on(signal.wait(rx, None)) {
+                    PlayerEvent::Packet(p) if super::config::playback_enabled() && parse_wire_packets(&p).is_some() => first = Some(p),
+                    PlayerEvent::Closed => return Ok(()),
+                    _ => {}
+                }
+                continue;
             }
             // The unit plays our rate; CoreAudio converts to the device's.
             let active_rate = playout.active_rate();
-            let mut out = match Output::open(active_rate) {
+            let mut out = match D::open(active_rate) {
                 Ok(o) => o,
                 Err(e) => {
                     log!("audio playback: {e:#}");
-                    if !drain_rx(rx) {
-                        return Ok(());
-                    }
-                    std::thread::sleep(Duration::from_millis(500));
+                    first = None;
+                    playout.reset();
+                    if !rt.block_on(signal.retry(rx, Duration::from_millis(500))) { return Ok(()); }
                     continue;
                 }
             };
-            if let Some((_, r)) = default_render_rate() {
-                super::config::set_viewer_rate_hz(r);
-            }
+            D::refresh_device_rate();
             log!("audio playback: {active_rate} Hz, 2 ch (F32, default output)");
             super::config::set_active_rate_hz(active_rate);
-            let fmt_rate = out.rate;
+            let fmt_rate = active_rate;
             let dev_ch = CHANNELS;
             let buffer_frames = fmt_rate as usize / 5; // 200 ms
-            if super::config::viewer_enabled() {
-                out.start()?;
-            }
-
             resampler.reset();
             pcm_queue.clear();
-            playout.on_device_reopened();
+            // A rate-changing packet was already queued with its priming deadline.
+            if !playout.has_pending() { playout.on_device_reopened(); }
             let mut last_dev_check = Instant::now();
-            let mut cur_gain = if out.running { volume_gain(super::config::viewer_volume()) } else { 0.0 };
+            let mut cur_gain = 0.0;
             let dev_10ms_floats = (fmt_rate as usize / 100).max(1) * dev_ch;
             let max_queue_floats = dev_10ms_floats * 12;
 
-            'reopen: while !stop.load(Ordering::Relaxed) {
-                if reset.swap(false, Ordering::AcqRel) {
+            let mut retry_device = false;
+            'reopen: while !stop.load(Ordering::Acquire) && !rx.is_closed() {
+                if reset.load(Ordering::Acquire) || !super::config::playback_enabled() {
+                    first = None;
                     playout.reset();
-                    pcm_queue.clear();
-                    resampler.reset();
+                    break;
                 }
 
-                if !super::config::viewer_enabled() {
-                    if !drain_rx(rx) {
-                        return Ok(());
-                    }
-                    out.stop();
-                    cur_gain = 0.0;
-                    playout.reset();
-                    pcm_queue.clear();
-                    resampler.reset();
-                    std::thread::sleep(Duration::from_millis(40));
-                    continue 'reopen;
-                }
-
-                if !out.running {
-                    if let Some((_, r)) = default_render_rate() {
-                        super::config::set_viewer_rate_hz(r);
-                    }
-                    last_dev_check = Instant::now();
-                    out.start()?;
-                }
-
-                loop {
-                    match rx.try_recv() {
+                for _ in 0..crate::uni_demux::AUDIO_PACKETS {
+                    match first.take().map_or_else(|| rx.try_recv(), Ok) {
                         Ok(d) => {
                             let Some(pkts) = parse_wire_packets(&d) else {
                                 continue;
                             };
-                            if !super::config::viewer_enabled() {
+                            if !super::config::playback_enabled() {
                                 continue;
                             }
                             let now = Instant::now();
@@ -1008,7 +1213,7 @@ impl Player {
                     }
                 }
 
-                let padding = out.padding();
+                let padding = out.ring().queued() / CHANNELS;
                 let now = Instant::now();
                 playout.tick_and_prime(now);
                 let target_frames =
@@ -1047,7 +1252,7 @@ impl Player {
                         let drop_n = ((pcm_queue.len() - max_queue_floats) / dev_ch) * dev_ch;
                         pcm_queue.drain(..drop_n);
                     }
-                    let _ = playout.check_idle(now, pcm_queue.is_empty(), padding == 0);
+                    playout.check_idle(now, pcm_queue.is_empty(), padding == 0);
                 }
 
                 let avail = target_frames.saturating_sub(padding);
@@ -1055,44 +1260,48 @@ impl Player {
                 if frames_to_write > 0 {
                     let n_floats = frames_to_write * dev_ch;
                     let target_gain = volume_gain(super::config::viewer_volume());
-                    let (s1, s2) = pcm_queue.as_slices();
-                    let take1 = s1.len().min(n_floats);
-                    let take2 = n_floats - take1;
-                    let mut q = out.ring().q.lock().unwrap();
-                    if cur_gain == 1.0 && target_gain == 1.0 {
-                        q.extend(&s1[..take1]);
-                        if take2 > 0 {
-                            q.extend(&s2[..take2]);
-                        }
-                    } else {
-                        let step = gain_step_15ms(fmt_rate);
-                        let mut src = s1[..take1].iter().chain(&s2[..take2]);
-                        for _ in 0..frames_to_write {
-                            let g = next_gain(&mut cur_gain, target_gain, step);
-                            for _ in 0..dev_ch {
-                                q.push_back(*src.next().unwrap_or(&0.0) * g);
-                            }
-                        }
+                    let step = gain_step_15ms(fmt_rate);
+                    let mut gain = cur_gain;
+                    let samples = pcm_queue.iter().enumerate().map(|(i, sample)| {
+                        if i % dev_ch == 0 { gain = next_gain(&mut cur_gain, target_gain, step); }
+                        *sample * gain
+                    });
+                    let written = out.ring().push(samples, n_floats);
+                    pcm_queue.drain(..written);
+                    if let Err(e) = out.start() {
+                        log!("audio playback start: {e:#}; reopening output");
+                        retry_device = true;
+                        break;
                     }
-                    drop(q);
-                    pcm_queue.drain(..n_floats);
                 } else if playout.is_primed() && padding == 0 && pcm_queue.is_empty() {
                     playout.arm_underrun();
                 }
 
                 if last_dev_check.elapsed() >= Duration::from_secs(1) {
                     last_dev_check = Instant::now();
-                    if let Some((_, r)) = default_render_rate() {
-                        super::config::set_viewer_rate_hz(r);
-                    }
+                    D::refresh_device_rate();
                 }
 
-                std::thread::sleep(Duration::from_millis(4));
+                if !playout.has_pending() && pcm_queue.is_empty() && padding == 0 && frames_to_write == 0
+                    && playout.last_rx_at().is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(120))
+                {
+                    if let Err(e) = out.stop() {
+                        log!("audio playback stop: {e:#}; reopening output");
+                        retry_device = true;
+                    }
+                    playout.reset();
+                    break;
+                }
+                // Keep servicing the device without the former 250 Hz lock/poll loop.
+                let ms = if padding >= fmt_rate as usize / 100 { 10 } else { 8 };
+                std::thread::sleep(Duration::from_millis(ms));
             }
 
             drop(out);
-            if !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(80));
+            if retry_device {
+                first = None;
+                playout.reset();
+                if !rt.block_on(signal.retry(rx, Duration::from_millis(250))) { return Ok(()); }
             }
         }
         Ok(())
@@ -1102,6 +1311,162 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_ring_full_empty_wrap_and_clear() {
+        let ring = Ring::new(4);
+        let mut dst = [1.0; 3];
+        ring.render(&mut dst);
+        assert_eq!(dst, [0.0; 3]);
+        // Cross both the backing array boundary and usize counter rollover.
+        ring.read.store(usize::MAX - 1, Ordering::Relaxed);
+        ring.written.store(usize::MAX - 1, Ordering::Relaxed);
+        assert_eq!(ring.push([1., 2., 3., 4., 5.].into_iter(), 5), 4);
+        assert_eq!(ring.push([9.].into_iter(), 1), 0);
+        ring.render(&mut dst);
+        assert_eq!(dst, [1., 2., 3.]);
+        assert_eq!(ring.push([5., 6., 7.].into_iter(), 2), 2);
+        ring.render(&mut dst);
+        assert_eq!(dst, [4., 5., 6.]);
+        ring.push([7., 8.].into_iter(), 2);
+        ring.clear_stopped();
+        assert_eq!(ring.queued(), 0);
+        ring.push([9.].into_iter(), 1);
+        ring.render(&mut dst);
+        assert_eq!(dst, [9., 0., 0.]);
+    }
+
+    #[test]
+    fn audio_ring_concurrent_samples_remain_in_order() {
+        let ring = Ring::new(32);
+        std::thread::scope(|scope| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let ring = &ring;
+            scope.spawn(move || {
+                let mut i = 1;
+                while i <= 32_768 {
+                    let n = ring.push((i..=32_768).map(|n| n as f32), 13);
+                    i += n;
+                    if n == 0 { assert!(Instant::now() < deadline); std::thread::yield_now(); }
+                }
+            });
+            let mut expected = 1;
+            let mut dst = [0.0; 7];
+            while expected <= 32_768 {
+                ring.render(&mut dst);
+                for sample in dst.into_iter().take_while(|s| *s != 0.) {
+                    assert_eq!(sample, expected as f32);
+                    expected += 1;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn audio_idle_wakes_on_packet_control_and_close() {
+        let signal = PlaybackSignal::new().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(Bytes::from_static(b"x")).unwrap();
+        assert!(matches!(signal.wait(&mut rx, None).await, PlayerEvent::Packet(p) if p == &b"x"[..]));
+        signal.notify();
+        assert!(matches!(signal.wait(&mut rx, None).await, PlayerEvent::Control));
+        signal.request_reset();
+        assert!(matches!(signal.wait(&mut rx, None).await, PlayerEvent::Control));
+        assert!(signal.control.reset.swap(false, Ordering::Acquire));
+        drop(tx);
+        assert!(matches!(signal.wait(&mut rx, None).await, PlayerEvent::Closed));
+    }
+
+    #[tokio::test]
+    async fn audio_player_recovers_after_first_start_and_idle_restart_failures() {
+        static OPENS: AtomicUsize = AtomicUsize::new(0);
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        static IDLES: AtomicUsize = AtomicUsize::new(0);
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct Fake { ring: Ring, attempt: usize, running: bool }
+        impl PlaybackOutput for Fake {
+            fn open(_: u32) -> Result<Self> {
+                let attempt = OPENS.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(Self { ring: Ring::new(4096), attempt, running: false })
+            }
+            fn ring(&self) -> &Ring { &self.ring }
+            fn start(&mut self) -> Result<()> {
+                if self.attempt % 2 != 0 { bail!("simulated device switch"); }
+                // Consume the rendered samples without starting an audio unit.
+                self.ring.render(&mut [0.0; 4096]);
+                if !self.running {
+                    self.running = true;
+                    STARTS.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            fn stop(&mut self) -> Result<()> {
+                if self.running { IDLES.fetch_add(1, Ordering::SeqCst); }
+                Ok(())
+            }
+            fn refresh_device_rate() {}
+        }
+        impl Drop for Fake {
+            fn drop(&mut self) { DROPS.fetch_add(1, Ordering::SeqCst); }
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let signal = Arc::new(PlaybackSignal::new().unwrap());
+        let player = signal.clone();
+        let worker = tokio::task::spawn_blocking(move || Player::run_inner::<Fake>(&mut rx, &player));
+        let mut seq = 0u16;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            for burst in 1..=2 {
+                while STARTS.load(Ordering::SeqCst) < burst {
+                    let mut p = vec![0; 8 + 480 * 2 * 3];
+                    p[0] = T_AUDIO_PCM24;
+                    p[1..3].copy_from_slice(&seq.to_be_bytes());
+                    p[3] = 2;
+                    p[4..8].copy_from_slice(&48_000u32.to_be_bytes());
+                    tx.send(p.into()).await.unwrap();
+                    seq = seq.wrapping_add(1);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                while IDLES.load(Ordering::SeqCst) < burst {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }).await.unwrap();
+        signal.request_stop(); // The sender is still alive and no more packets arrive.
+        tokio::time::timeout(Duration::from_secs(1), worker).await.unwrap().unwrap().unwrap();
+        assert_eq!(OPENS.load(Ordering::SeqCst), 4);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 4);
+        assert_eq!(STARTS.load(Ordering::SeqCst), 2);
+        assert_eq!(IDLES.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn audio_reopen_has_a_backoff_and_wakes_for_stop_or_close() {
+        let signal = PlaybackSignal::new().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(Bytes::new()).unwrap();
+        let start = Instant::now();
+        assert!(signal.retry(&mut rx, Duration::from_millis(10)).await);
+        assert!(start.elapsed() >= Duration::from_millis(10));
+        assert!(rx.try_recv().is_err());
+        let long = Duration::from_secs(60);
+        let (retry, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(signal.retry(&mut rx, long), async {
+                tokio::task::yield_now().await;
+                signal.request_stop();
+            })
+        }).await.unwrap();
+        assert!(!retry);
+        let signal = PlaybackSignal::new().unwrap();
+        let (retry, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(signal.retry(&mut rx, long), async {
+                tokio::task::yield_now().await;
+                drop(tx);
+            })
+        }).await.unwrap();
+        assert!(!retry);
+    }
 
     #[test]
     fn should_use_tap_is_on_demand_until_verified() {

@@ -5,11 +5,6 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-#[cfg(windows)]
-use std::os::windows::{
-    fs::MetadataExt,
-    io::{AsRawHandle, FromRawHandle, OwnedHandle},
-};
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
@@ -19,6 +14,13 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+#[cfg(windows)]
+use std::os::windows::{
+    fs::{MetadataExt, OpenOptionsExt},
+    io::{AsRawHandle, FromRawHandle, OwnedHandle},
+};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
@@ -55,7 +57,7 @@ const MANIFESTS: &[&str] = &[
 ];
 #[cfg(windows)]
 const EXE: &str = "rc-easytier.exe";
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const EXE: &str = "rc-easytier";
 const PIN: &str = "verified.json";
 // Protected DACL: SYSTEM and Administrators full control, Built-in Users read-only
@@ -124,13 +126,12 @@ fn user_local_dir() -> Result<PathBuf> {
     Ok(dir.join("RemoteControl").join("plugins").join("easytier"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn user_local_dir() -> Result<PathBuf> {
     let dir = crate::service::user_data_dir();
     ensure!(dir.is_absolute(), "无效的用户目录");
     Ok(dir.join("plugins").join("easytier"))
 }
-
 #[cfg(windows)]
 fn program_data_base() -> Result<PathBuf> {
     let base = std::env::var_os("ProgramData")
@@ -157,6 +158,11 @@ fn plugin_dir() -> Result<(PathBuf, bool)> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn plugin_dir() -> Result<(PathBuf, bool)> {
+    Ok((user_local_dir()?, false))
+}
+
 #[cfg(target_os = "linux")]
 fn plugin_dir() -> Result<(PathBuf, bool)> {
     Ok((user_local_dir()?, is_privileged()?))
@@ -172,13 +178,12 @@ fn check_not_reparse(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn check_not_reparse(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(!meta.file_type().is_symlink(), "插件路径不能是符号链接");
     Ok(())
 }
-
 #[cfg(windows)]
 fn check_privileged_owner(path: &Path) -> Result<()> {
     let wpath = HSTRING::from(path.as_os_str());
@@ -279,9 +284,18 @@ fn ensure_dir(dir: &Path, privileged: bool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+fn room_dir(service: bool) -> Result<PathBuf> {
+    if service || is_privileged()? { program_data_dir() } else { user_local_dir() }
+}
+
+#[cfg(unix)]
+fn room_dir(_service: bool) -> Result<PathBuf> {
+    user_local_dir()
+}
+
+#[cfg(unix)]
 fn check_owner_and_mode(path: &Path, require_dir: bool) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(path)?;
     ensure!(!meta.file_type().is_symlink(), "插件路径不能是符号链接");
     if require_dir {
@@ -293,9 +307,8 @@ fn check_owner_and_mode(path: &Path, require_dir: bool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn ensure_dir(dir: &Path, _privileged: bool) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if fs::symlink_metadata(dir).is_err() {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
@@ -309,9 +322,8 @@ fn ensure_dir(dir: &Path, _privileged: bool) -> Result<()> {
 }
 
 fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut opts = fs::OpenOptions::new();
         opts.write(true)
             .create_new(true)
@@ -321,12 +333,75 @@ fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
         crate::store::write_atomic(path, content)
     }
 }
 
+pub(crate) fn is_valid_peer_url(peer: &str) -> bool {
+    if peer.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((scheme, rest)) = peer.split_once("://") else {
+        return false;
+    };
+    let allow_path = match scheme {
+        "tcp" | "udp" | "wg" | "quic" => false,
+        "ws" | "wss" => true,
+        _ => return false,
+    };
+    if rest.contains(['?', '#', '@']) {
+        return false;
+    }
+    let authority = if allow_path {
+        rest.split_once('/').map_or(rest, |(auth, _)| auth)
+    } else {
+        if rest.contains('/') {
+            return false;
+        }
+        rest
+    };
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || !port.parse::<u16>().is_ok_and(|p| p != 0)
+    {
+        return false;
+    }
+    if host.starts_with('[') {
+        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        inner.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        !host.contains([':', '[', ']'])
+    }
+}
+
+pub(crate) fn parse_custom_peers(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；')) {
+        let tok = tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let normalized = match tok.split_once("://") {
+            Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
+            None => tok.to_owned(),
+        };
+        if !out.iter().any(|existing| existing == &normalized) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+pub(crate) fn first_invalid_peer<'a>(peers: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    peers.into_iter().find(|p| !is_valid_peer_url(p))
+}
 pub(crate) const PUBLIC_PEERS: &[(&str, &str, &str)] = &[
     ("浙江电信", "ZJ Telecom", "tcp://ros.scpsl.com.cn:11010"),
     ("张家口", "Zhangjiakou", "tcp://boi.de5.net:11010"),
@@ -370,18 +445,7 @@ impl Room {
         }
     }
     pub fn local(me: EndpointId, service: bool) -> Result<Self> {
-        #[cfg(windows)]
-        let dir = if service || is_privileged()? {
-            program_data_dir()?
-        } else {
-            user_local_dir()?
-        };
-        #[cfg(target_os = "linux")]
-        let dir = {
-            let _ = service;
-            user_local_dir()?
-        };
-        Self::read(&dir, me)
+        Self::read(&room_dir(service)?, me)
     }
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -389,27 +453,16 @@ impl Room {
             "请填写房间名和密码"
         );
         ensure!(
-            !self.peers.is_empty()
-                && self
-                    .peers
-                    .iter()
-                    .all(|p| reqwest::Url::parse(p).is_ok_and(|u| matches!(
-                        u.scheme(),
-                        "tcp" | "udp"
-                    ) && u.host().is_some()
-                        && u.port().is_some()
-                        && u.username().is_empty()
-                        && u.password().is_none()
-                        && u.query().is_none()
-                        && u.fragment().is_none())),
-            "节点须为 tcp:// 或 udp:// 地址并带端口"
+            !self.peers.is_empty() && self.peers.iter().all(|p| is_valid_peer_url(p)),
+            "节点须为 tcp/udp/ws/wss/wg/quic 地址并带端口"
         );
         Ok(())
     }
     pub fn code(&self) -> Result<String> {
         self.validate()?;
-        let bytes =
-            serde_json::to_vec(&json!({"n":self.room_name,"s":self.room_secret,"p":self.peers}))?;
+        let bytes = serde_json::to_vec(
+            &json!({"n":self.room_name.trim(),"s":self.room_secret,"p":self.peers}),
+        )?;
         const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut s = String::from("rcet1:");
         for c in bytes.chunks(3) {
@@ -450,25 +503,26 @@ struct Manifest {
     #[serde(default)]
     windows_x64: Option<Asset>,
     #[serde(default)]
+    macos_arm64: Option<Asset>,
+    #[serde(default)]
+    macos_x64: Option<Asset>,
+    #[serde(default)]
     linux_x64: Option<Asset>,
     #[serde(default)]
     linux_arm64: Option<Asset>,
 }
-impl Manifest {
-    fn current_asset(self) -> Result<Asset> {
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        let asset = self.windows_x64;
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let asset = self.linux_x64;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let asset = self.linux_arm64;
-        #[cfg(not(any(
-            all(windows, target_arch = "x86_64"),
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        )))]
-        let asset: Option<Asset> = None;
-        asset.context("当前平台架构暂无可用插件版本")
+
+fn select_asset(m: Manifest) -> Result<Asset> {
+    use std::env::consts::{ARCH, OS};
+    match (OS, ARCH) {
+        ("windows", "x86_64") => m.windows_x64,
+        ("macos", "aarch64") => m.macos_arm64,
+        ("macos", "x86_64") => m.macos_x64,
+        ("linux", "x86_64") => m.linux_x64,
+        ("linux", "aarch64") => m.linux_arm64,
+        _ => bail!("不支持的插件平台：{OS}/{ARCH}"),
     }
+    .with_context(|| format!("清单缺少 {OS}/{ARCH} 插件"))
 }
 
 async fn fetch(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>> {
@@ -533,7 +587,7 @@ async fn fetch_manifest(direct: &reqwest::Client, proxied: &reqwest::Client) -> 
     let mut last_err = None;
     for url in MANIFESTS {
         let parse = |res: Result<Vec<u8>>| {
-            res.and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes)?.current_asset())
+            res.and_then(|bytes| select_asset(serde_json::from_slice(&bytes)?))
         };
         let res = if is_direct_mirror(url) {
             parse(fetch(direct, url, 32768).await)
@@ -550,6 +604,17 @@ async fn fetch_manifest(direct: &reqwest::Client, proxied: &reqwest::Client) -> 
     }
     Err(last_err.unwrap_or_else(|| anyhow!("清单下载失败")))
 }
+fn open_staging(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    #[cfg(windows)]
+    opts.share_mode(0);
+    #[cfg(target_os = "macos")]
+    opts.mode(0o600);
+    #[cfg(target_os = "linux")]
+    opts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
+    opts.create_new(true).read(true).write(true).open(path)
+}
+
 async fn download_and_commit(
     client: &reqwest::Client,
     dir: &Path,
@@ -566,27 +631,7 @@ async fn download_and_commit(
     ensure_dir(dir, privileged)?;
     let nonce = getrandom::u64().map_err(|_| anyhow!("随机数不可用"))?;
     let tmp = dir.join(format!(".download-{nonce:016x}.tmp"));
-    #[cfg(windows)]
-    let mut file = {
-        use std::os::windows::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(&tmp)?
-    };
-    #[cfg(target_os = "linux")]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .mode(0o700)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?
-    };
+    let mut file = open_staging(&tmp)?;
     let staging = Staging(tmp);
     let mut size = 0;
     while let Some(chunk) = response.chunk().await? {
@@ -600,12 +645,9 @@ async fn download_and_commit(
         file.sync_all()?;
         file.rewind()?;
         verify(&asset, &mut file)?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
         drop(file);
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&staging.0, fs::Permissions::from_mode(0o700))?;
-        }
         fs::rename(&staging.0, &dest)?;
         // A crash before this commit leaves the new binary untrusted.
         let pin = serde_json::to_vec(&json!({"size":asset.size,"sha256":asset.sha256}))?;
@@ -651,15 +693,15 @@ async fn install(dir: &Path, privileged: bool) -> Result<()> {
     Err(last_err.unwrap_or_else(|| anyhow!("插件下载失败")))
 }
 
-// Hold a non-writable, non-deletable read handle from verification through
-// CreateProcess. In service/elevated mode, also verify directory and files are
-// non-reparse and owned by SYSTEM/Administrators.
-#[cfg(windows)]
-fn verified_image(dir: &Path, privileged: bool) -> Result<fs::File> {
-    use std::{io::Read, os::windows::fs::OpenOptionsExt};
+// Check the pinned bytes before launch. On Windows the read handle also denies
+// writes and deletes through CreateProcess.
+#[cfg(any(windows, target_os = "macos"))]
+fn verified_image(dir: &Path, _privileged: bool) -> Result<fs::File> {
+    use std::io::Read;
     let exe_path = dir.join(EXE);
     let pin_path = dir.join(PIN);
-    if privileged {
+    #[cfg(windows)]
+    if _privileged {
         let hardened = ensure_privileged_dir(false)?;
         ensure!(hardened == dir, "插件目录不匹配");
         check_not_reparse(&pin_path)?;
@@ -668,20 +710,29 @@ fn verified_image(dir: &Path, privileged: bool) -> Result<fs::File> {
         check_privileged_owner(&exe_path)?;
     }
     let record = fs::File::open(&pin_path).context("缺少校验记录，请重新下载插件")?;
+    ensure!(record.metadata()?.len() <= 4096, "校验记录过大，请重新下载插件");
     let pin: Asset = serde_json::from_reader(record.take(4096))
         .map_err(|_| anyhow!("校验记录无效，请重新下载插件"))?;
     ensure!((1..=128 * 1024 * 1024).contains(&pin.size), "校验记录无效");
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(&exe_path)?;
+    let mut opts = fs::OpenOptions::new();
+    #[cfg(windows)]
+    opts.share_mode(1);
+    #[cfg(target_os = "macos")]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut file = opts.read(true).open(&exe_path)?;
+    #[cfg(target_os = "macos")]
+    {
+        let meta = file.metadata()?;
+        ensure!(meta.is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0,
+            "插件必须是当前用户拥有且其他用户不可写的普通文件");
+    }
     verify(&pin, &mut file)?;
     Ok(file)
 }
 
 #[cfg(target_os = "linux")]
 fn verified_image(dir: &Path, privileged: bool) -> Result<fs::File> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    use std::io::Read;
     let exe_path = dir.join(EXE);
     let pin_path = dir.join(PIN);
     check_not_reparse(dir)?;
@@ -712,19 +763,70 @@ fn verified_image(dir: &Path, privileged: bool) -> Result<fs::File> {
 #[cfg(windows)]
 struct ProcessGuard(#[allow(dead_code)] OwnedHandle);
 
-#[cfg(target_os = "linux")]
-struct ProcessGuard {
-    pgid: libc::pid_t,
+#[cfg(windows)]
+fn spawn_guarded(mut cmd: Command) -> Result<(Child, ProcessGuard)> {
+    let job = unsafe {
+        let handle = CreateJobObjectW(None, None)?;
+        let job = OwnedHandle::from_raw_handle(handle.0);
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of_val(&info) as u32,
+        )?;
+        job
+    };
+    let child = cmd.creation_flags(0x08000000).spawn()?;
+    unsafe {
+        AssignProcessToJobObject(
+            HANDLE(job.as_raw_handle()),
+            HANDLE(child.raw_handle().context("missing child handle")?),
+        )?;
+    }
+    Ok((child, ProcessGuard(job)))
 }
-#[cfg(target_os = "linux")]
+
+#[cfg(unix)]
+struct ProcessGuard(libc::pid_t);
+
+#[cfg(unix)]
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
-        if self.pgid > 0 {
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGKILL);
-            }
+        if self.0 > 0 {
+            unsafe { libc::kill(-self.0, libc::SIGKILL); }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_guarded(mut cmd: Command) -> Result<(Child, ProcessGuard)> {
+    cmd.process_group(0);
+    let child = cmd.spawn()?;
+    let group = ProcessGuard(child.id().context("缺少插件进程 ID")? as libc::pid_t);
+    Ok((child, group))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_guarded(mut cmd: Command) -> Result<(Child, ProcessGuard)> {
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn()?;
+    let pgid = child
+        .id()
+        .and_then(|id| libc::pid_t::try_from(id).ok())
+        .context("missing child pid")?;
+    Ok((child, ProcessGuard(pgid)))
 }
 
 struct Session {
@@ -734,25 +836,10 @@ struct Session {
     seq: u64,
 }
 impl Session {
-    #[cfg(windows)]
     fn spawn(dir: &Path) -> Result<(Self, ProcessGuard)> {
-        let job = unsafe {
-            let handle = CreateJobObjectW(None, None)?;
-            let job = OwnedHandle::from_raw_handle(handle.0);
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of_val(&info) as u32,
-            )?;
-            job
-        };
-        let mut child = Command::new(dir.join(EXE))
-            .arg("--stdio")
+        let mut cmd = Command::new(dir.join(EXE));
+        cmd.arg("--stdio")
             .current_dir(dir)
-            .creation_flags(0x08000000)
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")
             .env_remove("ALL_PROXY")
@@ -762,50 +849,8 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        unsafe {
-            AssignProcessToJobObject(
-                HANDLE(job.as_raw_handle()),
-                HANDLE(child.raw_handle().context("missing child handle")?),
-            )?;
-        }
-        Ok((
-            Self {
-                input: child.stdin.take().unwrap(),
-                output: BufReader::new(child.stdout.take().unwrap()),
-                child,
-                seq: 0,
-            },
-            ProcessGuard(job),
-        ))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn spawn(dir: &Path) -> Result<(Self, ProcessGuard)> {
-        let mut cmd = Command::new(dir.join(EXE));
-        cmd.arg("--stdio")
-            .current_dir(dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
             .kill_on_drop(true);
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn()?;
-        let pgid = child
-            .id()
-            .and_then(|id| libc::pid_t::try_from(id).ok())
-            .context("missing child pid")?;
+        let (mut child, job) = spawn_guarded(cmd)?;
         Ok((
             Self {
                 input: child.stdin.take().unwrap(),
@@ -813,7 +858,7 @@ impl Session {
                 child,
                 seq: 0,
             },
-            ProcessGuard { pgid },
+            job,
         ))
     }
     async fn call(&mut self, mut req: Value) -> Result<Value> {
@@ -1014,6 +1059,7 @@ impl Plugin {
     }
     pub fn configure(self: &Arc<Self>, mut room: Room) -> Result<()> {
         let dir = self.dir.clone().context("当前进程不能管理插件目录")?;
+        room.room_name = room.room_name.trim().to_owned();
         if room.peers.is_empty() {
             room.peers = Room::default().peers;
         }
@@ -1045,16 +1091,20 @@ impl Plugin {
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r);
-            if save_res.is_err() {
+            if let Err(e) = save_res {
+                crate::log!("easytier: save room config failed: {e:#}");
                 let mut s = plugin.state.lock().unwrap();
                 s.busy = false;
-                s.status = "插件设置保存失败".into();
+                s.status = format!("插件设置保存失败：{e}");
                 return;
             }
-            if need_install && install(&dir, privileged).await.is_err() {
+            if need_install
+                && let Err(e) = install(&dir, privileged).await
+            {
+                crate::log!("easytier: install failed: {e:#}");
                 let mut s = plugin.state.lock().unwrap();
                 s.busy = false;
-                s.status = "插件下载或校验失败".into();
+                s.status = format!("插件安装失败：{e}");
                 return;
             }
             let mut s = plugin.state.lock().unwrap();
@@ -1092,13 +1142,14 @@ impl Plugin {
             s.busy = false;
             match r {
                 Ok(()) => plugin.restart(&mut s),
-                Err(_) => {
+                Err(e) => {
+                    let action = if download { "install" } else { "remove" };
+                    crate::log!("easytier: {action} failed: {e:#}");
                     s.status = if download {
-                        "插件下载或校验失败"
+                        format!("插件安装失败：{e}")
                     } else {
-                        "插件删除失败"
-                    }
-                    .into()
+                        format!("插件删除失败：{e}")
+                    };
                 }
             }
         });
@@ -1261,6 +1312,82 @@ mod tests {
             assert!(!msg.contains("private") && !msg.contains("pwd"));
         }
     }
+    #[test]
+    fn easytier_peer_validation_supports_six_schemes_and_rejects_malformed() {
+        for ok in [
+            "tcp://node.example:11010",
+            "udp://node.example:11010",
+            "ws://node.example:11011",
+            "ws://node.example:80/ws",
+            "wss://node.example:443/easytier/ws",
+            "wg://node.example:11011",
+            "quic://node.example:11012",
+            "tcp://[::1]:11010",
+            "wss://[2001:db8::1]:11012/path",
+        ] {
+            assert!(is_valid_peer_url(ok), "expected valid: {ok}");
+        }
+        for bad in [
+            "",
+            "node.example:11010",
+            "http://node.example:80",
+            "TCP://node.example:11010",
+            "tcp://node.example:0",
+            "tcp://node.example:65536",
+            "tcp://node.example:+11010",
+            "tcp://node.example",
+            "tcp://:11010",
+            "tcp://node.example:11010/path",
+            "udp://node.example:11010/path",
+            "wg://node.example:11011/path",
+            "quic://node.example:11012/path",
+            "ws://node.example:11011/ws?token=1",
+            "wss://node.example:11012/ws#frag",
+            "ws://user@node.example:11011/ws",
+            "tcp://node.example:11010 extra",
+            "tcp://[::1]",
+            "tcp://[]:11010",
+        ] {
+            assert!(!is_valid_peer_url(bad), "expected invalid: {bad}");
+        }
+    }
+    #[test]
+    fn easytier_parse_custom_peers_splits_normalizes_and_deduplicates() {
+        let parsed = parse_custom_peers(
+            "  TCP://a.example:11010, udp://b.example:11010，ws://c.example:11011/ws;wss://d.example:443/et；wg://e.example:11011\nquic://f.example:11012\ttcp://a.example:11010  ",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "tcp://a.example:11010",
+                "udp://b.example:11010",
+                "ws://c.example:11011/ws",
+                "wss://d.example:443/et",
+                "wg://e.example:11011",
+                "quic://f.example:11012",
+            ]
+        );
+        assert_eq!(first_invalid_peer(parsed.iter().map(String::as_str)), None);
+        let mixed = parse_custom_peers("tcp://ok:11010, bad://nope:11010, quic://ok2:11012");
+        assert_eq!(
+            first_invalid_peer(mixed.iter().map(String::as_str)),
+            Some("bad://nope:11010")
+        );
+    }
+    #[test]
+    fn easytier_room_code_trims_room_name() {
+        let room = Room {
+            enabled: true,
+            room_name: "  n  ".into(),
+            room_secret: "s".into(),
+            peers: vec!["wss://localhost:443/ws".into()],
+        };
+        let trimmed = Room {
+            room_name: "n".into(),
+            ..room.clone()
+        };
+        assert_eq!(room.code().unwrap(), trimmed.code().unwrap());
+    }
     #[tokio::test]
     async fn easytier_missing_binary_does_not_publish_forward_on_start_or_renew() {
         let id = iroh::SecretKey::generate().public();
@@ -1296,6 +1423,8 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let exe = root.join(EXE);
         fs::write(&exe, b"abc").unwrap(); // inert bytes; never executed
+        #[cfg(target_os = "macos")]
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(verified_image(&root, false).is_err(), "untracked binary");
         fs::write(root.join(PIN), br#"{"size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#).unwrap();
         let guard = verified_image(&root, false).unwrap();
@@ -1306,6 +1435,34 @@ mod tests {
         assert!(verified_image(&root, false).is_err(), "replaced bytes");
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn easytier_manifest_selects_only_the_current_platform() {
+        let asset = |size: usize| json!({"size": size, "sha256": ""});
+        let m = serde_json::from_value(json!({
+            "windows_x64": asset(1),
+            "macos_arm64": asset(2),
+            "macos_x64": asset(3),
+            "linux_x64": asset(4),
+            "linux_arm64": asset(5)
+        })).unwrap();
+        let expected = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("windows", "x86_64") => 1,
+            ("macos", "aarch64") => 2,
+            ("macos", "x86_64") => 3,
+            ("linux", "x86_64") => 4,
+            ("linux", "aarch64") => 5,
+            _ => { assert!(select_asset(m).is_err()); return; }
+        };
+        assert_eq!(select_asset(m).unwrap().size, expected);
+    }
+
+    #[test]
+    fn easytier_manifest_missing_platform_is_an_error() {
+        let m = serde_json::from_str("{}").unwrap();
+        let err = select_asset(m).err().expect("missing platform asset");
+        assert!(err.to_string().contains(std::env::consts::ARCH));
+    }
+
     #[test]
     fn easytier_manifest_checks_both_size_and_hash() {
         let data = b"abc";

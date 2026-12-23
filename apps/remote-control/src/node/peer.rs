@@ -175,7 +175,7 @@ impl Shared {
     /// distinct saved routes and the peer's advertised public fallback.
     pub(super) fn session_plan(&self, st: &St, id: &EndpointId) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let (addrs, relays)=self.session_base_plan(st,id);
-        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
+        #[cfg(feature = "desktop")]
         let addrs = {
             let mut addrs=addrs;
             if !is_lan_temp(st,id) && let Some(a)=self.easytier.candidate(*id) && !addrs.contains(&a) { addrs.push(a); }
@@ -193,7 +193,7 @@ impl Shared {
         let live = peer.and_then(|p| p.conn.as_ref())
             .filter(|c| c.close_reason().is_none()).and_then(net::direct_addr);
         let lan = peer.and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
-        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
+        #[cfg(feature = "desktop")]
         let live = live.filter(|a| !a.ip().to_canonical().is_loopback());
         if live.is_some() || lan.is_some() {
             addrs = net::merge_live_addrs(live, lan, &addrs);
@@ -300,7 +300,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 return;
             }
             let (addrs, relays) = sh.dial_plan(&st, &id, round);
-            #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
+            #[cfg(feature = "desktop")]
             let addrs = { let mut ips = addrs; if !is_lan_temp(&st,&id) && let Some(a)=sh.easytier.candidate(id) && !ips.contains(&a) { ips.push(a); } ips };
             let lan_fallback = if relays.is_empty() {
                 st.peers
@@ -691,10 +691,10 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
                         last_settle = Instant::now();
                         tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
                     }
-                    let (every, upgrade) = {
+                    let (every, upgrade, changed) = {
                         let mut st = sh.st.lock().unwrap();
                         if !sh.wanted(&st, &id) { return false; }
-                        sh.path_status(&mut st, &id);
+                        let changed = sh.path_status(&mut st, &id);
                         let relays = st.peers.get(&id).and_then(|p| their_relay(p, st.store.get(&id)));
                         let upgrade = relays.filter(|_| st.peers.get_mut(&id).is_some_and(|p| {
                             let elapsed = p.public_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
@@ -704,8 +704,9 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
                                 true
                             } else { false }
                         }));
-                        (if is_lan_temp(&st, &id) || is_room_temp(&st, &id) { LAN_HELLO_AGAIN } else { HELLO_AGAIN }, upgrade)
+                        (if is_lan_temp(&st, &id) || is_room_temp(&st, &id) { LAN_HELLO_AGAIN } else { HELLO_AGAIN }, upgrade, changed)
                     };
+                    if changed { sh.changed(); }
                     if let Some(relays) = upgrade {
                         match upgrade_public_meet(sh, conn, redial, &relays).await {
                             Ok(Some(candidate)) => {
@@ -719,7 +720,6 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
                             Err(e) => log!("{}: keeping public meet; relay upgrade failed: {e:#}", id.fmt_short()),
                         }
                     }
-                    sh.changed();
                     rounds += 1;
                     // The 4 s of warmup rounds stand in for two `STATUS_EVERY` rounds.
                     let target = if warmup_rounds > 0 { warmup_rounds + every.saturating_sub(2) } else { every };
@@ -757,7 +757,7 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
                 serve_meet(sh, conn).await;
             } else if conn.alpn() == proto::ALPN {
                 #[cfg(feature = "desktop")]
-                super::hosting::serve_desktop(sh, ep, conn).await;
+                super::hosting::serve_desktop(sh, conn).await;
                 #[cfg(not(feature = "desktop"))]
                 conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"headless host");
             } else if conn.alpn() == term::ALPN {
@@ -900,11 +900,13 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
             // A LAN device holding a LAN connection here is on the LAN, even
             // when its discovery answers pause (a phone in the background) and
             // this computer's own connection to it went over a relay.
+            let mut changed = false;
             let lan_ok = is_lan_conn(&conn)
                 && st.peers.get_mut(&from).is_some_and(|p| {
                     if p.met == Some(Met::Lan)
                         && let Some(a) = net::lan_addr(&conn)
                     {
+                        changed |= !p.on_lan() || p.lan.map(|(addr, _)| addr) != Some(a);
                         p.lan = Some((a, Instant::now()));
                     }
                     p.met == Some(Met::Lan)
@@ -923,6 +925,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                     p.rtt_filter.reset();
                     p.public_since = None;
                     p.since = Some(Instant::now());
+                    changed = true;
                     path_logged = false;
                 }
                 if mine(p) && !path_logged {
@@ -944,7 +947,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                         last_settle = Instant::now();
                         tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
                     }
-                    sh.path_status(&mut st, &from);
+                    changed |= sh.path_status(&mut st, &from);
                     let peer_has_self_hosted = st
                         .peers
                         .get(&from)
@@ -956,13 +959,14 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                             p.last_relay_upgrade = Some(Instant::now());
                             p.redial = p.redial.wrapping_add(1);
                             p.wake.notify_one();
+                            changed = true;
                             log!("{} incoming on public relay while self-hosted relay exists: dialing over its relay", from.fmt_short());
                         }
                     }
-                    drop(st);
-                    sh.changed();
                 }
             }
+            drop(st);
+            if changed { sh.changed(); }
         }
         let interval = if warmup_rounds < 8 {
             warmup_rounds += 1;

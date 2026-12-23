@@ -69,6 +69,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -109,8 +110,11 @@ import com.rc.android.model.OwnRelay
 import com.rc.android.model.ThemeMode
 import com.rc.android.state.EASYTIER_PUBLIC_PEERS
 import com.rc.android.state.UnlockVaultMeta
+import com.rc.android.state.firstInvalidEasyTierPeer
+import com.rc.android.state.parseCustomEasyTierPeers
 import com.rc.android.update.UpdatePhase
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 private const val EASYTIER_PLUGIN_REPO_URL = "https://github.com/Peteroooooooo/rc-easytier-plugin"
 
@@ -140,6 +144,8 @@ fun SettingsScreen(
     onSetName: (String) -> Unit,
     themeMode: ThemeMode,
     onSetThemeMode: (ThemeMode) -> Unit,
+    glassTranslucency: Int,
+    onSetGlassTranslucency: (Int, Boolean) -> Unit,
     appLanguage: AppLanguage,
     onSetAppLanguage: (AppLanguage) -> Unit,
     easyTier: EasyTierState,
@@ -225,6 +231,12 @@ fun SettingsScreen(
                             selected = themeMode,
                             compact = isCompact,
                             onSelect = onSetThemeMode,
+                        )
+                        HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+                        GlassTranslucencyRow(
+                            title = s.glassTranslucencyTitle,
+                            value = glassTranslucency,
+                            onChange = onSetGlassTranslucency,
                         )
                         HairlineDivider(modifier = Modifier.padding(start = 16.dp))
                         SegmentedSettingRow(
@@ -764,6 +776,68 @@ private fun DeviceIdRow(localDeviceId: String) {
 }
 
 @Composable
+private fun GlassTranslucencyRow(
+    title: String,
+    value: Int,
+    onChange: (Int, Boolean) -> Unit,
+) {
+    val c = RcThemeColors.current
+    val currentOnChange by rememberUpdatedState(onChange)
+    var dragging by remember { mutableStateOf(false) }
+    val clamped = value.coerceIn(0, 100)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = title,
+                color = c.label,
+                style = settingsTextStyle(
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "$clamped%",
+                color = c.label2,
+                style = settingsTextStyle(fontSize = 13.5.sp).copy(fontFeatureSettings = "tnum"),
+                textAlign = TextAlign.End,
+                maxLines = 1,
+            )
+        }
+        P2Slider(
+            fraction = clamped / 100f,
+            dragging = dragging,
+            accentColor = c.accent,
+            trackColor = c.segTrack,
+            onDragStart = { frac ->
+                dragging = true
+                currentOnChange((frac * 100f).roundToInt().coerceIn(0, 100), false)
+            },
+            onDragMove = { frac, _ ->
+                currentOnChange((frac * 100f).roundToInt().coerceIn(0, 100), false)
+            },
+            onDragEnd = { frac ->
+                dragging = false
+                currentOnChange((frac * 100f).roundToInt().coerceIn(0, 100), true)
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
 private fun <T> SegmentedSettingRow(
     title: String,
     options: List<Pair<T, String>>,
@@ -1120,6 +1194,7 @@ private fun EasyTierPluginItem(
         )
     }
     var formError by remember(state.room) { mutableStateOf<String?>(null) }
+    var customPeerError by remember(state.room) { mutableStateOf<String?>(null) }
     var savedTick by remember { mutableIntStateOf(0) }
     var showSaved by remember { mutableStateOf(false) }
 
@@ -1143,11 +1218,14 @@ private fun EasyTierPluginItem(
         }
     }
 
+    fun invalidPeerMessage(peer: String): String =
+        if (en) "Invalid peer address: $peer" else "无效节点地址：$peer"
+
     fun buildRoom(): EasyTierRoom {
         val pub = EASYTIER_PUBLIC_PEERS.map { it.url }.filter { it in selectedPublic }
-        val custom = customPeers.split(Regex("\\s+")).map(String::trim).filter(String::isNotEmpty)
+        val custom = parseCustomEasyTierPeers(customPeers)
         return EasyTierRoom(
-            name = name,
+            name = name.trim(),
             password = secret,
             peers = (pub + custom).distinct(),
         )
@@ -1200,20 +1278,50 @@ private fun EasyTierPluginItem(
                     checked = state.enabled,
                     darkOverlay = false,
                     onCheckedChange = { enable ->
-                        if (enable && (name.trim().isEmpty() || secret.isEmpty())) {
-                            expanded = true
-                            formError = if (en) {
-                                "Enter room name and password, then tap Save."
-                            } else {
-                                "请先填写房间名和密码，再点击保存"
+                        if (enable) {
+                            val badPeer = firstInvalidEasyTierPeer(parseCustomEasyTierPeers(customPeers))
+                            val room = buildRoom()
+                            when {
+                                room.name.isEmpty() || room.password.isEmpty() -> {
+                                    expanded = true
+                                    formError = if (en) {
+                                        "Enter room name and password, then tap Save & Apply."
+                                    } else {
+                                        "请先填写房间名和密码，再点击保存并应用"
+                                    }
+                                }
+                                badPeer != null -> {
+                                    expanded = true
+                                    val msg = invalidPeerMessage(badPeer)
+                                    formError = msg
+                                    customPeerError = msg
+                                }
+                                room.peers.isEmpty() -> {
+                                    expanded = true
+                                    customPeerError = null
+                                    formError = if (en) {
+                                        "Select at least one public peer or enter a custom peer."
+                                    } else {
+                                        "请至少选择一个公共节点或填写自定义节点"
+                                    }
+                                }
+                                else -> {
+                                    val ok = onSave(room, true)
+                                    if (ok) {
+                                        formError = null
+                                        customPeerError = null
+                                    } else {
+                                        formError = if (en) {
+                                            "Invalid room name, password, or peer address."
+                                        } else {
+                                            "房间名、密码或节点地址无效"
+                                        }
+                                    }
+                                }
                             }
                         } else {
-                            val ok = onSave(buildRoom(), enable)
-                            formError = if (ok) null else if (en) {
-                                "Invalid room name, password, or peer address."
-                            } else {
-                                "房间名、密码或节点地址无效"
-                            }
+                            val ok = onSave(buildRoom(), false)
+                            if (ok) formError = null
                         }
                     },
                 )
@@ -1251,9 +1359,7 @@ private fun EasyTierPluginItem(
 
         HairlineDivider(modifier = Modifier.padding(start = 16.dp))
 
-        val totalPeers = selectedPublic.size + customPeers
-            .split(Regex("\\s+"))
-            .count { it.isNotBlank() }
+        val totalPeers = buildRoom().peers.size
 
         Row(
             modifier = Modifier
@@ -1337,20 +1443,47 @@ private fun EasyTierPluginItem(
                     )
                 }
                 LiquidRowPillButton(
-                    text = if (en) "Save" else "保存",
+                    text = if (en) "Save & Apply" else "保存并应用",
                     style = PillButtonStyle.Primary,
                     enabled = !state.busy,
                     onClick = {
                         focus.clearFocus()
-                        val ok = onSave(buildRoom(), state.enabled)
-                        if (ok) {
-                            formError = null
-                            savedTick++
-                        } else {
-                            formError = if (en) {
-                                "Enter room name, password, and valid peer addresses."
-                            } else {
-                                "请填写房间名和密码（节点地址需有效）"
+                        val badPeer = firstInvalidEasyTierPeer(parseCustomEasyTierPeers(customPeers))
+                        val room = buildRoom()
+                        when {
+                            room.name.isEmpty() || room.password.isEmpty() -> {
+                                formError = if (en) {
+                                    "Enter room name and password."
+                                } else {
+                                    "请填写房间名和密码"
+                                }
+                            }
+                            badPeer != null -> {
+                                val msg = invalidPeerMessage(badPeer)
+                                formError = msg
+                                customPeerError = msg
+                            }
+                            room.peers.isEmpty() -> {
+                                customPeerError = null
+                                formError = if (en) {
+                                    "Select at least one public peer or enter a custom peer."
+                                } else {
+                                    "请至少选择一个公共节点或填写自定义节点"
+                                }
+                            }
+                            else -> {
+                                val ok = onSave(room, true)
+                                if (ok) {
+                                    formError = null
+                                    customPeerError = null
+                                    savedTick++
+                                } else {
+                                    formError = if (en) {
+                                        "Failed to save room settings."
+                                    } else {
+                                        "保存房间设置失败"
+                                    }
+                                }
                             }
                         }
                     },
@@ -1364,6 +1497,7 @@ private fun EasyTierPluginItem(
             en = en,
             selectedPublic = selectedPublic,
             customPeers = customPeers,
+            customPeerError = customPeerError,
             onTogglePublic = { url ->
                 selectedPublic = if (url in selectedPublic) selectedPublic - url else selectedPublic + url
                 formError = null
@@ -1371,15 +1505,28 @@ private fun EasyTierPluginItem(
             onCustomPeersChange = {
                 customPeers = it
                 formError = null
+                customPeerError = null
             },
             onReset = {
                 selectedPublic = EASYTIER_PUBLIC_PEERS.map { it.url }.toSet()
                 customPeers = ""
                 formError = null
+                customPeerError = null
             },
             onOpenRepo = {
                 runCatching {
                     ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(EASYTIER_PLUGIN_REPO_URL)))
+                }
+            },
+            onDone = {
+                val badPeer = firstInvalidEasyTierPeer(parseCustomEasyTierPeers(customPeers))
+                if (badPeer != null) {
+                    val msg = invalidPeerMessage(badPeer)
+                    customPeerError = msg
+                    formError = msg
+                } else {
+                    customPeerError = null
+                    advancedSheetOpen = false
                 }
             },
             onDismiss = { advancedSheetOpen = false },
@@ -1393,10 +1540,12 @@ private fun EasyTierAdvancedNodesSheet(
     en: Boolean,
     selectedPublic: Set<String>,
     customPeers: String,
+    customPeerError: String?,
     onTogglePublic: (String) -> Unit,
     onCustomPeersChange: (String) -> Unit,
     onReset: () -> Unit,
     onOpenRepo: () -> Unit,
+    onDone: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val c = RcThemeColors.current
@@ -1515,9 +1664,9 @@ private fun EasyTierAdvancedNodesSheet(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = if (en) {
-                        "Custom peers (optional, one per line or space-separated)"
+                        "Custom peers (optional, space/comma/semicolon/newline, tcp/udp/ws/wss/wg/quic)"
                     } else {
-                        "自定义节点（可选，每行或空格分隔）"
+                        "自定义节点（可选，空格/逗号/分号/换行分隔，支持 tcp/udp/ws/wss/wg/quic）"
                     },
                     color = c.label2,
                     style = settingsTextStyle(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
@@ -1531,10 +1680,11 @@ private fun EasyTierAdvancedNodesSheet(
                 ) {
                     if (customPeers.isEmpty()) {
                         Text(
-                            text = "tcp://your-node.example:11010",
+                            text = "tcp://node.example:11010\nwss://node.example:11011/ws",
                             color = c.label3,
                             style = settingsTextStyle(
                                 fontSize = 12.5.sp,
+                                lineHeight = 18.sp,
                                 fontFamily = FontFamily.Monospace,
                             ),
                         )
@@ -1551,6 +1701,16 @@ private fun EasyTierAdvancedNodesSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 64.dp),
+                    )
+                }
+                if (customPeerError != null) {
+                    Text(
+                        text = customPeerError,
+                        color = c.redText,
+                        style = settingsTextStyle(
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                        ),
                     )
                 }
             }
@@ -1584,7 +1744,7 @@ private fun EasyTierAdvancedNodesSheet(
 
             LiquidSheetButton(
                 text = if (en) "Done" else "完成",
-                onClick = onDismiss,
+                onClick = onDone,
                 primary = true,
                 modifier = Modifier.fillMaxWidth(),
             )

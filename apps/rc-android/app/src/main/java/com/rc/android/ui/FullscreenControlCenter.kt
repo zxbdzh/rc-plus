@@ -115,6 +115,8 @@ import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.TouchMode
+import com.rc.android.model.VDISP_KIND_PERSISTENT
+import com.rc.android.model.VDRIVER_INSTALLED
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -481,8 +483,8 @@ private fun ControlCenterRootPage(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (state.monitors.isNotEmpty()) {
-                val monOptions = state.monitors.mapIndexed { idx, m ->
-                    idx to s.monitorTitle(m.index, m.primary, m.isVirtual, m.slot)
+                val monOptions = state.monitors.mapIndexed { idx, _ ->
+                    idx to s.monitorTitle(state.monitors, idx)
                 }
                 P2SegmentedBar(
                     options = monOptions,
@@ -500,7 +502,7 @@ private fun ControlCenterRootPage(
                     modifier = Modifier.weight(1f),
                 )
             }
-            if (!state.hostMac) Box(
+            if (!state.hostMac || state.vdriverStatus == VDRIVER_INSTALLED) Box(
                 modifier = Modifier
                     .size(34.dp)
                     .clip(CircleShape)
@@ -690,7 +692,10 @@ private fun ControlCenterDisplayPage(
     Column(modifier = Modifier.fillMaxWidth()) {
         val monitors = state.monitors
         val currentIndex = state.currentMonitorIndex
-        P2SubHeader(title = if (state.hostMac) s.fsNavDisplayTitleMac else s.fsNavDisplayTitle, onBack = onBack)
+        P2SubHeader(
+            title = if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) s.fsNavDisplayTitleMac else s.fsNavDisplayTitle,
+            onBack = onBack,
+        )
         P2SectionLabel(s.fsAllDisplays)
 
         if (monitors.isEmpty()) {
@@ -703,7 +708,7 @@ private fun ControlCenterDisplayPage(
         } else {
             monitors.forEachIndexed { i, m ->
                 val isCurrent = i == currentIndex
-                val title = s.monitorTitle(m.index, m.primary, m.isVirtual, m.slot)
+                val title = s.monitorTitle(monitors, i)
                 val kind = s.monitorKind(m.kind)
                 val spec = buildString {
                     append("${m.width}×${m.height} · ${m.hz} Hz${m.scaleLabel}")
@@ -761,7 +766,7 @@ private fun ControlCenterDisplayPage(
                         )
                     }
 
-                    if (m.isVirtual && !state.hostMac) {
+                    if (m.isVirtual && m.kind != VDISP_KIND_PERSISTENT && m.id.isNotEmpty()) {
                         P2PillButton(
                             label = s.fsRemove,
                             danger = true,
@@ -779,7 +784,7 @@ private fun ControlCenterDisplayPage(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
-        if (state.dpiMonitor != null && !state.hostMac) {
+        if (state.dpiMonitor != null) {
             MonitorDpiRow(
                 state = state,
                 onSet = onSetMonitorDpi,
@@ -789,7 +794,7 @@ private fun ControlCenterDisplayPage(
             Spacer(modifier = Modifier.height(6.dp))
         }
         // Full-width bottom "+ 新建虚拟屏" button
-        if (!state.hostMac) Box(
+        if (!state.hostMac || state.vdriverStatus == VDRIVER_INSTALLED) Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(36.dp)
@@ -1358,10 +1363,19 @@ private fun ControlCenterSecurityPage(
 
         P2MenuSep(verticalPadding = 10.dp)
 
-        if (!state.hostMac && state.remoteLocked && state.remoteCanUnlock) {
+        if (state.remoteLocked && state.remoteCanUnlock) {
+            val hasSaved = state.activeDevice?.id?.let { state.unlockVaultMeta.containsKey(it) } == true
             P2ActionRow(
-                title = if (s.isEn) "Unlock Now" else "一键解锁",
-                trailingText = if (s.isEn) "PIN / Password" else "发送已存凭据",
+                title = if (s.isEn) {
+                    if (hasSaved) "Unlock Now" else "Unlock Screen"
+                } else {
+                    if (hasSaved) "一键解锁" else "解锁屏幕"
+                },
+                trailingText = if (s.isEn) {
+                    "PIN / Password"
+                } else {
+                    if (hasSaved) "发送已存凭据" else "输入密码"
+                },
                 onClick = onUnlockNow,
             )
             Spacer(modifier = Modifier.height(7.dp))
@@ -2242,6 +2256,7 @@ internal fun P2Slider(
     onDragMove: (Float, Boolean) -> Unit,
     onDragEnd: (Float) -> Unit,
     modifier: Modifier = Modifier,
+    trackColor: Color = RcInk.fill,
 ) {
     val thumbSize = 17.dp
     val trackHeight = 4.dp
@@ -2338,7 +2353,7 @@ internal fun P2Slider(
         ) {
             val r = size.height / 2f
             drawRoundRect(
-                color = RcInk.fill,
+                color = trackColor,
                 cornerRadius = CornerRadius(r, r),
                 size = size,
             )

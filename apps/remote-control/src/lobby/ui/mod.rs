@@ -92,16 +92,23 @@ struct Toast {
     pub(super) text: String,
     /// 撤回 takes back the pending deletion with this id.
     pub(super) undo: Option<u64>,
-    pub(super) life: f32,
-    /// Seconds shown without the pointer on it.
-    pub(super) shown: f32,
-    /// The frame that last counted `shown`, and whether the pointer was on it then.
+    remaining: Duration,
+    expected_wait: Duration,
+    /// The last frame and the hover state that applied until the current frame.
     pub(super) last_tick: Instant,
     pub(super) hovered: bool,
     pub(super) born: Instant,
     pub(super) closing: Option<Instant>,
-    /// 撤回 was used (the deletion is not carried out then).
-    pub(super) acted: bool,
+}
+
+impl Toast {
+    fn new(id: u64, tone: Tone, text: String, undo: Option<u64>, now: Instant) -> Self {
+        let life = if undo.is_some() { TOAST_UNDO_LIFE } else { TOAST_LIFE };
+        Self {
+            id, tone, text, undo, remaining: Duration::from_secs_f32(life),
+            expected_wait: Duration::ZERO, last_tick: now, hovered: false, born: now, closing: None,
+        }
+    }
 }
 
 /// What the banners showed last, so they can fold away with their text.
@@ -109,6 +116,7 @@ struct Toast {
 struct Cards {
     pub(super) trouble: String,
     pub(super) busy: String,
+    #[cfg(not(target_os = "macos"))]
     pub(super) hosting: String,
     pub(super) asking: String,
 }
@@ -129,6 +137,8 @@ enum UpdatePhase {
     Checking,
     UpToDate,
     Available(crate::update::Manifest),
+    ManualAvailable { version: String, notes: String, release_url: String },
+    DownloadedPackage { version: String, path: std::path::PathBuf },
     Downloading {
         version: String,
         done: u64,
@@ -191,6 +201,8 @@ impl SelfUpdate {
                 Ok(rt) => match rt.block_on(crate::update::check()) {
                     Ok(crate::update::CheckResult::UpToDate { .. }) => UpdatePhase::UpToDate,
                     Ok(crate::update::CheckResult::Available(m)) => UpdatePhase::Available(m),
+                    Ok(crate::update::CheckResult::ManualUpdate { version, notes, release_url }) =>
+                        UpdatePhase::ManualAvailable { version, notes, release_url },
                     Err(e) => UpdatePhase::Error(format!("{e:#}")),
                 },
                 Err(e) => UpdatePhase::Error(format!("{e:#}")),
@@ -227,6 +239,8 @@ impl SelfUpdate {
                         worker_ctx.request_repaint();
                     }
                 })) {
+                    Ok(path) if !crate::update::can_apply_in_place() =>
+                        UpdatePhase::DownloadedPackage { version: version.clone(), path },
                     Ok(path) => UpdatePhase::ReadyToApply(path, version.clone(), manifest.sha256.clone()),
                     Err(e) => UpdatePhase::Error(format!("{e:#}")),
                 },
@@ -252,7 +266,43 @@ struct QrPop {
     pub(super) just_opened: bool,
 }
 
+/// Snapshot durations are sampled by the backend, not by an egui frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LabelTime {
+    value: u64,
+    next: Option<Duration>,
+}
+
+impl LabelTime {
+    fn age(sample: u64, elapsed: Duration) -> Self {
+        let value = sample.saturating_add(elapsed.as_secs());
+        let unit = if value < 3600 { 60 } else { 3600 };
+        Self::new(value, elapsed, Some(unit - value % unit))
+    }
+
+    fn remaining(sample: u64, elapsed: Duration, seconds: bool) -> Self {
+        let value = sample.saturating_sub(elapsed.as_secs());
+        let step = if seconds { 1 } else if value >= 3600 { value % 3600 + 1 }
+            else if value >= 120 { value % 60 + 1 } else { value };
+        Self::new(value, elapsed, (value > 0).then_some(step))
+    }
+
+    fn new(value: u64, elapsed: Duration, step: Option<u64>) -> Self {
+        let fraction = Duration::from_nanos(elapsed.subsec_nanos() as u64);
+        Self { value, next: step.map(|s| Duration::from_secs(s) - fraction) }
+    }
+
+    fn display(self, ctx: &egui::Context) -> u64 {
+        if let Some(after) = self.next {
+            ctx.request_repaint_after(after);
+        }
+        self.value
+    }
+}
+
 pub struct App {
+    snapshot_ref: std::sync::Weak<Snap>,
+    snapshot_at: Instant,
     pub(super) hwnd: HWND,
     pub(super) b: Backend,
     page: Page,
@@ -265,7 +315,6 @@ pub struct App {
     pub(super) spring_expand_at: Option<Instant>,
     hotkeys: Option<crate::hotkeys::Hotkeys>,
     hotkeys_load_failed: bool,
-    #[cfg(any(windows, target_os = "linux"))]
     easytier: Option<plugins::RoomEditor>,
     recording: Option<settings::HotkeyRecording>,
     hotkeys_open: bool,
@@ -313,11 +362,11 @@ pub struct App {
     pub(super) host_only: bool,
     /// 远程运维与批量部署 UI 开关（默认隐藏，通过 `remote-control set fleet on` 开启）。
     pub(super) fleet_mode: bool,
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     vdisp: plugins::VdispUi,
     #[cfg(windows)]
     gamepad: plugins::GamepadUi,
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     auto_unlock: plugins::AutoUnlockUi,
     #[cfg(target_os = "linux")]
     blur_my_shell: plugins::BlurMyShellUi,
@@ -426,7 +475,34 @@ impl App {
             admin_events: Arc::new(Mutex::new(Vec::new())),
             remote_update: Default::default(),
             deploy_opts: DeployExportOpts::default(),
+            snapshot_ref: Default::default(),
+            snapshot_at: Instant::now(),
         }
+    }
+}
+
+#[cfg(test)]
+mod lobby_repaint_tests {
+    use super::*;
+
+    #[test]
+    fn age_sleeps_until_the_visible_unit_changes() {
+        assert_eq!(LabelTime::age(0, Duration::ZERO).next, Some(Duration::from_secs(60)));
+        let age = LabelTime::age(3540, Duration::from_millis(59_750));
+        assert_eq!((age.value, age.next), (3599, Some(Duration::from_millis(250))));
+        let age = LabelTime::age(3540, Duration::from_secs(60));
+        assert_eq!((age.value, age.next), (3600, Some(Duration::from_secs(3600))));
+    }
+
+    #[test]
+    fn countdown_stops_after_expiry_and_respects_display_precision() {
+        for (sample, step) in [(3601, 2), (3600, 1), (3599, 60), (120, 1), (119, 119), (1, 1)] {
+            assert_eq!(LabelTime::remaining(sample, Duration::ZERO, false).next, Some(Duration::from_secs(step)));
+        }
+        assert_eq!(LabelTime::remaining(5, Duration::from_millis(2250), true),
+            LabelTime { value: 3, next: Some(Duration::from_millis(750)) });
+        assert_eq!(LabelTime::remaining(2, Duration::from_millis(2500), false),
+            LabelTime { value: 0, next: None });
     }
 }
 
@@ -434,7 +510,19 @@ impl host::LobbyApp for App {
     /// Under everything: the window's tint over the backdrop, or its solid
     /// colour where there is none; premultiplied.
     fn clear_color(&self) -> [f32; 4] {
-        if glass() { pal().tint } else { pal().solid }.to_normalized_gamma_f32()
+        if glass() {
+            #[cfg(target_os = "macos")]
+            {
+                Color32::TRANSPARENT
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                pal().tint
+            }
+        } else {
+            pal().solid
+        }
+        .to_normalized_gamma_f32()
     }
 
     fn bg_ambient(&self) -> host::BgAmbient {
@@ -452,12 +540,19 @@ impl host::LobbyApp for App {
             } else {
                 [0x0a as f32 / 255.0, 0x0c as f32 / 255.0, 0x14 as f32 / 255.0]
             };
+            let base_alpha = if solid {
+                1.0
+            } else if cfg!(target_os = "macos") {
+                theme::macos_glass_base_alpha(0.30, axes.translucency)
+            } else {
+                theme::glass_base_alpha(0.30, axes.translucency)
+            };
             return host::BgAmbient {
                 c1: base,
                 c2: base,
                 c3: base,
                 base,
-                base_alpha: if solid { 1.0 } else { 0.30 },
+                base_alpha,
                 glow_boost: 0.0,
                 angle_rad: 0.0,
                 vivid: 0.0,
@@ -468,14 +563,19 @@ impl host::LobbyApp for App {
             };
         }
         let v = axes.vivid as f32 / 100.0;
+        let default_alpha = if light { 0.28 + 0.10 * v } else { 0.30 + 0.11 * v };
         let base_alpha = if solid {
             1.0
-        } else if light {
-            0.28 + 0.10 * v
+        } else if cfg!(target_os = "macos") {
+            theme::macos_glass_base_alpha(default_alpha, axes.translucency)
         } else {
-            0.30 + 0.11 * v
+            theme::glass_base_alpha(default_alpha, axes.translucency)
         };
-        let glow_boost = (if solid { 0.46 } else { 0.36 }) * v.powf(0.9);
+        let glow_boost = if solid {
+            0.46 * v.powf(0.9)
+        } else {
+            0.36 * v.powf(0.9) * theme::glass_glow_scale(axes.translucency)
+        };
         let motion_speed = if axes.motion == 0 { 0.0 } else { 0.18 + (axes.motion as f32 / 100.0) * 1.15 };
         let animate = axes.motion > 0 && axes.vivid > 3 && self.b.sessions().is_empty() && !self.hosting_active;
         host::BgAmbient {
@@ -576,11 +676,12 @@ impl host::LobbyApp for App {
             apply_theme(&ctx);
         }
         if let Some((axes, at)) = self.theme_save_due {
-            if at.elapsed() >= Duration::from_millis(220) {
+            let remaining = Duration::from_millis(220).saturating_sub(at.elapsed());
+            if remaining.is_zero() {
                 self.theme_save_due = None;
                 self.b.set_theme_axes(axes);
             } else {
-                ctx.request_repaint_after(Duration::from_millis(60));
+                ctx.request_repaint_after(remaining);
             }
         }
         // The preview's demo states, on keys (F6: incoming consent, F8: host control capsule).
@@ -593,6 +694,10 @@ impl host::LobbyApp for App {
             self.b.preview_ctlbar("台式机");
         }
         let snap = self.b.snap();
+        if !std::ptr::eq(self.snapshot_ref.as_ptr(), Arc::as_ptr(&snap)) {
+            self.snapshot_ref = Arc::downgrade(&snap);
+            self.snapshot_at = Instant::now();
+        }
         self.host_only = snap.host_only;
         self.fleet_mode = snap.fleet_mode;
         self.hosting_active = snap.hosting.is_some();
@@ -773,8 +878,7 @@ impl host::LobbyApp for App {
                     // The padding is inside the scrolled part, so rows scroll
                     // up to the edges.
                     ui.set_width(ui.available_width() - 26.0);
-                    let lift = egui::emath::TSTransform::from_translation(vec2(0.0, rise));
-                    ui.with_visual_transform(lift, |ui| {
+                    let mut draw = |ui: &mut egui::Ui| {
                         if fade < 1.0 {
                             ui.multiply_opacity(fade);
                         }
@@ -785,7 +889,13 @@ impl host::LobbyApp for App {
                             Page::Settings => self.settings(ui, &snap),
                         }
                         ui.add_space(26.0);
-                    });
+                    };
+                    if rise != 0.0 {
+                        let lift = egui::emath::TSTransform::from_translation(vec2(0.0, rise));
+                        ui.with_visual_transform(lift, draw);
+                    } else {
+                        draw(ui);
+                    }
                 });
                 chrome_scrollbar(ui, &out, page_changed);
             })
@@ -851,7 +961,6 @@ impl host::LobbyApp for App {
                 }
             }
         }
-        ctx.request_repaint_after(Duration::from_secs(1));
     }
 }
 
@@ -887,7 +996,6 @@ impl App {
             card_files::clear_text_input(ctx);
         }
         self.qr = None;
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(e) = &mut self.easytier {
             e.clear_qr();
         }
@@ -915,20 +1023,7 @@ impl App {
             old.closing = Some(now.checked_sub(Duration::from_secs_f32(TOAST_OUT)).unwrap_or(now));
         }
         let id = self.new_id();
-        let life = if undo.is_some() { TOAST_UNDO_LIFE } else { TOAST_LIFE };
-        self.toasts.push(Toast {
-            id,
-            tone,
-            text,
-            undo,
-            life,
-            shown: 0.0,
-            last_tick: Instant::now(),
-            hovered: false,
-            born: Instant::now(),
-            closing: None,
-            acted: false,
-        });
+        self.toasts.push(Toast::new(id, tone, text, undo, Instant::now()));
     }
 
     /// Hides `what` at once and carries it out when its toast is gone,
@@ -969,7 +1064,6 @@ impl App {
             if page != Page::Devices {
                 self.renaming = None;
             }
-            #[cfg(any(windows, target_os = "linux"))]
             if page != Page::Plugins
                 && let Some(e) = &mut self.easytier
             {
@@ -992,7 +1086,7 @@ impl App {
         self.why = None;
         if target == SettingsTarget::Vdisplay {
             self.set_page(Page::Plugins);
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             {
                 self.vdisp.expanded = true;
             }
@@ -1485,5 +1579,27 @@ mod tests {
             assert_eq!(phone, desktop);
             assert!(!phone.0.contains("移动端") && !phone.0.contains("Mobile"));
         }
+    }
+
+    #[test]
+    fn dev_spin_pauses_repaint_when_window_unfocused() {
+        let delay = |focused: bool| {
+            let ctx = egui::Context::default();
+            let mut last = Duration::ZERO;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0))),
+                    focused,
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| {
+                    dev_spin(ui, pos2(40.0, 40.0));
+                });
+                last = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            last
+        };
+        assert_eq!(delay(true), Duration::ZERO);
+        assert!(delay(false) > Duration::from_secs(1));
     }
 }

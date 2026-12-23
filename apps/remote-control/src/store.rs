@@ -1151,6 +1151,7 @@ mod tests {
                 angle: 300,
                 motion: 40,
                 style: crate::theme::ThemeStyle::Aurora,
+                translucency: 72,
             },
             host_only: true,
             hide_trans_tip: true,

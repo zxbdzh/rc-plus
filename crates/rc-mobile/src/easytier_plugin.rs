@@ -13,6 +13,48 @@ pub struct Room {
     pub p: Vec<String>,
 }
 
+pub fn is_valid_peer_url(peer: &str) -> bool {
+    if peer.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((scheme, rest)) = peer.split_once("://") else {
+        return false;
+    };
+    let allow_path = match scheme {
+        "tcp" | "udp" | "wg" | "quic" => false,
+        "ws" | "wss" => true,
+        _ => return false,
+    };
+    if rest.contains(['?', '#', '@']) {
+        return false;
+    }
+    let authority = if allow_path {
+        rest.split_once('/').map_or(rest, |(auth, _)| auth)
+    } else {
+        if rest.contains('/') {
+            return false;
+        }
+        rest
+    };
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || !port.parse::<u16>().is_ok_and(|p| p != 0)
+    {
+        return false;
+    }
+    if host.starts_with('[') {
+        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        inner.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        !host.contains([':', '[', ']'])
+    }
+}
+
 pub fn decode_room(code: &str) -> Result<Room> {
     ensure!(code.len() <= 512, "room code too long");
     let body = code.strip_prefix("rcet1:").ok_or_else(|| anyhow::anyhow!("invalid room prefix"))?;
@@ -37,10 +79,7 @@ pub fn decode_room(code: &str) -> Result<Room> {
     let room: Room = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid room data"))?;
     ensure!(!room.n.trim().is_empty() && !room.s.is_empty() && !room.p.is_empty(), "incomplete room");
     for peer in &room.p {
-        let (scheme, addr) = peer.split_once("://").ok_or_else(|| anyhow::anyhow!("invalid room peer"))?;
-        ensure!(matches!(scheme, "tcp" | "udp") && !addr.contains(['/', '?', '#', '@']) && !addr.chars().any(char::is_whitespace), "invalid room peer");
-        let (host, port) = addr.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("missing peer port"))?;
-        ensure!(!host.is_empty() && port.parse::<u16>().is_ok_and(|p| p != 0), "invalid room peer");
+        ensure!(is_valid_peer_url(peer), "invalid room peer");
     }
     Ok(room)
 }
@@ -67,47 +106,85 @@ pub fn parse_status_peers(val: &serde_json::Value, me: EndpointId) -> Result<Vec
     Ok(out)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 mod native {
     use super::*;
-    use std::{ffi::{CStr, CString, c_char}, os::unix::{ffi::OsStrExt, fs::MetadataExt}, sync::OnceLock};
+    use std::{ffi::{CStr, CString, c_char}, sync::OnceLock};
+    #[cfg(target_os = "android")]
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     type Start = unsafe extern "C" fn(*const c_char) -> i32;
     type Stop = unsafe extern "C" fn() -> i32;
     type Status = unsafe extern "C" fn() -> *mut c_char;
     type Free = unsafe extern "C" fn(*mut c_char);
     pub struct Api { start: Start, stop: Stop, forward: Start, status: Status, free: Free }
     // One process-lifetime reference, including an unusable ABI. Never unload running Rust.
-    static API: OnceLock<Option<(u64, Api)>> = OnceLock::new();
+    static API: OnceLock<std::result::Result<(u64, Api), String>> = OnceLock::new();
+
+    unsafe fn last_dlerror() -> String {
+        let err = unsafe { libc::dlerror() };
+        if err.is_null() {
+            "unknown dlerror".to_string()
+        } else {
+            unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+        }
+    }
 
     impl Api {
         pub fn load(path: &Path) -> Result<&'static Self> {
-            let cpath = CString::new(path.as_os_str().as_bytes())?;
-            let meta = path.symlink_metadata()?;
-            ensure!(meta.is_file() && meta.mode() & 0o222 == 0, "plugin missing or writable");
-            let inode = meta.ino();
-            API.get_or_init(|| unsafe {
+            #[cfg(target_os = "android")]
+            let (cpath, inode) = {
+                let cpath = CString::new(path.as_os_str().as_bytes())?;
+                let meta = path.symlink_metadata()?;
+                ensure!(meta.is_file() && meta.mode() & 0o222 == 0, "plugin missing or writable");
+                (cpath, meta.ino())
+            };
+            #[cfg(target_env = "ohos")]
+            let (cpath, inode) = {
+                let _ = path;
+                (CString::new("librc_easytier.so")?, 0u64)
+            };
+            let res = API.get_or_init(|| unsafe {
+                let _ = libc::dlerror();
                 let handle = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-                if handle.is_null() { return None; }
+                if handle.is_null() {
+                    return Err(format!("dlopen failed: {}", last_dlerror()));
+                }
                 macro_rules! symbol {
                     ($name:expr, $ty:ty) => {{
+                        let _ = libc::dlerror();
                         let p = libc::dlsym(handle, $name.as_ptr());
-                        if p.is_null() { return None; }
+                        if p.is_null() {
+                            return Err(format!("dlsym {:?} failed: {}", $name, last_dlerror()));
+                        }
                         std::mem::transmute::<*mut libc::c_void, $ty>(p)
                     }}
                 }
-                Some((inode, Api {
+                Ok((inode, Api {
                     start: symbol!(c"rc_et_start", Start), stop: symbol!(c"rc_et_stop", Stop),
                     forward: symbol!(c"rc_et_ensure_forward", Start),
                     status: symbol!(c"rc_et_status_json", Status), free: symbol!(c"rc_et_free_string", Free),
                 }))
-            }).as_ref().filter(|(id, _)| *id == inode).map(|(_, api)| api)
-                .ok_or_else(|| anyhow::anyhow!("plugin load or ABI failure; restart after reinstall"))
+            });
+            match res {
+                Ok((id, api)) if *id == inode => Ok(api),
+                Ok(_) => anyhow::bail!("plugin load or ABI failure; restart after reinstall"),
+                Err(e) => anyhow::bail!("plugin load or ABI failure: {e}"),
+            }
         }
 
         pub fn start(&self, cfg: &str) -> Result<()> {
             let cfg = CString::new(cfg)?;
             let r = unsafe { (self.start)(cfg.as_ptr()) };
-            ensure!(r == 0, "plugin start failed ({r})");
+            if r != 0 {
+                let detail = self
+                    .status_value()
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_owned));
+                match detail {
+                    Some(msg) => anyhow::bail!("plugin start failed ({r}): {msg}"),
+                    None => anyhow::bail!("plugin start failed ({r})"),
+                }
+            }
             let val = self.status_value()?;
             ensure!(val["running"].as_bool() == Some(true), "plugin is not running");
             Ok(())
@@ -143,17 +220,78 @@ mod native {
         }
     }
 }
-#[cfg(target_os = "android")]
+#[cfg(target_os = "ios")]
+mod native {
+    use super::*;
+    use std::ffi::{CStr, CString, c_char};
+
+    unsafe extern "C" {
+        fn rc_et_start(config_json: *const c_char) -> i32;
+        fn rc_et_stop() -> i32;
+        fn rc_et_ensure_forward(name: *const c_char) -> i32;
+        fn rc_et_status_json() -> *mut c_char;
+        fn rc_et_free_string(p: *mut c_char);
+    }
+
+    pub struct Api;
+    static API: Api = Api;
+
+    impl Api {
+        pub fn load(_: &Path) -> Result<&'static Self> {
+            Ok(&API)
+        }
+
+        pub fn start(&self, cfg: &str) -> Result<()> {
+            let cfg = CString::new(cfg)?;
+            let r = unsafe { rc_et_start(cfg.as_ptr()) };
+            ensure!(r == 0, "EasyTier start failed ({r})");
+            let val = self.status_value()?;
+            ensure!(val["running"].as_bool() == Some(true), "EasyTier is not running");
+            Ok(())
+        }
+
+        pub fn ensure_forward(&self, target: &str) -> Result<u16> {
+            let hostname = CString::new(target)?;
+            let port = unsafe { rc_et_ensure_forward(hostname.as_ptr()) };
+            ensure!((1..=65535).contains(&port), "EasyTier forward failed");
+            Ok(port as u16)
+        }
+
+        pub fn status_peers(&self, me: EndpointId) -> Result<Vec<EndpointId>> {
+            let val = self.status_value()?;
+            parse_status_peers(&val, me)
+        }
+
+        fn status_value(&self) -> Result<serde_json::Value> {
+            let status = unsafe { rc_et_status_json() };
+            ensure!(!status.is_null(), "EasyTier status unavailable");
+            let parsed = unsafe {
+                let json = serde_json::from_slice::<serde_json::Value>(CStr::from_ptr(status).to_bytes());
+                rc_et_free_string(status);
+                json
+            };
+            Ok(parsed?)
+        }
+
+        pub fn stop(&self) -> Result<()> {
+            let r = unsafe { rc_et_stop() };
+            ensure!(r == 0, "EasyTier stop failed ({r})");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", target_env = "ohos", target_os = "ios"))]
 pub use native::Api;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos", target_os = "ios")))]
 pub struct Api;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos", target_os = "ios")))]
 impl Api {
-    pub fn load(_: &Path) -> Result<&'static Self> { anyhow::bail!("Android plugin unavailable") }
-    pub fn start(&self, _: &str) -> Result<()> { anyhow::bail!("Android plugin unavailable") }
-    pub fn ensure_forward(&self, _: &str) -> Result<u16> { anyhow::bail!("Android plugin unavailable") }
-    pub fn status_peers(&self, _: EndpointId) -> Result<Vec<EndpointId>> { anyhow::bail!("Android plugin unavailable") }
+    pub fn load(_: &Path) -> Result<&'static Self> { anyhow::bail!("EasyTier unavailable") }
+    pub fn start(&self, _: &str) -> Result<()> { anyhow::bail!("EasyTier unavailable") }
+    pub fn ensure_forward(&self, _: &str) -> Result<u16> { anyhow::bail!("EasyTier unavailable") }
+    pub fn status_peers(&self, _: EndpointId) -> Result<Vec<EndpointId>> { anyhow::bail!("EasyTier unavailable") }
     pub fn stop(&self) -> Result<()> { Ok(()) }
 }
 
@@ -168,6 +306,44 @@ mod tests {
         assert_eq!(decode_room(code).unwrap().p, ["tcp://x:1"]);
         for bad in [format!("{code}="), format!("{code}A"), "rc1:x".into(), format!("rcet1:{}", "x".repeat(507))] {
             assert!(decode_room(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn peer_url_validation_supports_six_schemes_and_ws_paths() {
+        for ok in [
+            "tcp://x:11010",
+            "udp://x:11010",
+            "ws://x:11011",
+            "ws://x:80/ws",
+            "wss://x:443/easytier/ws",
+            "wg://x:11011",
+            "quic://x:11012",
+            "tcp://[::1]:11010",
+            "wss://[2001:db8::1]:443/ws",
+        ] {
+            assert!(is_valid_peer_url(ok), "expected valid: {ok}");
+        }
+        for bad in [
+            "",
+            "x:11010",
+            "http://x:80",
+            "TCP://x:11010",
+            "tcp://x:0",
+            "tcp://x:65536",
+            "tcp://x:+11010",
+            "tcp://:11010",
+            "tcp://x:11010/path",
+            "udp://x:11010/path",
+            "wg://x:11011/path",
+            "quic://x:11012/path",
+            "ws://x:11011/ws?a=1",
+            "wss://x:443/ws#frag",
+            "ws://user@x:11011/ws",
+            "tcp://x:11010 bad",
+            "tcp://[::1]",
+        ] {
+            assert!(!is_valid_peer_url(bad), "expected invalid: {bad}");
         }
     }
 

@@ -4,6 +4,11 @@ use super::pairing::{LOCAL_PLATFORM, fresh_wan_hints};
 use super::relay::relays_of;
 use super::state::process_alive;
 
+const WAIT_SNAPSHOT_VISIBLE: Duration = Duration::from_millis(2500);
+const WAIT_SNAPSHOT_TRAY: Duration = Duration::from_secs(30);
+#[cfg(win_mac_desktop)]
+const TRAY_LOBBY_GONE: Duration = Duration::from_secs(40);
+
 // A tray poll can receive text without making the window "open" for codes.
 // A replacement node must receive a fresh poll, even in the same process.
 #[cfg(win_mac_desktop)]
@@ -11,12 +16,14 @@ struct TextLobby {
     node: std::sync::Weak<Shared>,
     window: String,
     seen: Instant,
+    tray: bool,
 }
 
 #[cfg(win_mac_desktop)]
 impl TextLobby {
     fn alive(&self) -> bool {
-        self.seen.elapsed() < super::state::LOBBY_GONE && process_alive(&self.window)
+        let limit = if self.tray { TRAY_LOBBY_GONE } else { super::state::LOBBY_GONE };
+        self.seen.elapsed() < limit && process_alive(&self.window)
     }
 }
 
@@ -24,14 +31,50 @@ impl TextLobby {
 #[test]
 fn text_lobby_requires_live_process_and_recent_poll_even_in_tray() {
     let mut poll = TextLobby {
-        node: std::sync::Weak::new(), window: format!("{}-0", std::process::id()), seen: Instant::now(),
+        node: std::sync::Weak::new(), window: format!("{}-0", std::process::id()), seen: Instant::now(), tray: false,
     };
     assert!(poll.alive());
     poll.seen -= super::state::LOBBY_GONE;
     assert!(!poll.alive());
+    poll.tray = true;
+    assert!(poll.alive(), "tray long-poll uses relaxed liveness deadline");
+    poll.seen = Instant::now() - TRAY_LOBBY_GONE;
+    assert!(!poll.alive());
     poll.seen = Instant::now();
     poll.window = "0-1".into();
     assert!(!poll.alive());
+}
+
+/// Returns `(passive, tray)` for the tail of a `wait-snapshot` request.
+/// `visible` is a passive wait while the window is shown (short poll, no heartbeat);
+/// `tray` is a passive wait while hidden in the tray (long poll, no heartbeat).
+fn wait_snapshot_mode(args: &[&str]) -> Option<(bool, bool)> {
+    match args {
+        [] | [_] | [_, "file-text"] => Some((false, false)),
+        [_, "file-text", "visible"] => Some((true, false)),
+        [_, "file-text", "tray"] => Some((true, true)),
+        _ => None,
+    }
+}
+
+fn wait_snapshot_duration(tray: bool) -> Duration {
+    if tray { WAIT_SNAPSHOT_TRAY } else { WAIT_SNAPSHOT_VISIBLE }
+}
+
+#[cfg(test)]
+#[test]
+fn wait_snapshot_visible_passive_uses_short_timeout_and_tray_uses_long_timeout() {
+    let pid = std::process::id();
+    let default = Duration::from_secs(2);
+    assert_eq!(wait_snapshot_mode(&[]), Some((false, false)));
+    assert_eq!(wait_snapshot_mode(&["1-1", "file-text"]), Some((false, false)));
+    assert_eq!(wait_snapshot_mode(&["1-1", "file-text", "visible"]), Some((true, false)));
+    assert_eq!(wait_snapshot_mode(&["1-1", "file-text", "tray"]), Some((true, true)));
+    assert_eq!(wait_snapshot_mode(&["1-1", "file-text", "bogus"]), None);
+    assert_eq!(wait_snapshot_duration(false), WAIT_SNAPSHOT_VISIBLE);
+    assert_eq!(wait_snapshot_duration(true), WAIT_SNAPSHOT_TRAY);
+    assert_eq!(request_timeout(&format!("wait-snapshot\t1\t{pid}-1\tfile-text\tvisible"), default), Duration::from_secs(4));
+    assert_eq!(request_timeout(&format!("wait-snapshot\t1\t{pid}-1\tfile-text\ttray"), default), Duration::from_secs(35));
 }
 
 #[cfg(win_mac_desktop)]
@@ -71,10 +114,17 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     Node::check_local_ipc_version(|req| Ok(node.request(req)))?;
     assert_eq!(node.state_generation(), before, "version queries must not wake lobby polling");
     assert!(node.request("ipc-version\textra").starts_with("err\t"));
+    assert!(node.request("privacy-recover-local\textra").starts_with("err\t"));
+    #[cfg(all(win_mac_desktop, target_os = "macos"))]
+    assert_eq!(node.request("privacy-recover-local"), "ok\t"); // Idle node; no display manager.
+    #[cfg(not(all(win_mac_desktop, target_os = "macos")))]
+    assert!(node.request("privacy-recover-local").starts_with("err\tunknown request"));
     node.sh.changed();
-    let snapshot = node.request(&format!("wait-snapshot\t{before}\t{}-1\tfile-text\ttray", std::process::id()));
-    assert!(snapshot.lines().any(|s| s == format!("gen\t{}", node.state_generation())));
-    assert!(node.sh.st.lock().unwrap().lobby_seen.is_none());
+    for mode in ["tray", "visible"] {
+        let snapshot = node.request(&format!("wait-snapshot\t{before}\t{}-1\tfile-text\t{mode}", std::process::id()));
+        assert!(snapshot.lines().any(|s| s == format!("gen\t{}", node.state_generation())));
+        assert!(node.sh.st.lock().unwrap().lobby_seen.is_none(), "{mode} passive wait must not announce a window");
+    }
     assert!(node.request("wait-snapshot\tbad").starts_with("err\t"));
     let session = SecretKey::generate().public();
     let before_dial = node.state_generation();
@@ -110,6 +160,42 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     Ok(())
 }
 
+// A local node without any window reports is a headless host. Only an explicit
+// close from a named lobby may replace that initial state.
+fn record_lobby_close(current: &mut Option<String>, closed: &mut Option<String>, seen: &mut Option<Instant>, window: &str) -> bool {
+    if window.is_empty() || current.as_deref().is_some_and(|id| id != window) { return false; }
+    if current.is_none() { *current = Some(window.to_owned()); }
+    *closed = Some(window.to_owned());
+    *seen = None;
+    true
+}
+
+fn record_lobby_seen(current: &mut Option<String>, closed: Option<&str>, seen: &mut Option<Instant>, window: Option<&str>) -> bool {
+    if window.is_some() && window == closed { return false; }
+    if let Some(id) = window { *current = Some(id.to_owned()); }
+    *seen = Some(Instant::now());
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn issue111_initial_close_reopen_and_close_ignores_stale_reports() {
+    let (mut current, mut closed, mut seen) = (None, None, None);
+    assert!(!record_lobby_close(&mut current, &mut closed, &mut seen, ""));
+    assert!(current.is_none());
+    assert!(record_lobby_close(&mut current, &mut closed, &mut seen, "42-0"));
+    assert_eq!(current.as_deref(), Some("42-0"));
+    assert_eq!(closed.as_deref(), Some("42-0"));
+    assert!(!record_lobby_seen(&mut current, closed.as_deref(), &mut seen, Some("42-0")));
+    assert!(seen.is_none());
+    assert!(record_lobby_seen(&mut current, closed.as_deref(), &mut seen, Some("42-1")));
+    assert!(!record_lobby_close(&mut current, &mut closed, &mut seen, "42-0"));
+    assert!(seen.is_some());
+    assert!(record_lobby_close(&mut current, &mut closed, &mut seen, "42-1"));
+    assert_eq!(closed, current);
+    assert!(seen.is_none());
+}
+
 impl Node {
     /// Version of the local node command protocol, independent of the release version.
     pub(crate) const LOCAL_IPC_VERSION: u32 = 1;
@@ -131,23 +217,22 @@ impl Node {
             let Some(last) = f.get(1).and_then(|n| n.parse::<u64>().ok()) else {
                 return "err\tbad snapshot generation".into();
             };
-            let tray = match &f[2..] {
-                [] | [_] | [_, "file-text"] => false,
-                [_, "file-text", "tray"] => true,
-                _ => return "err\tbad wait-snapshot arguments".into(),
+            let Some((passive, tray)) = wait_snapshot_mode(&f[2..]) else {
+                return "err\tbad wait-snapshot arguments".into();
             };
             // Record the requesting window now. A long poll returning after a hide/show
             // must not revive an older window or overwrite a newer tray heartbeat.
             #[cfg(win_mac_desktop)]
-            if f.get(3) == Some(&"file-text") { self.text_heartbeat(f[2]); }
-            if !tray && self.lobby_heartbeat(&mut self.sh.st.lock().unwrap(), f.get(2).copied()) {
+            if f.get(3) == Some(&"file-text") { self.text_heartbeat(f[2], tray); }
+            if !passive && self.lobby_heartbeat(&mut self.sh.st.lock().unwrap(), f.get(2).copied()) {
                 self.sh.changed();
             }
             if self.state_generation() == last {
-                self.sh.rt.block_on(self.wait_generation(last, Duration::from_millis(2500)));
+                let wait = wait_snapshot_duration(tray);
+                self.sh.rt.block_on(self.wait_generation(last, wait));
             }
             // Refresh the heartbeat on return without reviving a closed or superseded
-            // window so an idle 2.5 s long poll does not consume the LOBBY_GONE budget.
+            // window so an idle long poll does not consume the liveness budget.
             let window = f.get(2).copied();
             #[cfg(win_mac_desktop)]
             if f.get(3) == Some(&"file-text") {
@@ -183,7 +268,7 @@ impl Node {
                     Err(e) => format!("err\t{e:#}"),
                 };
             }
-            #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
+            #[cfg(feature = "desktop")]
             "easytier-install" | "easytier-remove" | "easytier-save" => {
                 let r = match f[0] {
                     "easytier-save" => f.get(1).filter(|p| p.len() <= 8192)
@@ -246,7 +331,7 @@ impl Node {
         let _rt = self.sh.rt.enter();
         #[cfg(win_mac_desktop)]
         if let ["snapshot" | "peek", window, "file-text"] = f.as_slice() {
-            self.text_heartbeat(window);
+            self.text_heartbeat(window, false);
         }
         let id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         let mut notify = true;
@@ -465,6 +550,8 @@ impl Node {
                     Ok(String::new())
                 }
             }
+            #[cfg(all(win_mac_desktop, target_os = "macos"))]
+            "privacy-recover-local" if f.len() == 1 => self.sh.privacy.recover_local_layout().map(|()| String::new()),
             #[cfg(win_mac_desktop)]
             "vdisplay-status" => self.vdisplay_status(),
             #[cfg(win_mac_desktop)]
@@ -518,35 +605,30 @@ impl Node {
     fn lobby_closing(&self, window: &str) -> String {
         let sh = &self.sh;
         let mut st = sh.st.lock().unwrap();
-        if st.lobby_window.as_deref() == Some(window) {
-            st.closed_window = Some(window.to_string());
-            st.lobby_seen = None;
+        let St { lobby_window, closed_window, lobby_seen, .. } = &mut *st;
+        if record_lobby_close(lobby_window, closed_window, lobby_seen, window) {
             sh.lobby_check(&mut st);
         }
         String::new()
     }
 
     #[cfg(win_mac_desktop)]
-    fn text_heartbeat(&self, window: &str) {
+    fn text_heartbeat(&self, window: &str, tray: bool) {
         *TEXT_LOBBY.lock().unwrap() = Some(TextLobby {
-            node: Arc::downgrade(&self.sh), window: window.to_string(), seen: Instant::now(),
+            node: Arc::downgrade(&self.sh), window: window.to_string(), seen: Instant::now(), tray,
         });
     }
 
     fn lobby_heartbeat(&self, st: &mut St, window: Option<&str>) -> bool {
         let sh = &self.sh;
-        if window.is_some() && window == st.closed_window.as_deref() { return false; }
-        let mut changed = false;
-        if let Some(w) = window {
-            if st.lobby_window.as_deref().is_some_and(|old| old != w && !process_alive(old)) && sh.lobby_open(st) {
-                log!("the lobby window was opened again: connection codes void, temporary devices forgotten");
-                sh.forget_strangers(st);
-                changed = true;
-            }
-            st.lobby_window = Some(w.to_string());
+        let replaced = window.is_some_and(|w| st.lobby_window.as_deref().is_some_and(|old| old != w && !process_alive(old)))
+            && sh.lobby_open(st);
+        if !record_lobby_seen(&mut st.lobby_window, st.closed_window.as_deref(), &mut st.lobby_seen, window) { return false; }
+        if replaced {
+            log!("the lobby window was opened again: connection codes void, temporary devices forgotten");
+            sh.forget_strangers(st);
         }
-        st.lobby_seen = Some(Instant::now());
-        sh.lobby_check(st) || changed
+        sh.lobby_check(st) || replaced
     }
 
     /// Everything the lobby shows. `seen`: from the lobby window, which is
@@ -565,7 +647,7 @@ impl Node {
             sh.opts.service as u8,
             crate::discovery::local_device_form()
         );
-        #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
+        #[cfg(feature = "desktop")]
         { out += &format!("easytier\t{}\t{}\n", sh.easytier.status(), sh.easytier.available() as u8); }
         out += "files-supported\n";
         #[cfg(win_mac_desktop)]
@@ -688,12 +770,20 @@ impl Node {
         }
         #[cfg(win_mac_desktop)]
         if let Some(vd) = &sh.vdisplay {
+            #[cfg(target_os = "macos")]
+            let (state, err) = (vd.builtin_capability(false).lobby_status(), String::new());
+            #[cfg(not(target_os = "macos"))]
             let (state, err) = format_driver_state(&vd.driver_state(false));
             let (lw, lh, lhz) = vd.last_local_spec();
             out += &format!("vdriver\t{state}\t{lw}\t{lh}\t{lhz}\t{err}\n");
             for d in vd.list() {
                 out += &format_vdisp_row(&d);
             }
+        }
+        #[cfg(all(win_mac_desktop, target_os = "macos"))]
+        if sh.vdisplay.is_none() {
+            // A completed snapshot with no manager is not a pending probe.
+            out += "vdriver\tunavailable\t\t\t\t\n";
         }
         #[cfg(windows)]
         {
@@ -723,6 +813,14 @@ impl Node {
             .ok_or_else(|| anyhow!("virtual display manager is disabled on this node"))
     }
 
+    #[cfg(target_os = "macos")]
+    fn vdisplay_status(&self) -> Result<String> {
+        Ok(builtin_vdisplay_status(self.sh.vdisplay.as_ref().map(|vd| {
+            (vd.builtin_capability(true), vd.list().len(), vd.last_local_spec())
+        })))
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn vdisplay_status(&self) -> Result<String> {
         let vd = self.vdisplay_mgr()?;
         let (state, err) = format_driver_state(&vd.driver_state(true));
@@ -846,9 +944,9 @@ impl Node {
             let st = self.sh.st.lock().unwrap();
             let peer = st.peers.get(&id);
             if matches!(kind, proto::ADMIN_CHECK_UPDATE | proto::ADMIN_TRIGGER_UPDATE)
-                && !peer.is_some_and(|p| p.platform == proto::PLATFORM_WINDOWS && !p.phone)
+                && !peer.is_some_and(|p| matches!(p.platform, proto::PLATFORM_WINDOWS | proto::PLATFORM_MACOS) && !p.phone)
             {
-                return Err(anyhow!("{}", crate::i18n::tr("仅支持远程升级 Windows 设备", "Only Windows targets support remote update")));
+                return Err(anyhow!("{}", crate::i18n::tr("仅支持远程升级 Windows / macOS 设备", "Only Windows and macOS targets support remote update")));
             }
             // 远程升级由对端下载；原版会去官方源，不能拿它代替首次接管。
             #[cfg(win_mac_desktop)]
@@ -884,11 +982,13 @@ fn admin_settings_text(s: &Settings, _service: bool) -> String {
     #[cfg(win_mac_desktop)]
     {
         out += &format!("boot_online={}\n", s.boot_online as u8);
-        out += &format!("lock_control={}\n", s.lock_control as u8);
         out += &format!("stay_awake={}\n", s.stay_awake as u8);
     }
     #[cfg(feature = "desktop")]
-    out.push_str(&format!("host_only={}\n", s.host_only as u8));
+    {
+        out += &format!("lock_control={}\n", s.lock_control as u8);
+        out.push_str(&format!("host_only={}\n", s.host_only as u8));
+    }
     out
 }
 
@@ -946,9 +1046,9 @@ impl<'a> AdminConfig<'a> {
                 #[cfg(win_mac_desktop)]
                 "boot_online" => s.boot_online = enabled,
                 #[cfg(win_mac_desktop)]
-                "lock_control" => s.lock_control = enabled,
-                #[cfg(win_mac_desktop)]
                 "stay_awake" => s.stay_awake = enabled,
+                #[cfg(feature = "desktop")]
+                "lock_control" => s.lock_control = enabled,
                 #[cfg(feature = "desktop")]
                 "host_only" => s.host_only = matches!(v, "1" | "true"),
                 _ => {}
@@ -1028,14 +1128,14 @@ mod admin_tests {
         assert!(text.lines().any(|line| line == format!("platform={LOCAL_PLATFORM}")));
         for (key, supported) in [
             ("service=1", cfg!(windows)), ("boot_online=1", cfg!(win_mac_desktop)),
-            ("lock_control=1", cfg!(win_mac_desktop)), ("stay_awake=1", cfg!(win_mac_desktop)),
+            ("lock_control=1", cfg!(feature = "desktop")), ("stay_awake=1", cfg!(win_mac_desktop)),
             ("host_only=0", cfg!(feature = "desktop")), ("public_relays=1", true), ("lan_visible=1", true),
         ] {
             assert_eq!(text.lines().any(|line| line == key), supported, "{key}");
         }
         AdminConfig::parse("boot_online=0\nlock_control=0\nstay_awake=0\nhost_only=1\nlan_visible=0").unwrap().apply(&mut s);
-        assert_eq!((s.boot_online, s.lock_control, s.stay_awake), (!cfg!(win_mac_desktop), !cfg!(win_mac_desktop), !cfg!(win_mac_desktop)));
-        assert_eq!(s.host_only, cfg!(feature = "desktop"));
+        assert_eq!((s.boot_online, s.stay_awake), (!cfg!(win_mac_desktop), !cfg!(win_mac_desktop)));
+        assert_eq!((s.lock_control, s.host_only), (!cfg!(feature = "desktop"), cfg!(feature = "desktop")));
         assert!(!s.lan_visible);
     }
 }
@@ -1079,11 +1179,11 @@ impl Shared {
                 bail!("{}", crate::i18n::tr("远程设置保存失败", "Failed to save remote settings"));
             }
             rc_relay::tls::learn_all(next.relays.iter().flatten());
-            #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
+            #[cfg(feature = "desktop")]
             self.sync_easytier(&next, false);
             st.settings = next;
             #[cfg(win_mac_desktop)]
-            crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            crate::power::set_stay_awake(st.settings.stay_awake);
             #[cfg(win_mac_desktop)]
             if self.opts.service
                 && before_boot != st.settings.boot_online
@@ -1096,16 +1196,21 @@ impl Shared {
         Ok(self.admin_config_text())
     }
 
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     fn ensure_update_idle(&self, st: &St, from: EndpointId) -> Result<()> {
         ensure_admin_write(st, from, hosting::desktop_unlocked)?;
         let controller = st.hosting.as_ref().filter(|h| h.uses != 0).map(|h| h.id);
         let owner = controller.filter(|id| *id == from).map(|id| id.to_string());
         let files = self.files.connections.lock().unwrap().len();
-        check_update_idle(st.active_terms, files, controller, from, self.privacy.blocks_remote_update(owner.as_deref()))
+        #[cfg(windows)]
+        let privacy_busy = self.privacy.blocks_remote_update(owner.as_deref());
+        #[cfg(target_os = "macos")]
+        let privacy_busy = self.privacy.is_recovering()
+            || (self.privacy.is_active() && !owner.as_deref().is_some_and(|id| self.privacy.is_active_for(id)));
+        check_update_idle(st.active_terms, files, controller, from, privacy_busy)
     }
 
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     async fn trigger_update(self: &Arc<Self>, from: EndpointId, controller_version: &str) -> Result<String> {
         let _permit = self.pending_update.try_acquire()
             .map_err(|_| anyhow!("{}", crate::i18n::tr("更新正在进行", "An update is already in progress")))?;
@@ -1115,6 +1220,9 @@ impl Shared {
         let manifest = match crate::update::check().await? {
             crate::update::CheckResult::UpToDate { current } => return Ok(format!("up_to_date\t{current}")),
             crate::update::CheckResult::Available(m) => m,
+            crate::update::CheckResult::ManualUpdate { version, release_url, .. } => {
+                bail!("{}", manual_update_msg(&version, &release_url))
+            }
         };
         // A newer release may have appeared after the controller's preflight.
         crate::update::check_controller_version(controller_version, &manifest.version)?;
@@ -1132,7 +1240,7 @@ impl Shared {
             crate::update::spawn_apply_for_attempt(
                 &stage,
                 svc,
-                !svc || self.lobby_open(&st),
+                if cfg!(target_os = "macos") { self.lobby_open(&st) } else { !svc || self.lobby_open(&st) },
                 Some(next_ver),
                 Some(&manifest.sha256),
                 self.opts.key.parent(),
@@ -1172,14 +1280,17 @@ impl Shared {
                 Ok(cfg) => Msg::AdminResp { ok: true, payload: cfg },
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
             },
-            #[cfg(not(windows))]
+            #[cfg(not(win_mac_desktop))]
             proto::ADMIN_CHECK_UPDATE | proto::ADMIN_TRIGGER_UPDATE => {
-                Msg::AdminResp { ok: false, payload: "Remote self-update is available only on Windows".into() }
+                Msg::AdminResp { ok: false, payload: "Remote self-update is available only on Windows and macOS".into() }
             }
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             proto::ADMIN_CHECK_UPDATE => match crate::update::check().await {
                 Ok(crate::update::CheckResult::UpToDate { current }) => {
                     Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
+                }
+                Ok(crate::update::CheckResult::ManualUpdate { version, release_url, .. }) => {
+                    Msg::AdminResp { ok: false, payload: manual_update_msg(&version, &release_url) }
                 }
                 Ok(crate::update::CheckResult::Available(m)) => {
                     let note = m.notes.lines().next().unwrap_or("").trim();
@@ -1187,7 +1298,7 @@ impl Shared {
                 }
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
             },
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             proto::ADMIN_TRIGGER_UPDATE => match self.trigger_update(from, &payload).await {
                 Ok(reply) => Msg::AdminResp { ok: true, payload: reply },
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
@@ -1255,7 +1366,16 @@ fn ensure_admin_write(st: &St, from: EndpointId, unlocked: impl FnOnce() -> bool
     )))
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
+fn manual_update_msg(version: &str, release_url: &str) -> String {
+    if crate::i18n::is_en() {
+        format!("Version {version} requires a manual update: {release_url}")
+    } else {
+        format!("版本 {version} 需要手动更新，请访问：{release_url}")
+    }
+}
+
+#[cfg(win_mac_desktop)]
 fn check_update_idle(terms: usize, files: usize, controller: Option<EndpointId>, from: EndpointId, privacy_busy: bool) -> Result<()> {
     use crate::i18n::tr;
     if terms != 0 || files != 0 {
@@ -1270,7 +1390,7 @@ fn check_update_idle(terms: usize, files: usize, controller: Option<EndpointId>,
     Ok(())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, win_mac_desktop))]
 #[test]
 fn update_only_interrupts_requesters_own_desktop() {
     let me = iroh::SecretKey::from_bytes(&[11; 32]).public();
@@ -1286,7 +1406,28 @@ fn update_only_interrupts_requesters_own_desktop() {
     assert!(check_update_idle(0, 0, Some(me), me, true).is_err());
 }
 
-#[cfg(win_mac_desktop)]
+// Columns: state, active count, last width/height/Hz, error. The CLI
+// displays the capacity from MAX_VIRTUAL_DISPLAYS, not from a wire column.
+#[cfg(all(win_mac_desktop, target_os = "macos"))]
+fn builtin_vdisplay_status(info: Option<(crate::vdisplay_driver::BuiltinCapability, usize, (u16, u16, u16))>) -> String {
+    match info {
+        Some((capability, count, (w, h, hz))) => format!("{}\t{count}\t{w}\t{h}\t{hz}\t", capability.lobby_status()),
+        None => "unavailable\t0\t\t\t\t".into(),
+    }
+}
+
+#[cfg(all(test, win_mac_desktop, target_os = "macos"))]
+#[test]
+fn builtin_vdisplay_status_preserves_wire_columns_with_or_without_manager() {
+    use crate::vdisplay_driver::BuiltinCapability::*;
+    for (cap, token) in [(Ready, "installed"), (Unsupported, "unsupported"), (Unavailable, "unavailable")] {
+        let body = builtin_vdisplay_status(Some((cap, 2, (1920, 1080, 60))));
+        assert_eq!(body.split('\t').collect::<Vec<_>>(), [token, "2", "1920", "1080", "60", ""]);
+    }
+    assert_eq!(builtin_vdisplay_status(None).split('\t').collect::<Vec<_>>(), ["unavailable", "0", "", "", "", ""]);
+}
+
+#[cfg(all(win_mac_desktop, not(target_os = "macos")))]
 fn format_driver_state(s: &crate::vdisplay::DriverState) -> (&'static str, String) {
     match s {
         crate::vdisplay::DriverState::Installed => ("installed", String::new()),
@@ -1444,8 +1585,13 @@ pub fn serve_pipe(node: &Node) {
 // Allow the node's bounded network/driver operations to deliver their authoritative
 // response rather than reporting an IPC timeout on an operation still running.
 pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
-    let seconds = match req.split('\t').next().unwrap() {
-        "wait-snapshot" => 4,
+    let mut parts = req.split('\t');
+    let seconds = match parts.next().unwrap_or("") {
+        "wait-snapshot" => {
+            if parts.nth(3) == Some("tray") { 35 } else { 4 }
+        }
+        #[cfg(all(win_mac_desktop, target_os = "macos"))]
+        "privacy-recover-local" => 30,
         "admin-trigger-update" => 200,
         "admin-check-update" | "admin-get-config" | "admin-set-config" | "prepare-update" => 30,
         "code" | "batch-code" | "batch-code-reuse" | "batch-revoke" | "revoke" |

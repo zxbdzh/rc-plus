@@ -25,7 +25,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use egui::{Pos2, ViewportId};
 use egui_wgpu::wgpu;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition},
@@ -112,6 +112,7 @@ enum WinCmd {
     SetGameMouse(bool),
     RemoteGameMouseHint(bool),
     GameMouseReset,
+    SyncLockKeys,
     Close,
 }
 
@@ -410,7 +411,112 @@ pub fn set_remote_windows(list: Vec<WindowDesc>) {
     crate::toolbar::refresh();
 }
 
-pub fn set_remote_lock_state(_locked: bool, _can_unlock: bool) {}
+static REMOTE_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REMOTE_CAN_UNLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNLOCK_FEEDBACK: Mutex<Option<(bool, String, std::time::Instant)>> = Mutex::new(None);
+const UNLOCK_FEEDBACK_TTL: std::time::Duration = std::time::Duration::from_secs(6);
+
+pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
+    REMOTE_LOCKED.store(locked, std::sync::atomic::Ordering::Release);
+    REMOTE_CAN_UNLOCK.store(locked && can_unlock, std::sync::atomic::Ordering::Release);
+    if !locked {
+        let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+        if g.as_ref().is_some_and(|(ok, _, _)| !ok) {
+            *g = None;
+        }
+    }
+    crate::toolbar::refresh();
+}
+
+pub fn remote_locked() -> bool {
+    REMOTE_LOCKED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn remote_can_unlock() -> bool {
+    REMOTE_CAN_UNLOCK.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn unlock_feedback() -> Option<(bool, String)> {
+    let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+    if let Some((ok, msg, when)) = g.as_ref() {
+        if when.elapsed() < UNLOCK_FEEDBACK_TTL {
+            return Some((*ok, msg.clone()));
+        }
+        *g = None;
+    }
+    None
+}
+
+fn set_unlock_feedback(ok: bool, msg: String) {
+    *UNLOCK_FEEDBACK.lock().unwrap() = Some((ok, msg, std::time::Instant::now()));
+    crate::toolbar::refresh();
+}
+
+pub(crate) fn wipe_string(s: &mut String) {
+    // SAFETY: writing zeros to every byte preserves UTF-8 validity and avoids dead-store elimination.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+pub fn submit_unlock_password(mut secret: String) {
+    if secret.is_empty() {
+        return;
+    }
+    let sent = if let Some(s) = STATE.get() {
+        match s.ctrl.send(Msg::Unlock {
+            secret: std::mem::take(&mut secret),
+            is_pin: false,
+            auto: false,
+        }) {
+            Ok(()) => true,
+            Err(err) => {
+                if let Msg::Unlock { mut secret, .. } = err.0.msg {
+                    wipe_string(&mut secret);
+                }
+                false
+            }
+        }
+    } else {
+        wipe_string(&mut secret);
+        false
+    };
+    if sent {
+        set_unlock_feedback(
+            true,
+            crate::i18n::tr("已发送解锁请求…", "Unlock request sent…").to_owned(),
+        );
+    } else {
+        set_unlock_feedback(
+            false,
+            crate::i18n::tr("连接未就绪，未能发送解锁请求", "Connection not ready — unlock not sent").to_owned(),
+        );
+    }
+}
+
+pub fn on_unlock_result(ok: bool, reason: u8) {
+    use crate::i18n::tr;
+    use crate::proto::{
+        UNLOCK_CURTAIN_TIMEOUT, UNLOCK_DISABLED, UNLOCK_INVALID, UNLOCK_NOT_LOCKED, UNLOCK_OK,
+        UNLOCK_RATE_LIMITED, UNLOCK_STILL_LOCKED,
+    };
+    let msg = match (ok, reason) {
+        (true, UNLOCK_OK) => tr("远程解锁成功", "Remote unlock succeeded"),
+        (true, UNLOCK_NOT_LOCKED) => tr("对方已处于解锁状态", "Remote device is already unlocked"),
+        (false, UNLOCK_DISABLED) => tr("对方未启用远程解锁或缺少权限", "Remote unlock is disabled or missing permission"),
+        (false, UNLOCK_RATE_LIMITED) => tr("解锁尝试过于频繁，请稍后重试", "Too many unlock attempts — try again later"),
+        (false, UNLOCK_CURTAIN_TIMEOUT) => tr("对方锁屏界面未就绪，请重试", "Remote lock screen did not respond — try again"),
+        (false, UNLOCK_STILL_LOCKED) => tr("解锁未成功，请检查密码", "Unlock failed — check password"),
+        (false, UNLOCK_INVALID) => tr("密码格式无效", "Invalid password format"),
+        (true, _) => tr("远程解锁成功", "Remote unlock succeeded"),
+        (false, _) => tr("远程解锁失败", "Remote unlock failed"),
+    };
+    set_unlock_feedback(ok, msg.to_owned());
+}
 
 pub fn remote_windows() -> Vec<WindowDesc> {
     REMOTE_WINDOWS.lock().unwrap().1.clone()
@@ -783,11 +889,11 @@ pub fn toggle_remember_vdisplays() -> bool {
     next_on
 }
 
-pub fn lock_keys_enabled() -> bool {
-    false
+pub fn enable_lock_keys(enabled: bool) {
+    if enabled {
+        send_cmd(WinCmd::SyncLockKeys);
+    }
 }
-
-pub fn enable_lock_keys(_enabled: bool) {}
 
 pub(crate) const START_GRACE: Duration = Duration::from_secs(120);
 
@@ -2084,13 +2190,32 @@ impl GpuState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TouchTarget { Chrome, Remote, Ignored }
 
+fn accumulate_wheel(rem: &mut (f64, f64), delta: MouseScrollDelta, scale: f64) -> (i16, i16) {
+    let (add_x, add_y) = match delta {
+        MouseScrollDelta::LineDelta(x, y) => (-f64::from(x) * 120.0, f64::from(y) * 120.0),
+        MouseScrollDelta::PixelDelta(PhysicalPosition { x, y }) => {
+            let s = if scale > 0.0 { scale } else { 1.0 };
+            (-x / s * 2.5, y / s * 2.5)
+        }
+    };
+    let fx = rem.0 + add_x;
+    let fy = rem.1 + add_y;
+    let ix = fx.trunc();
+    let iy = fy.trunc();
+    *rem = (fx - ix, fy - iy);
+    (ix as i16, iy as i16)
+}
+
 struct ActiveViewer {
+    // Declared before `window` so `smithay_clipboard::Clipboard` drops while `wl_display` is still valid.
+    _wayland_clipboard: Option<crate::clipboard::WaylandClipboardGuard>,
     window: Arc<Window>,
     ctx: egui::Context,
     egui_state: egui_winit::State,
     gpu: GpuState,
     toolbar: ToolbarUi,
     router: KeyRouter,
+    mod_swap: crate::keys::ModSwapLatch,
     modifiers: ModifiersState,
     cursor_phys: Option<(f64, f64)>,
     video_rect_phys: [f32; 4],
@@ -2104,6 +2229,7 @@ struct ActiveViewer {
     local_keys: std::collections::HashSet<PhysicalKey>,
     touch: Option<(u64, TouchTarget)>,
     rel_rem: (f64, f64),
+    wheel_rem: (f64, f64),
     esc_down_at: Option<Instant>,
     next_repaint: Option<Instant>,
 }
@@ -2132,6 +2258,13 @@ impl ViewerApp {
             .with_theme(Some(winit_theme()))
             .with_fullscreen(start_full.then_some(Fullscreen::Borderless(None)));
         let window = Arc::new(el.create_window(attrs).context("create Linux viewer window")?);
+        let wayland_clipboard = window.display_handle().ok().and_then(|h| match h.as_raw() {
+            RawDisplayHandle::Wayland(wl) => {
+                // SAFETY: `_wayland_clipboard` is dropped before `window` in `ActiveViewer`.
+                Some(unsafe { crate::clipboard::attach_wayland(wl.display.as_ptr()) })
+            }
+            _ => None,
+        });
         window.set_ime_allowed(true);
 
         let gpu = GpuState::new(el.owned_display_handle(), window.clone(), start_full)?;
@@ -2174,12 +2307,14 @@ impl ViewerApp {
         }));
 
         Ok(ActiveViewer {
+            _wayland_clipboard: wayland_clipboard,
             window,
             ctx,
             egui_state,
             gpu,
             toolbar: ToolbarUi::new(),
             router: KeyRouter::default(),
+            mod_swap: crate::keys::ModSwapLatch::default(),
             modifiers: ModifiersState::empty(),
             cursor_phys: None,
             video_rect_phys: [0.0; 4],
@@ -2193,6 +2328,7 @@ impl ViewerApp {
             local_keys: std::collections::HashSet::new(),
             touch: None,
             rel_rem: (0.0, 0.0),
+            wheel_rem: (0.0, 0.0),
             esc_down_at: None,
             next_repaint: None,
         })
@@ -2326,8 +2462,11 @@ impl ActiveViewer {
     fn release_input(&mut self) {
         self.manual_release_game_mouse(true);
         for scan in self.router.drain_remote() {
+            let scan = self.mod_swap.map(scan, false, false);
             send_input(Msg::Key { scan, down: false });
         }
+        self.mod_swap.clear();
+        self.wheel_rem = (0.0, 0.0);
         self.remote_buttons = 0;
         self.touch = None;
         send_input(Msg::ReleaseAll);
@@ -2343,7 +2482,24 @@ impl ActiveViewer {
             if self.game_auto.take_rearm() || self.game_auto.should_sync_auto(self.game_mouse) {
                 self.start_game_mouse(false);
             }
+            self.sync_lock_keys();
             self.window.request_redraw();
+        }
+    }
+
+    fn sync_lock_keys(&self) {
+        if !captured() || !self.is_focused() || self.toolbar.has_popup() {
+            return;
+        }
+        let host_supported = crate::view::local().lock_keys_supported.load(Ordering::Acquire);
+        if host_supported == 0 {
+            return;
+        }
+        if let Some((valid, mask)) = crate::x11::viewer_lock_keys() {
+            let valid = valid & host_supported;
+            if valid != 0 {
+                send_input(Msg::LockKeys { valid, mask: mask & valid });
+            }
         }
     }
 
@@ -2504,7 +2660,10 @@ impl ActiveViewer {
         if down {
             let (closed_popup, collapsed_pill) = self.toolbar.dismiss(Instant::now(), self.fullscreen);
             if closed_popup || collapsed_pill { self.window.request_redraw(); }
-            if closed_popup { return false; }
+            if closed_popup {
+                self.sync_lock_keys();
+                return false;
+            }
             if input() && !captured() {
                 self.resume_input();
                 return false;
@@ -2576,11 +2735,14 @@ impl ActiveViewer {
         let down = event.state == ElementState::Pressed;
 
         if down
+            && !event.repeat
             && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
             && self.toolbar.has_popup()
         {
+            self.local_keys.insert(event.physical_key);
             self.toolbar.dismiss(Instant::now(), self.fullscreen);
             self.window.request_redraw();
+            self.sync_lock_keys();
             return;
         }
 
@@ -2634,7 +2796,10 @@ impl ActiveViewer {
                         self.resume_input();
                     }
                 }
-                Action::Sas => send_sas(),
+                Action::Sas => {
+                    self.mod_swap.clear();
+                    send_sas();
+                }
                 Action::GameMouse => {
                     if self.game_mouse {
                         self.manual_release_game_mouse(false);
@@ -2650,6 +2815,9 @@ impl ActiveViewer {
             Route::Monitor(m) => pick_monitor(m),
             Route::Remote { scan, down } => {
                 if captured() {
+                    let q = crate::quality::current();
+                    let swap = q.show_swap_ctrl_cmd() && !q.effective_swap_ctrl_cmd();
+                    let scan = self.mod_swap.map(scan, down, swap);
                     send_input(Msg::Key { scan, down });
                 }
             }
@@ -2713,6 +2881,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                 v.game_auto.on_reset();
                 v.stop_game_mouse();
             }
+            WinCmd::SyncLockKeys => v.sync_lock_keys(),
             WinCmd::Close => el.exit(),
         }
     }
@@ -2840,17 +3009,23 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                     v.modifiers = ModifiersState::empty();
                     v.chrome_buttons = 0;
                     v.remote_buttons = 0;
+                    v.local_keys.clear();
                     v.touch = None;
+                    v.wheel_rem = (0.0, 0.0);
                     v.esc_down_at = None;
                     v.stop_game_mouse();
                     for scan in v.router.drain_remote() {
+                        let scan = v.mod_swap.map(scan, false, false);
                         send_input(Msg::Key { scan, down: false });
                     }
+                    v.mod_swap.clear();
                     send_input(Msg::ReleaseAll);
                 } else {
                     v.minimize_requested = false;
                     frame_slot().set_minimized(false);
                     v.sync_auto_game_mouse();
+                    v.sync_lock_keys();
+                    crate::clipboard::sync_on_focus();
                 }
                 v.sync_os_cursor();
                 let _ = v.egui_state.on_window_event(&v.window, &event);
@@ -2946,32 +3121,39 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                     return;
                 }
                 if captured() {
-                    let (dx, dy) = match delta {
-                        MouseScrollDelta::LineDelta(x, y) => (x * 120.0, y * 120.0),
-                        MouseScrollDelta::PixelDelta(PhysicalPosition { x, y }) => {
-                            let s = v.window.scale_factor();
-                            ((x / s * 4.0) as f32, (y / s * 4.0) as f32)
-                        }
+                    let (dx, dy) = accumulate_wheel(&mut v.wheel_rem, delta, v.window.scale_factor());
+                    if dy != 0 {
+                        send_input(Msg::Wheel { delta: dy, horizontal: false });
+                    }
+                    if dx != 0 {
+                        send_input(Msg::Wheel { delta: dx, horizontal: true });
+                    }
+                }
+            }
+            WindowEvent::PinchGesture { delta, phase, .. } => {
+                if !v.game_mouse && v.pointer_in_chrome() {
+                    return;
+                }
+                if captured() && delta.is_finite() {
+                    let phase = match phase {
+                        TouchPhase::Started => crate::proto::MAGNIFY_BEGAN,
+                        TouchPhase::Moved => crate::proto::MAGNIFY_CHANGED,
+                        TouchPhase::Ended => crate::proto::MAGNIFY_ENDED,
+                        TouchPhase::Cancelled => crate::proto::MAGNIFY_CANCELLED,
                     };
-                    if dy.abs() >= 1.0 {
-                        send_input(Msg::Wheel {
-                            delta: dy.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                            horizontal: false,
-                        });
-                    }
-                    if dx.abs() >= 1.0 {
-                        send_input(Msg::Wheel {
-                            delta: dx.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16,
-                            horizontal: true,
-                        });
-                    }
+                    let d = (delta * 10_000.0).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+                    send_input(Msg::Magnify { phase, delta: d });
                 }
             }
             WindowEvent::KeyboardInput { event: ref key_ev, is_synthetic: false, .. } => {
                 let down = key_ev.state == ElementState::Pressed;
                 let local_focus = v.ctx.egui_wants_keyboard_input();
-                let owned_release = !down && v.local_keys.remove(&key_ev.physical_key);
-                if local_focus || owned_release {
+                let owned_key = if down {
+                    v.local_keys.contains(&key_ev.physical_key)
+                } else {
+                    v.local_keys.remove(&key_ev.physical_key)
+                };
+                if local_focus || owned_key {
                     if down {
                         v.local_keys.insert(key_ev.physical_key);
                     }
@@ -3088,6 +3270,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_lock_state_tracks_locked_and_unlock_capability() {
+        set_remote_lock_state(false, false);
+        assert!(!remote_locked());
+        assert!(!remote_can_unlock());
+
+        set_remote_lock_state(true, true);
+        assert!(remote_locked());
+        assert!(remote_can_unlock());
+
+        on_unlock_result(false, crate::proto::UNLOCK_STILL_LOCKED);
+        assert!(unlock_feedback().is_some_and(|(ok, _)| !ok));
+
+        set_remote_lock_state(false, true);
+        assert!(!remote_locked());
+        assert!(!remote_can_unlock());
+        assert!(unlock_feedback().is_none());
+    }
+
+    #[test]
     fn letterbox_and_physical_pointer_mapping() {
         // 16:9 stream in 2000x1200 container with 51px caption bar (1.5x fractional HiDPI)
         let rect = letterbox_rect([0.0, 51.0, 2000.0, 1149.0], (1920, 1080));
@@ -3102,6 +3303,25 @@ mod tests {
             map_physical_pointer(((rect[0] + rect[2]) as f64, (rect[1] + rect[3]) as f64), rect),
             Some((65535, 65535))
         );
+    }
+
+    #[test]
+    fn wheel_accumulation_preserves_sub_unit_deltas_and_horizontal_sign() {
+        let mut rem = (0.0, 0.0);
+        // LineDelta: positive x in winit is scroll left, protocol positive is scroll right.
+        assert_eq!(accumulate_wheel(&mut rem, MouseScrollDelta::LineDelta(1.0, 1.0), 1.0), (-120, 120));
+        assert_eq!(rem, (0.0, 0.0));
+
+        // PixelDelta: scale 2.0, small sub-unit increments accumulate instead of dropping.
+        assert_eq!(
+            accumulate_wheel(&mut rem, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.4, 0.4)), 2.0),
+            (0, 0)
+        );
+        assert_eq!(
+            accumulate_wheel(&mut rem, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.4, 0.4)), 2.0),
+            (-1, 1)
+        );
+        assert!(rem.0.abs() < 1e-9 && rem.1.abs() < 1e-9);
     }
 
     #[test]

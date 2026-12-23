@@ -215,7 +215,7 @@ impl RemoteConfigModal {
         self.public_relays = flag("public_relays");
         self.lan_visible = flag("lan_visible");
         self.boot_online = if win_mac { flag("boot_online") } else { None };
-        self.lock_control = if win_mac { flag("lock_control") } else { None };
+        self.lock_control = if win_mac || self.platform == PLATFORM_LINUX { flag("lock_control") } else { None };
         self.stay_awake = if win_mac { flag("stay_awake") } else { None };
         self.host_only = flag("host_only");
         self.sync_local_relays = flag("relay_primary").map(|_| false);
@@ -285,7 +285,7 @@ mod config_tests {
             assert_eq!(m.sync_local_relays, Some(false));
             let expected = if platform == PLATFORM_LINUX {
                 assert_eq!(m.platform_label(), "Linux");
-                format!("{common}\nhost_only=1")
+                format!("{common}\nlock_control=1\nhost_only=1")
             } else {
                 if platform == PLATFORM_MACOS { assert_eq!(m.platform_label(), "macOS"); }
                 format!("{common}\n{desktop}")
@@ -623,11 +623,11 @@ impl App {
                         let ver = if m.version.is_empty() { "?" } else { m.version.as_str() };
                         format!("v{ver} · {} · {} {}", m.platform_label(), m.relay_count, tr("个自建中转", "private relay(s)"))
                     };
-                    ui.add(egui::Label::new(RichText::new(meta).size(12.5).color(pal().text2)).wrap());
+                    ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(pal().text2)).wrap());
                     ui.add_space(12.0);
 
                     if let Some(err) = &m.error {
-                        ui.add(egui::Label::new(RichText::new(err).size(12.5).color(pal().danger)).wrap());
+                        ui.add(egui::Label::new(RichText::new(err).size(12.0).color(pal().danger)).wrap());
                         ui.add_space(10.0);
                     }
 

@@ -350,7 +350,10 @@ pub fn run_cli(args: DoctorArgs) -> Result<()> {
         lan_visible: settings.lan_visible,
         own_relays: settings.relays,
     };
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(crate::runtime_worker_threads())
+        .enable_all()
+        .build()?;
     let report = rt.block_on(diagnose(input));
     println!("\n{}", report.to_plain_text());
     Ok(())
@@ -1575,10 +1578,13 @@ pub fn run_fix_elevated(_action: &FixAction) -> Result<String> {
     Err(anyhow!("{}", tr("此修复仅适用于 Windows", "This fix is only available on Windows")))
 }
 
-/// Opens an http/https URL in the browser.
+/// Opens an http/https URL or macOS Network Settings via `/usr/bin/open`.
 #[cfg(target_os = "macos")]
 pub fn open_shell_target(target: &str) -> Result<()> {
-    if !(target.starts_with("http://") || target.starts_with("https://")) {
+    let allowed = target.starts_with("http://")
+        || target.starts_with("https://")
+        || target == "x-apple.systempreferences:com.apple.Network-Settings.extension";
+    if !allowed {
         return Err(anyhow!("disallowed target"));
     }
     let mut child = Command::new("/usr/bin/open").arg(target).spawn().map_err(|e| anyhow!("open: {e}"))?;
@@ -3009,8 +3015,12 @@ fn build_report(
         });
     }
 
-    // Do not offer Windows Control Panel shortcuts in the macOS lobby.
-    #[cfg(unix)]
+    // Filter out platform-unsupported system shortcuts.
+    #[cfg(target_os = "macos")]
+    for item in &mut items {
+        item.actions.retain(|a| !matches!(a, FixAction::OpenNetworkAdapters));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     for item in &mut items {
         item.actions.retain(|a| !matches!(a, FixAction::OpenNetworkAdapters | FixAction::OpenNetworkSettings));
     }

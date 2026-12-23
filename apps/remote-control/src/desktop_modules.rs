@@ -38,6 +38,8 @@ mod encode;
 #[cfg_attr(target_os = "macos", path = "mac/gamepad.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/gamepad.rs")]
 mod gamepad;
+#[cfg(any(windows, target_os = "macos"))]
+mod gamepad_viewer;
 #[cfg(windows)]
 mod gdi;
 #[cfg(win_mac_desktop)]
@@ -51,7 +53,8 @@ mod hdr;
 mod host;
 #[cfg(windows)]
 mod host_unlock;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(target_os = "macos", path = "mac/ime_target.rs")]
 pub(crate) mod ime_target;
 #[cfg(win_mac_desktop)]
 #[cfg_attr(target_os = "macos", path = "mac/inject.rs")]
@@ -118,6 +121,8 @@ mod vp;
 #[cfg(all(test, windows))]
 mod display_matrix_tests;
 #[cfg(all(test, windows))]
+mod fullstack_stress_tests;
+#[cfg(all(test, windows))]
 mod weak_net_tests;
 #[cfg(windows)]
 mod wgc;
@@ -142,6 +147,9 @@ mod linux_keys;
 #[cfg(target_os = "linux")]
 #[path = "linux/sound.rs"]
 mod sound;
+#[cfg(target_os = "linux")]
+#[path = "linux/unlock.rs"]
+mod unlock;
 #[cfg(target_os = "linux")]
 #[path = "linux/wayland.rs"]
 mod wayland;
@@ -177,3 +185,7 @@ mod macdecode;
 #[cfg(target_os = "macos")]
 #[path = "mac/viewer.rs"]
 mod macviewer;
+/// macOS lock-screen auto-unlock executor and per-peer rate limiter.
+#[cfg(target_os = "macos")]
+#[path = "mac/unlock.rs"]
+mod mac_unlock;

@@ -548,7 +548,9 @@ impl AudioEngineState {
             volume: self.volume,
             channels: self.channels.clamp(1, 2),
             lossless: self.lossless,
-            host_volume: self.host_volume,
+            // Never persist host speaker volume across sessions; reconnecting must not
+            // overwrite whatever volume the user currently has on the computer.
+            host_volume: HOST_VOL_UNCHANGED,
             ..Default::default()
         }
     }
@@ -558,13 +560,18 @@ impl AudioEngineState {
     }
 
     fn to_cfg(&self) -> AudioCfg {
-        let mut cfg = self.to_pref().to_cfg(self.device_max_rate_hz);
-        cfg.enabled = self.playback_enabled();
-        // Keep the saved target, but don't unmute the host on reconnect or a stream edit.
-        if self.reported_host_muted == Some(true) {
-            cfg.host_volume = HOST_VOL_UNCHANGED;
+        let host_volume = if self.reported_host_muted == Some(true) || self.host_volume > 100 {
+            HOST_VOL_UNCHANGED
+        } else {
+            self.host_volume
+        };
+        AudioCfg {
+            enabled: self.playback_enabled(),
+            channels: self.channels.clamp(1, 2),
+            lossless: self.lossless,
+            max_rate_hz: self.device_max_rate_hz,
+            host_volume,
         }
-        cfg
     }
 
     fn to_json(&self) -> AudioStateJson {
@@ -740,7 +747,7 @@ impl Callback for DesktopCallback {
         on_gamepad_rumble(session_token: u64, slot: i32, large_motor: i32, small_motor: i32);
         on_gamepad_driver_status(session_token: u64, status: i32, error: &str);
         on_clipboard(session_token: u64, format: u8, data: &[u8]);
-        on_video_frame(session_token: u64, codec: i32, key: bool, width: i32, height: i32, host_us: i64, data: &[u8]);
+        on_video_frame(session_token: u64, codec: i32, key: bool, width: i32, height: i32, host_us: i64, epoch: u32, frame: u32, data: &[u8]);
     }
 }
 
@@ -784,6 +791,8 @@ struct Inner {
     fallback_wake: Notify,
     /// The lobby endpoint was built without IPv6 (`net_util::ipv6_detour`).
     detoured: AtomicBool,
+    /// `net_util::ohos_dns_gen()` snapshot active when the lobby endpoint was bound.
+    dns_gen: AtomicU64,
     /// The app is in the background (Android blocks its network unless a
     /// session's foreground service runs): no LAN scans, redials or keepers.
     /// `background_gen` tells which time (a timer from an earlier one does
@@ -872,9 +881,9 @@ fn save_confirmed_display(inner: &Inner, device_id: &str, revision: u64) -> Opti
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos", target_os = "ios"))]
 const ET_POLL_EVERY: Duration = Duration::from_secs(2);
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_env = "ohos", target_os = "ios"))]
 const ET_FORGET: Duration = Duration::from_secs(10);
 
 fn room_port(desktop: Option<Desktop>, ports: &BTreeMap<EndpointId, u16>, target: EndpointId) -> Option<u16> {
@@ -884,7 +893,7 @@ fn room_port(desktop: Option<Desktop>, ports: &BTreeMap<EndpointId, u16>, target
     ports.get(&target).copied()
 }
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_env = "ohos", target_os = "ios"))]
 fn desired_room(inner: &Inner) -> Option<(crate::easytier_plugin::Room, bool)> {
     let desktop = *inner.desktop.borrow();
     if desktop.is_some_and(|d| d.relay_only) {
@@ -898,7 +907,7 @@ fn desired_room(inner: &Inner) -> Option<(crate::easytier_plugin::Room, bool)> {
     Some((room, allow))
 }
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_env = "ohos", target_os = "ios"))]
 fn sync_room_peers(inner: &Arc<Inner>, seen: &[(EndpointId, u16)], spawn_loops: bool) {
     let now = Instant::now();
     let prev_ports = {
@@ -989,7 +998,7 @@ fn sync_room_peers(inner: &Arc<Inner>, seen: &[(EndpointId, u16)], spawn_loops: 
 }
 
 // One owner serializes start/stop, never on the UI or the normal RC dialing path.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos", target_os = "ios"))]
 async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
     use crate::easytier_plugin::Api;
     let mut desktops = inner.desktop.subscribe();
@@ -1031,15 +1040,15 @@ async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
                         loaded = Some(api);
                         poll.reset();
                     }
-                    Ok(Ok((api, Err(_)))) => {
-                        inner.cb.on_notice(0, "EasyTier: room unavailable; using normal routes.");
+                    Ok(Ok((api, Err(e)))) => {
+                        inner.cb.on_notice(0, &format!("EasyTier: room unavailable ({e:#}); using normal routes."));
                         if !matches!(tokio::task::spawn_blocking(move || api.stop()).await, Ok(Ok(()))) {
                             inner.cb.on_notice(0, "EasyTier: stop failed; restart the app.");
                             return;
                         }
                     }
-                    Ok(Err(_)) => inner.cb.on_notice(0, "EasyTier: plugin unavailable; using normal routes."),
-                    Err(_) => { inner.cb.on_notice(0, "EasyTier: worker failed; restart the app."); return; }
+                    Ok(Err(e)) => inner.cb.on_notice(0, &format!("EasyTier: plugin unavailable ({e:#}); using normal routes.")),
+                    Err(e) => { inner.cb.on_notice(0, &format!("EasyTier: worker failed ({e}); restart the app.")); return; }
                 }
             }
         }
@@ -1192,6 +1201,7 @@ impl Engine {
         }
 
         let detoured = net_util::ipv6_detour().is_some();
+        let initial_dns_gen = net_util::ohos_dns_gen();
         let ep = rt.block_on(net_util::create_endpoint(
             secret.clone(),
             &own_relays,
@@ -1226,6 +1236,7 @@ impl Engine {
             audio_runtime: Arc::new(AudioRuntime::new(audio_allowed, 100)),
             cb,
             detoured: AtomicBool::new(detoured),
+            dns_gen: AtomicU64::new(initial_dns_gen),
             desktop: watch::channel(None).0,
             devices_dispatch: Mutex::default(),
             fallback_wake: Notify::new(),
@@ -1247,7 +1258,7 @@ impl Engine {
         rt.spawn(async move {
             lan_discovery_loop(lan_inner).await;
         });
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos", target_os = "ios"))]
         rt.spawn(room_worker(inner.clone(), files_dir.join("easytier/librc_easytier.so")));
         rt.spawn(keep_loop(inner.clone()));
         rt.spawn(guests_loop(inner.clone()));
@@ -1292,7 +1303,7 @@ impl Engine {
     }
 
     /// Updates IPv4 reachability hints from the current mobile interface addresses.
-    pub fn set_local_subnets(&self, csv: &str) {
+    pub fn set_local_subnets(&self, csv: &str) -> bool {
         let subnets = csv
             .split(',')
             .filter_map(|s| {
@@ -1302,7 +1313,7 @@ impl Engine {
                 (16..=30).contains(&prefix).then_some((ip, prefix))
             })
             .collect();
-        net_util::set_local_v4_subnets(subnets);
+        net_util::set_local_v4_subnets(subnets)
     }
 
     pub fn trigger_scan(&self) {
@@ -1680,14 +1691,10 @@ impl Engine {
             a.channels = initial_audio.channels;
             a.lossless = initial_audio.lossless;
             a.active_rate_hz = SAMPLE_RATE;
-            a.host_volume = initial_audio.host_volume;
+            a.host_volume = HOST_VOL_UNCHANGED;
             a.reported_host_vol = None;
             a.reported_host_muted = None;
-            a.last_nonzero_host_vol = if initial_audio.host_volume > 0 && initial_audio.host_volume <= 100 {
-                initial_audio.host_volume
-            } else {
-                100
-            };
+            a.last_nonzero_host_vol = 100;
             a.host_vol_dragging = false;
             a.last_host_vol_sent = None;
             a.last_host_vol_sent_val = None;
@@ -2444,6 +2451,28 @@ impl Engine {
         }
     }
 
+    // Resolve the token and enqueue under the same lock. A late release must never
+    // cancel a new session's fingers or unplug its controllers.
+    fn with_input_session(&self, token: u64, f: impl FnOnce(&ActiveSession)) {
+        let session = self.inner.session.lock().unwrap();
+        if let Some(s) = session.as_ref().filter(|s| token != 0 && s.token == token
+            && s.generation == self.inner.session_gen.load(Ordering::SeqCst)) {
+            f(s);
+        }
+    }
+
+    pub fn send_session_touch_frame(&self, token: u64, frame: rc_proto::proto::TouchFrame) {
+        self.with_input_session(token, |s| s.send_input(Msg::TouchFrame(frame)));
+    }
+
+    pub fn send_session_gamepad_state(&self, token: u64, state: GamepadState) {
+        self.with_input_session(token, |s| s.send_input(Msg::GamepadState(state)));
+    }
+
+    pub fn install_session_gamepad_driver(&self, token: u64) {
+        self.with_input_session(token, |s| s.send(Msg::GamepadDriverInstall));
+    }
+
     pub fn send_touch_frame(&self, frame: rc_proto::proto::TouchFrame) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::TouchFrame(frame));
@@ -2573,6 +2602,21 @@ impl Engine {
 
     pub fn set_session_auto_privacy(&self, id_hex: &str, token: u64, on: bool) {
         self.save_display_setting(id_hex, token, |p| p.auto_privacy = on);
+    }
+
+    /// Explicit recovery after an auto-privacy connection failed. Never drop privacy or
+    /// apply a preference change to a running session.
+    pub fn retry_privacy_with_overlay(&self, id_hex: &str) -> bool {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else { return false };
+        let generation = self.inner.session_gen.load(Ordering::SeqCst);
+        if self.inner.session.lock().unwrap().is_some() { return false; }
+        let mut store = self.inner.store.lock().unwrap();
+        if self.inner.session_gen.load(Ordering::SeqCst) != generation { return false; }
+        let id = target.to_string();
+        let pref = store.vdisplay_pref(&id);
+        if !pref.auto_privacy || pref.privacy_overlay { return false; }
+        store.save_vdisplay_pref(&id, |p| p.privacy_overlay = true);
+        true
     }
 
     pub fn set_privacy_overlay(&self, id_hex: &str, overlay: bool) {
@@ -2896,6 +2940,7 @@ async fn rebuild_endpoint_locked(
 ) -> Result<bool> {
     // A bind error must leave the old endpoint, its peers and its fallback state intact.
     let own = own_map_urls(inner);
+    let dns_gen = net_util::ohos_dns_gen();
     let new_ep = net_util::create_endpoint(inner.secret.clone(), &own, detoured).await?;
     let committed = {
         let mut peers = inner.peers.lock().unwrap();
@@ -2904,6 +2949,7 @@ async fn rebuild_endpoint_locked(
         } else {
             let old = inner.endpoint.lock().unwrap().replace(new_ep.clone());
             inner.detoured.store(detoured, Ordering::SeqCst);
+            inner.dns_gen.store(dns_gen, Ordering::SeqCst);
             inner.fallback.store(false, Ordering::SeqCst);
             let wakes: Vec<_> = peers.values_mut().map(|p| {
                 p.conn = None;
@@ -2988,9 +3034,10 @@ async fn recheck_v6(inner: &Arc<Inner>) -> bool {
     // Sample after queueing. A switch during bind also invalidates the sample at commit.
     let now = net_util::ipv6_detour_async().await.is_some();
     let missing = inner.endpoint.lock().unwrap().as_ref().is_none_or(Endpoint::is_closed);
+    let dns_changed = net_util::ohos_dns_gen() != inner.dns_gen.load(Ordering::SeqCst);
     // Defer only a downgrade. An automatic session redials on this same endpoint,
     // and network_change alone cannot restore its missing IPv6 transport.
-    if !missing && (now == inner.detoured.load(Ordering::SeqCst)
+    if !missing && !dns_changed && (now == inner.detoured.load(Ordering::SeqCst)
         || (now && inner.session.lock().unwrap().is_some()))
     {
         return false;
@@ -3473,7 +3520,10 @@ async fn scan_once(inner: &Arc<Inner>) {
     let broadcasts = inner.broadcasts.lock().unwrap().clone();
     let found = match discovery::scan_ifaces(LAN_SCAN_WAIT, &inner.me, &ifaces, &broadcasts).await {
         Ok(v) => v,
-        Err(_) => return,
+        Err(err) => {
+            tracing::warn!("lan scan_ifaces failed: {err:#}");
+            return;
+        }
     };
     let now = Instant::now();
     let mut new_ids = Vec::new();
@@ -4113,6 +4163,23 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                 };
                 if addrs.is_empty() && relays.is_empty() {
                     // Keep a pending deletion until an authenticated reply, even off-LAN.
+                    if event != EVENT_FORGET {
+                        let changed = {
+                            let mut peers = inner.peers.lock().unwrap();
+                            if let Some(p) = peers.get_mut(&id).filter(|p| Arc::ptr_eq(&p.wake, &wake))
+                                && p.status == PeerStatus::Checking
+                                && p.conn.as_ref().is_none_or(|c| c.close_reason().is_some())
+                            {
+                                p.file_peer_offline();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            emit_devices(&inner);
+                        }
+                    }
                     tokio::select! {
                         _ = wake.notified() => {}
                         _ = peer_tick(&mut desktop, id, Duration::from_secs(5)) => {}
@@ -5157,7 +5224,7 @@ mod keep_tests {
         assert_eq!(st.last_host_vol_sent_val, None);
         assert!(!st.on_host_audio_state(73, true));
         st.lossless = true;
-        assert_eq!(st.to_pref().host_volume, 42);
+        assert_eq!(st.to_pref().host_volume, HOST_VOL_UNCHANGED);
         assert_eq!(st.to_cfg().host_volume, HOST_VOL_UNCHANGED);
         assert!(st.on_host_audio_state(68, false));
         assert_eq!(st.to_json().host_volume, 68);
@@ -5281,6 +5348,29 @@ mod keep_tests {
     }
 
     #[test]
+    fn failed_physical_privacy_retry_preserves_auto_privacy_and_other_settings() {
+        let dir = std::env::temp_dir().join(format!("rc-privacy-retry-{}", SecretKey::generate().public()));
+        let engine = Engine {
+            inner: offline_inner(&dir),
+            rt: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
+        };
+        let id = SecretKey::generate().public().to_string();
+        assert!(!engine.retry_privacy_with_overlay(&id));
+        let mut expected = engine.inner.store.lock().unwrap().save_vdisplay_pref(&id, |p| {
+            p.privacy_overlay = false;
+            p.auto_privacy = true;
+            p.lock_on_disconnect = true;
+            p.last_display_id = "B".to_owned();
+        });
+        assert!(!engine.retry_privacy_with_overlay("invalid"));
+        assert!(engine.retry_privacy_with_overlay(&id));
+        assert!(!engine.retry_privacy_with_overlay(&id));
+        expected.privacy_overlay = true;
+        assert_eq!(engine.inner.store.lock().unwrap().vdisplay_pref(&id), expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn delayed_display_settings_cannot_follow_a_reconnect_or_switch_device() {
         let a = SecretKey::generate().public();
         let b = SecretKey::generate().public();
@@ -5321,7 +5411,7 @@ mod keep_tests {
             fn on_audio_state(&self, _: u64, _: &str) {}
             fn on_audio_pcm(&self, _: u64, _: i32, _: i32, _: &[u8]) {}
             fn on_route_changed(&self, _: u64, _: bool) {}
-            fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
+            fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: u32, _: u32, _: &[u8]) {}
         }
 
         let dir = std::env::temp_dir().join(format!("rc-vdisp-pref-{}", SecretKey::generate().public()));
@@ -5361,6 +5451,7 @@ mod keep_tests {
             audio_runtime: Arc::new(AudioRuntime::new(false, 100)),
             cb: cb.clone(),
             detoured: AtomicBool::new(false),
+            dns_gen: AtomicU64::new(0),
             desktop: watch::channel(None).0,
             devices_dispatch: Mutex::default(),
             fallback_wake: Notify::new(),
@@ -5494,7 +5585,7 @@ mod keep_tests {
             fn on_audio_state(&self, _: u64, _: &str) {}
             fn on_audio_pcm(&self, _: u64, _: i32, _: i32, _: &[u8]) {}
             fn on_route_changed(&self, _: u64, _: bool) {}
-            fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
+            fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: u32, _: u32, _: &[u8]) {}
         }
 
         let (secret, store) = Store::load(dir).unwrap();
@@ -5526,6 +5617,7 @@ mod keep_tests {
             audio_runtime: Arc::new(AudioRuntime::new(false, 100)),
             cb: Arc::new(NoopCb(file_events)),
             detoured: AtomicBool::new(false),
+            dns_gen: AtomicU64::new(0),
             desktop: watch::channel(None).0,
             devices_dispatch: Mutex::default(),
             fallback_wake: Notify::new(),

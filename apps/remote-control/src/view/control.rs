@@ -8,7 +8,7 @@ fn still_there(list: &[crate::proto::MonitorDesc], pinned: &str) -> bool {
     list.iter().any(|m| m.id == pinned)
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 struct AutoUnlock {
     device: Option<String>,
     connected: bool,
@@ -17,39 +17,58 @@ struct AutoUnlock {
     sent: bool,
 }
 
-#[cfg(windows)]
+#[cfg(win_mac_desktop)]
 impl AutoUnlock {
     fn new(device: Option<String>) -> Self {
         Self { device, connected: false, locked: false, can_unlock: false, sent: false }
     }
 
-    fn on_lock_state(&mut self, locked: bool, can_unlock: bool, ctrl: &CtrlTx) {
+    fn maybe_prompt(&mut self, hint: u8, ctrl: &CtrlTx) {
+        if self.connected
+            && self.locked
+            && self.can_unlock
+            && !self.try_send(ctrl)
+            && !window::detached()
+            && hint == crate::proto::HINT_LOCKED
+        {
+            window::open_unlock_dialog();
+        }
+    }
+
+    fn on_hint(&mut self, hint: u8, ctrl: &CtrlTx) {
+        self.maybe_prompt(hint, ctrl);
+    }
+
+    fn on_lock_state(&mut self, locked: bool, can_unlock: bool, hint: u8, ctrl: &CtrlTx) {
         self.locked = locked;
         self.can_unlock = can_unlock;
-        if !locked {
-            self.sent = false;
+        if !locked || !can_unlock {
+            if !locked {
+                self.sent = false;
+            }
+            window::close_unlock_dialog();
             return;
         }
-        if self.connected && self.can_unlock {
-            self.try_send(ctrl);
-        }
+        self.maybe_prompt(hint, ctrl);
     }
 
-    fn connected(&mut self, ctrl: &CtrlTx) {
+    fn connected(&mut self, hint: u8, ctrl: &CtrlTx) {
         self.connected = true;
-        if self.locked && self.can_unlock {
-            self.try_send(ctrl);
-        }
+        self.maybe_prompt(hint, ctrl);
     }
 
-    fn try_send(&mut self, ctrl: &CtrlTx) {
+    fn on_unlock_result(&self, ok: bool, reason: u8) {
+        window::on_unlock_result(ok, reason);
+    }
+
+    fn try_send(&mut self, ctrl: &CtrlTx) -> bool {
         if self.sent || window::detached() {
-            return;
+            return self.sent;
         }
-        let Some(dev_id) = self.device.as_deref() else { return };
+        let Some(dev_id) = self.device.as_deref() else { return false };
         match crate::unlock_vault::decrypt(dev_id) {
             Some((mut secret, meta)) => {
-                if meta.auto {
+                let sent = if meta.auto {
                     self.sent = true;
                     log!("remote host is locked; sending auto-unlock credential (is_pin={})", meta.is_pin);
                     let _ = ctrl.send(Msg::Unlock {
@@ -57,13 +76,17 @@ impl AutoUnlock {
                         is_pin: meta.is_pin,
                         auto: true,
                     });
+                    true
                 } else {
                     log!("remote host is locked; skipping auto-unlock (auto=false in vault)");
-                }
+                    false
+                };
                 crate::unlock_vault::wipe_string(&mut secret);
+                sent
             }
             None => {
                 log!("remote host is locked; no saved unlock credential for this device");
+                false
             }
         }
     }
@@ -74,7 +97,7 @@ pub(super) struct DpiRestore {
     device: Option<String>,
     seen: HashSet<String>,
     early: Option<Vec<MonitorDesc>>,
-    #[cfg(windows)]
+    #[cfg(win_mac_desktop)]
     unlock: AutoUnlock,
 }
 
@@ -104,16 +127,18 @@ impl DpiRestore {
         }
     }
 
-    pub(super) fn connected(&mut self, ctrl: &CtrlTx) {
+    pub(super) fn connected(&mut self, ctrl: &CtrlTx, #[cfg_attr(not(win_mac_desktop), allow(unused_variables))] hint: u8) {
         if let Some(early) = self.early.take() { self.observe(&early, ctrl); }
-        #[cfg(windows)]
-        self.unlock.connected(ctrl);
+        #[cfg(win_mac_desktop)]
+        self.unlock.connected(hint, ctrl);
     }
 }
+
 
 pub(super) fn spawn_ctrl_read(
     rt: &tokio::runtime::Handle,
     sh: Arc<Shared>,
+    frames: Arc<FrameQueue>,
     mut recv: RecvStream,
     clip: Option<Arc<crate::clipsync::PendingClip>>,
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
@@ -121,10 +146,10 @@ pub(super) fn spawn_ctrl_read(
     input: bool,
     power: Arc<power::PowerConnection>,
     unlock: Arc<crate::viewer_unlock::UnlockConnection>,
-) -> (AbortHandle, Arc<AtomicBool>, Arc<Mutex<DpiRestore>>) {
+) -> (AbortHandle, watch::Receiver<u8>, Arc<Mutex<DpiRestore>>) {
     let device = input.then(crate::quality::current_device_id).flatten();
     let dpi = Arc::new(Mutex::new(DpiRestore {
-        #[cfg(windows)]
+        #[cfg(win_mac_desktop)]
         unlock: AutoUnlock::new(device.clone()),
         device,
         seen: HashSet::new(),
@@ -132,8 +157,7 @@ pub(super) fn spawn_ctrl_read(
     }));
     let reader_dpi = dpi.clone();
     // The ack must belong to this exact reader, never a failed/replaced attempt.
-    let lock_keys = Arc::new(AtomicBool::new(false));
-    let ack = lock_keys.clone();
+    let (ack, lock_keys) = watch::channel(0);
     let mouse_stream = window::game_mouse::begin_hint_stream();
     let reader = sh.paused.begin_reader();
     let notify_pause = pause_route.map(|(ep, conn)| {
@@ -154,7 +178,7 @@ pub(super) fn spawn_ctrl_read(
                 window::invalidate_absolute_position();
             }
             match m {
-                Msg::LockKeysReady => ack.store(true, Ordering::Release),
+                Msg::LockKeysReady { supported } if input => { ack.send_replace(supported); }
                 Msg::Info { width, height, encoder, streaming: s } => {
                     power.info(input && s.power_supported, &mut power_caps_sent);
                     unlock.info(s.unlock_supported);
@@ -167,7 +191,6 @@ pub(super) fn spawn_ctrl_read(
                         s.max_kbps as f64 / 1000.0,
                         if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
                     );
-                    sh.max_bps.store(u64::from(s.max_kbps).saturating_mul(1000), Ordering::Relaxed);
                     crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
@@ -175,18 +198,7 @@ pub(super) fn spawn_ctrl_read(
                 Msg::UnlockOffer { nonce, recipient, account, binding } => unlock.offer(crate::viewer_unlock::Offer { nonce, recipient, account, binding }),
                 Msg::UnlockResult { nonce, status } => unlock.result(nonce, status),
                 Msg::Stats(s) => {
-                    let max_bps = sh.max_bps.load(Ordering::Relaxed);
-                    let demand = rc_net::referee::effective_demanded_bps(
-                        s.kbps,
-                        s.rate_kbps,
-                        s.skipped_pm,
-                        max_bps,
-                    );
-                    sh.demanded_bps.store(demand, Ordering::Relaxed);
                     *sh.host.lock().unwrap() = Some(s);
-                }
-                Msg::PathEpochAck { epoch, ok } => {
-                    let _ = sh.path_ack_tx.send((epoch, ok));
                 }
                 Msg::Waiting => {
                     sh.waiting.store(true, Ordering::SeqCst);
@@ -221,6 +233,10 @@ pub(super) fn spawn_ctrl_read(
                     unlock.hint(what == crate::proto::HINT_LOCKED);
                     sh.hint.store(what, Ordering::SeqCst);
                     window::set_no_display(what == crate::proto::HINT_NO_DISPLAY);
+                    #[cfg(win_mac_desktop)]
+                    if what == crate::proto::HINT_LOCKED {
+                        reader_dpi.lock().unwrap().unlock.on_hint(what, &sh.ctrl);
+                    }
                 }
                 Msg::Pong { t_us } => {
                     sh.input_rtt.lock().unwrap().push(now_us().saturating_sub(t_us) as f64 / 1000.0)
@@ -247,6 +263,7 @@ pub(super) fn spawn_ctrl_read(
                             // Only the host can distinguish a temporary topology change from deletion.
                             if missing_pin.is_none() && local().picture_epoch.load(Ordering::Acquire) & 1 == 0 {
                                 popout_picture_wait(true);
+                                frames.wake();
                                 missing_pin = Some(local().picture_epoch.load(Ordering::Acquire));
                             }
                             log!("display {pin} is unavailable; waiting for the host to rebind or close");
@@ -261,6 +278,7 @@ pub(super) fn spawn_ctrl_read(
                                 #[cfg(windows)]
                                 window::invalidate_absolute_position();
                                 popout_picture_wait(false);
+                                frames.wake();
                             }
                             reader_dpi.lock().unwrap().observe(&list, &sh.ctrl);
                             window::set_monitors(current as usize, &list);
@@ -340,8 +358,13 @@ pub(super) fn spawn_ctrl_read(
                     window::set_remote_lock_state(locked, can_unlock);
                     toolbar::refresh();
                     log!("remote lock state: locked={locked} can_unlock={can_unlock}");
-                    #[cfg(windows)]
-                    reader_dpi.lock().unwrap().unlock.on_lock_state(locked, can_unlock, &sh.ctrl);
+                    #[cfg(win_mac_desktop)]
+                    reader_dpi.lock().unwrap().unlock.on_lock_state(
+                        locked,
+                        can_unlock,
+                        sh.hint.load(Ordering::Acquire),
+                        &sh.ctrl,
+                    );
                 }
                 Msg::UnlockReply { ok, reason } => {
                     if ok {
@@ -349,6 +372,10 @@ pub(super) fn spawn_ctrl_read(
                     } else {
                         log!("remote unlock failed (reason={reason})");
                     }
+                    #[cfg(win_mac_desktop)]
+                    reader_dpi.lock().unwrap().unlock.on_unlock_result(ok, reason);
+                    #[cfg(linux_desktop)]
+                    window::on_unlock_result(ok, reason);
                 }
                 _ => {}
             }
@@ -410,9 +437,6 @@ fn is_connection_ephemeral_msg(msg: &Msg) -> bool {
     matches!(
         msg,
         Msg::NeedKey { .. }
-            | Msg::KeyReady { .. }
-            | Msg::PathEpoch { .. }
-            | Msg::PathEpochAck { .. }
             | Msg::Ping { .. }
             | Msg::Pong { .. }
     )
@@ -420,7 +444,7 @@ fn is_connection_ephemeral_msg(msg: &Msg) -> bool {
 
 /// Drains `ctrl_rx`, dropping stale queued input events and per-connection epoch/ping
 /// messages while keeping persistent control messages in order. Connection-bound
-/// `NeedKey`/`KeyReady` messages travel on a dedicated per-connection channel.
+/// `NeedKey` messages travel on a dedicated per-connection channel.
 pub(super) fn drain_stale_inputs_for_reconnect(
     ctrl_rx: &mut mpsc::UnboundedReceiver<StampedMsg>,
     kept: &mut Vec<StampedMsg>,
@@ -456,7 +480,7 @@ mod tests {
             device: Some("host".into()),
             seen: HashSet::new(),
             early: Some(Vec::new()),
-            #[cfg(windows)]
+            #[cfg(win_mac_desktop)]
             unlock: AutoUnlock::new(Some("host".into())),
         };
         let mon = |id: &str, dpi| MonitorDesc {
@@ -615,10 +639,8 @@ mod tests {
         ctrl.send(Msg::Throttle { fps: 5 }).unwrap();
         ctrl.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
-        ctrl.send(Msg::LockKeys { mask: 2 }).unwrap();
+        ctrl.send(Msg::LockKeys { valid: 7, mask: 2 }).unwrap();
         ctrl.send(Msg::NeedKey { epoch: 5 }).unwrap();
-        ctrl.send(Msg::KeyReady { epoch: 5, frame: 10 }).unwrap();
-        ctrl.send(Msg::PathEpoch { epoch: 3, path_id: 2 }).unwrap();
         ctrl.send(Msg::Wheel { delta: 120, horizontal: false }).unwrap();
         ctrl.send(Msg::ReleaseAll).unwrap();
 
@@ -635,5 +657,24 @@ mod tests {
         let item = rx.try_recv().unwrap();
         assert!(item.tick_ms.is_some());
         assert_eq!(item.msg, Msg::Key { scan: 0x20, down: false });
+    }
+
+    #[cfg(win_mac_desktop)]
+    #[test]
+    fn auto_unlock_tracks_lock_state_and_hint_order() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctrl = CtrlTx::new(tx, Instant::now());
+        let mut au = AutoUnlock::new(None);
+        au.connected(crate::proto::HINT_NONE, &ctrl);
+        assert!(au.connected);
+        au.on_lock_state(true, true, crate::proto::HINT_NONE, &ctrl);
+        assert!(au.locked && au.can_unlock);
+        au.sent = true;
+        au.on_hint(crate::proto::HINT_LOCKED, &ctrl);
+        assert!(au.sent);
+        au.on_lock_state(false, true, crate::proto::HINT_NONE, &ctrl);
+        assert!(!au.locked && !au.sent);
+        au.on_lock_state(true, false, crate::proto::HINT_LOCKED, &ctrl);
+        assert!(au.locked && !au.can_unlock);
     }
 }

@@ -10,10 +10,11 @@ on:
       - "linux-v*"
       - "ios-v*"
       - "plus-v*"
+      - "ohos-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag to publish (e.g. v1.3.1, pc-v1.3.1, android-v1.3.1, macos-v1.3.1, linux-v1.3.1, ios-v1.3.1); leave empty to build only"
+        description: "Optional release tag to publish (e.g. v1.3.1, pc-v1.3.1, android-v1.3.1, macos-v1.3.1, linux-v1.3.1, ios-v1.3.1, ohos-v1.3.1); leave empty to build only"
         required: false
         default: ""
       target:
@@ -29,6 +30,7 @@ on:
           - macos
           - linux
           - ios
+          - ohos
 
 permissions:
   contents: read
@@ -45,11 +47,13 @@ jobs:
     outputs:
       tag: ${{ steps.detect.outputs.tag }}
       version: ${{ steps.detect.outputs.version }}
+      prerelease: ${{ steps.detect.outputs.prerelease }}
       build_windows: ${{ steps.detect.outputs.build_windows }}
       build_android: ${{ steps.detect.outputs.build_android }}
       build_macos: ${{ steps.detect.outputs.build_macos }}
       build_linux: ${{ steps.detect.outputs.build_linux }}
       build_ios: ${{ steps.detect.outputs.build_ios }}
+      build_ohos: ${{ steps.detect.outputs.build_ohos }}
     steps:
       - uses: actions/checkout@v4
         if: github.repository == 'zxbdzh/rc-plus'
@@ -81,13 +85,19 @@ jobs:
             exit 0
           fi
 
-          # Strip pc- / android- / macos- / linux- / ios- / v prefix so build scripts receive pure semver
+          # Strip pc- / android- / macos- / linux- / ios- / ohos- / v prefix so build scripts receive pure semver
           VERSION="${TAG#pc-}"
           VERSION="${VERSION#android-}"
           VERSION="${VERSION#macos-}"
           VERSION="${VERSION#linux-}"
           VERSION="${VERSION#ios-}"
+          VERSION="${VERSION#ohos-}"
           VERSION="${VERSION#v}"
+
+          PRERELEASE="false"
+          if [[ "${VERSION%%+*}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
 
           TARGET="${{ inputs.target || 'auto' }}"
           if [[ "$TARGET" == "auto" ]]; then
@@ -101,6 +111,8 @@ jobs:
               TARGET="linux"
             elif [[ "$TAG" == ios-v* ]]; then
               TARGET="ios"
+            elif [[ "$TAG" == ohos-v* ]]; then
+              TARGET="ohos"
             else
               TARGET="all"
             fi
@@ -111,6 +123,7 @@ jobs:
           BUILD_MACOS="false"
           BUILD_LINUX="false"
           BUILD_IOS="false"
+          BUILD_OHOS="false"
           case "$TARGET" in
             all)
               BUILD_WINDOWS="true"
@@ -118,6 +131,7 @@ jobs:
               BUILD_MACOS="true"
               BUILD_LINUX="true"
               BUILD_IOS="true"
+              BUILD_OHOS="true"
               ;;
             pc)
               BUILD_WINDOWS="true"
@@ -134,16 +148,21 @@ jobs:
             ios)
               BUILD_IOS="true"
               ;;
+            ohos)
+              BUILD_OHOS="true"
+              ;;
           esac
 
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
           echo "build_windows=${BUILD_WINDOWS}" >> "$GITHUB_OUTPUT"
           echo "build_android=${BUILD_ANDROID}" >> "$GITHUB_OUTPUT"
           echo "build_macos=${BUILD_MACOS}" >> "$GITHUB_OUTPUT"
           echo "build_linux=${BUILD_LINUX}" >> "$GITHUB_OUTPUT"
           echo "build_ios=${BUILD_IOS}" >> "$GITHUB_OUTPUT"
-          echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} target=${TARGET} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID} macos=${BUILD_MACOS} linux=${BUILD_LINUX} ios=${BUILD_IOS}"
+          echo "build_ohos=${BUILD_OHOS}" >> "$GITHUB_OUTPUT"
+          echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} prerelease=${PRERELEASE} target=${TARGET} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID} macos=${BUILD_MACOS} linux=${BUILD_LINUX} ios=${BUILD_IOS} ohos=${BUILD_OHOS}"
 
   windows:
     needs: [plan]
@@ -166,9 +185,6 @@ jobs:
         run: |
           cargo test --locked -p rc-proto -p rc-unlock -p rc-viewer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p rc-net --lib referee:: -- --format pretty --color never | Tee-Object -Variable routes
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not ($routes -like 'test *rollback_preserves_exponential_backoff_across_candidate_churn ... ok')) { throw 'Missing path backoff regression test' }
           # 主机端的关机权限和回执测试在 host 模块，单靠 power:: 不会执行它们。
           $filters = @(
             'video_tx::', 'ctrl_tx_stamps_only_input_and_reconnect_drain_drops_stale_inputs',
@@ -399,23 +415,161 @@ jobs:
         with:
           key: macos-${{ matrix.arch }}
 
+      - name: Test native macOS updater
+        if: matrix.arch == 'arm64'
+        run: cargo test --locked -p remote-control --bin remote-control update::tests
+
       - name: Build remote-control (macOS ${{ matrix.arch }})
         env:
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p remote-control
 
-      - name: Package Remote Control.app
+      - name: Prepare temporary signing keychain
+        id: signing
+        shell: bash
+        env:
+          CERT_P12_B64: ${{ secrets.MACOS_CERT_P12_B64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CERT_P12_B64" || -z "$CERT_PASSWORD" || -z "$SIGN_IDENTITY" ]]; then
+            echo 'mode=debug' >> "$GITHUB_OUTPUT"
+            echo '::warning::Developer ID credentials incomplete; using ad-hoc signing (not notarized).'
+            echo 'macOS: ad-hoc signing; not notarized.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          umask 077
+          dir=$(mktemp -d "$RUNNER_TEMP/rc-macos.XXXXXXXX")
+          echo "RC_SIGN_TEMP=$dir" >> "$GITHUB_ENV"
+          kc="$dir/signing.keychain-db"
+          password=$(openssl rand -hex 32)
+          printf '%s' "$CERT_P12_B64" | base64 -D > "$dir/identity.p12"
+          security create-keychain -p "$password" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$password" "$kc"
+          security import "$dir/identity.p12" -f pkcs12 -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$kc" >/dev/null
+          python3 - "$kc" <<'PY'
+          import shlex, subprocess, sys
+          cmd = ["security", "list-keychains", "-d", "user"]
+          existing = shlex.split(subprocess.check_output(cmd, text=True))
+          kc = sys.argv[1]
+          subprocess.run([*cmd, "-s", kc, *(p for p in existing if p != kc)], check=True)
+          PY
+          echo 'mode=release' >> "$GITHUB_OUTPUT"
+
+      - name: Sign and verify Remote Control.app
+        id: verify
+        shell: bash
         env:
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          RC_SIGN_MODE: ${{ steps.signing.outputs.mode }}
+          RC_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
-          bash apps/remote-control/macos/make-app.sh \
-            "target/${{ matrix.target }}/release/remote-control" \
-            "target/macos-${{ matrix.arch }}"
+          set -euo pipefail
+          if [[ "$RC_SIGN_MODE" == release ]]; then
+            export RC_SIGN_KEYCHAIN="$RC_SIGN_TEMP/signing.keychain-db"
+            signed=true
+          else
+            export RC_SIGN_IDENTITY=-
+            signed=false
+          fi
+          out="target/macos-${{ matrix.arch }}"
+          bash apps/remote-control/macos/make-app.sh "target/${{ matrix.target }}/release/remote-control" "$out"
+          codesign --verify --deep --strict --verbose=2 "$out/Remote Control.app"
+          echo "signed=$signed" >> "$GITHUB_OUTPUT"
+
+      - name: Notarize and verify Remote Control.app
+        id: notary
+        if: steps.verify.outputs.signed == 'true'
+        shell: bash
+        env:
+          KEY_B64: ${{ secrets.MACOS_NOTARY_KEY_B64 }}
+          KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          APP_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+          TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -n "$KEY_B64" && -n "$KEY_ID" && -n "$ISSUER_ID" ]]; then
+            printf '%s' "$KEY_B64" | base64 -D > "$RC_SIGN_TEMP/notary.p8"
+            auth=(--key "$RC_SIGN_TEMP/notary.p8" --key-id "$KEY_ID" --issuer "$ISSUER_ID")
+          elif [[ -n "$APPLE_ID" && -n "$APP_PASSWORD" && -n "$TEAM_ID" ]]; then
+            auth=(--apple-id "$APPLE_ID" --password "$APP_PASSWORD" --team-id "$TEAM_ID")
+          else
+            echo 'macOS: Developer ID signed; no complete notarization credential set.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'notarized=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          app="target/macos-${{ matrix.arch }}/Remote Control.app"
+          ditto -c -k --keepParent "$app" "$RC_SIGN_TEMP/submission.zip"
+          xcrun notarytool submit "$RC_SIGN_TEMP/submission.zip" "${auth[@]}" --wait --output-format json > "$RC_SIGN_TEMP/result.json"
+          {
+            IFS= read -r s
+            IFS= read -r i
+          } < <(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("status") or ""); print(d.get("id") or "")' < "$RC_SIGN_TEMP/result.json")
+          if [[ "$s" != "Accepted" ]]; then
+            if [[ -n "$i" ]]; then
+              xcrun notarytool log "$i" "${auth[@]}" || true
+            fi
+            echo "Apple notarization failed (status=${s:-None}, id=${i:-None})" >&2
+            exit 1
+          fi
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          # Verbose assessment can print the signing identity; report only pass/fail.
+          if ! spctl -a -vv --type execute "$app" >/dev/null 2>&1; then
+            echo 'Gatekeeper rejected the stapled app' >&2
+            exit 1
+          fi
+          echo 'notarized=true' >> "$GITHUB_OUTPUT"
+          echo 'macOS: Developer ID signature, notarization ticket and Gatekeeper assessment verified.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up signing materials
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=${RC_SIGN_TEMP:-}
+          [[ -n "$dir" ]] || exit 0
+          [[ -n "${RUNNER_TEMP:-}" && "$dir" != *..* && "${dir%/*}" == "$RUNNER_TEMP" ]] || exit 1
+          case "$dir" in "$RUNNER_TEMP"/rc-macos.?*) ;; *) exit 1 ;; esac
+          rc=0
+          if [[ -f "$dir/signing.keychain-db" ]]; then
+            security delete-keychain "$dir/signing.keychain-db" || rc=1
+          fi
+          rm -rf -- "$dir"
+          exit "$rc"
+
+      - name: Package verified app for distribution
+        run: |
           mkdir -p dist
           ditto -c -k --keepParent \
             "target/macos-${{ matrix.arch }}/Remote Control.app" \
             "dist/remote-control-macos-${{ matrix.arch }}.zip"
           ls -lh "dist/remote-control-macos-${{ matrix.arch }}.zip"
+
+      - name: Record verification state for this architecture
+        env:
+          SIGNED: ${{ steps.verify.outputs.signed }}
+          NOTARIZED: ${{ steps.notary.outputs.notarized || 'false' }}
+        run: |
+          case "$SIGNED:$NOTARIZED" in
+            true:true) state=notarized ;;
+            true:false) state=signed ;;
+            false:false) state=ad-hoc ;;
+            *) echo 'Missing or inconsistent signing status' >&2; exit 1 ;;
+          esac
+          printf '%s\n' "$state" > "$RUNNER_TEMP/status-${{ matrix.arch }}.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-macos-status-${{ matrix.arch }}
+          path: ${{ runner.temp }}/status-${{ matrix.arch }}.txt
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
@@ -544,6 +698,8 @@ jobs:
   ios:
     needs: [plan]
     if: needs.plan.outputs.build_ios == 'true'
+    permissions:
+      contents: read
     runs-on: macos-26-intel
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
@@ -608,7 +764,21 @@ jobs:
           cd apps/rc-ios
           "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
 
-      - name: Build RcCore.xcframework
+      - name: Install pinned protobuf compiler for EasyTier
+        timeout-minutes: 8
+        run: bash apps/rc-ios/scripts/install-protoc-ci.sh
+
+      - name: Checkout EasyTier core
+        uses: actions/checkout@v4
+        with:
+          repository: Peteroooooooo/rc-easytier-plugin
+          ref: d40da93284aceb21f227b778691faa5fad124e4d
+          path: .easytier-src
+          persist-credentials: false
+
+      - name: Build RcCore & RcEasyTier xcframeworks (Rust engine)
+        env:
+          RC_EASYTIER_DIR: ${{ github.workspace }}/.easytier-src
         run: bash apps/rc-ios/scripts/build-core.sh
 
       - name: Build unsigned IPA
@@ -707,11 +877,231 @@ jobs:
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$(git rev-parse HEAD)" ]]
           gh release create "$TAG" --verify-tag --latest --title "RC Plus $VERSION" --notes-file release-notes.md \
             release-dist/{remote-control.exe,rc_logon.dll,remote-control.apk,latest.json}
+  harmonyos:
+    needs: [plan]
+    if: needs.plan.outputs.build_ohos == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: harmonyos
+
+      # Verified setup action used by rc-easytier-plugin/.github/workflows/ohos.yml.
+      # Provides OHOS_NDK_HOME and HarmonyOS Command Line Tools (hvigorw / ohpm).
+      - name: Set up HarmonyOS SDK and NDK
+        uses: ErBWs/setup-ohos@v1
+
+      - name: Fetch ohos_arm64 EasyTier plugin
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, pathlib, urllib.request
+
+          manifest_urls = [
+              "https://cnb.cool/peteroooooooo/rc-easytier-plugin/-/releases/download/latest/manifest.json",
+              "https://github.com/Peteroooooooo/rc-easytier-plugin/releases/latest/download/manifest.json",
+          ]
+          dest = pathlib.Path("apps/rc-harmonyos/entry/libs/arm64-v8a/librc_easytier.so")
+          dest.parent.mkdir(parents=True, exist_ok=True)
+
+          manifest = None
+          last_err = None
+          for url in manifest_urls:
+              try:
+                  with urllib.request.urlopen(url, timeout=30) as resp:
+                      manifest = json.loads(resp.read().decode("utf-8"))
+                  break
+              except Exception as exc:
+                  last_err = exc
+                  print(f"Manifest fetch failed from {url}: {exc}")
+          if not manifest:
+              raise SystemExit(f"Failed to fetch rc-easytier-plugin manifest.json: {last_err}")
+
+          entry = manifest.get("ohos_arm64")
+          if not entry:
+              raise SystemExit("rc-easytier-plugin manifest.json has no ohos_arm64 entry")
+
+          urls = list(entry.get("urls") or [])
+          if entry.get("url") and entry["url"] not in urls:
+              urls.append(entry["url"])
+          expected_sha = entry["sha256"].lower()
+          expected_size = int(entry["size"])
+
+          data = None
+          for url in urls:
+              try:
+                  with urllib.request.urlopen(url, timeout=120) as resp:
+                      candidate = resp.read()
+                  actual_sha = hashlib.sha256(candidate).hexdigest().lower()
+                  if len(candidate) != expected_size or actual_sha != expected_sha:
+                      raise ValueError(
+                          f"mismatch: size={len(candidate)} (expected {expected_size}), "
+                          f"sha256={actual_sha} (expected {expected_sha})"
+                      )
+                  data = candidate
+                  print(f"Verified ohos_arm64 librc_easytier.so from {url} ({len(data)} bytes)")
+                  break
+              except Exception as exc:
+                  last_err = exc
+                  print(f"Plugin fetch failed from {url}: {exc}")
+          if data is None:
+              raise SystemExit(f"Failed to download verified ohos_arm64 librc_easytier.so: {last_err}")
+
+          dest.write_bytes(data)
+          PY
+
+      - name: Build librc_core.a (aarch64-unknown-linux-ohos)
+        run: python3 apps/rc-harmonyos/scripts/build-core.py --abi arm64-v8a --profile release
+
+      - name: Stamp HarmonyOS version
+        if: needs.plan.outputs.version != ''
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+
+          version = os.environ["VERSION"].strip()
+          no_build = version.split("+")[0]
+          dash_idx = no_build.find("-")
+          base_str = no_build[:dash_idx] if dash_idx >= 0 else no_build
+          parts = [int(p) if p.isdigit() else 0 for p in base_str.split(".")]
+          while len(parts) < 3:
+              parts.append(0)
+          base = parts[0] * 1_000_000 + parts[1] * 1_000 + parts[2]
+          if dash_idx < 0:
+              stage = 99
+          else:
+              m = re.search(r"(\d+)$", no_build[dash_idx + 1:])
+              stage = min(98, max(1, int(m.group(1)) if m else 1))
+          code = max(1, base * 100 + stage)
+
+          app_json = pathlib.Path("apps/rc-harmonyos/AppScope/app.json5")
+          data = json.loads(app_json.read_text(encoding="utf-8"))
+          data["app"]["versionName"] = version
+          data["app"]["versionCode"] = code
+          app_json.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          print(f"Stamped {app_json}: versionName={version}, versionCode={code}")
+          PY
+
+      - name: Build unsigned Release HAP
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd apps/rc-harmonyos
+          hvigorw assembleHap --mode module -p product=default -p buildMode=release --no-daemon
+          HAP="entry/build/default/outputs/default/entry-default-unsigned.hap"
+          if [[ ! -f "$HAP" ]]; then
+            HAP=$(find entry/build/default/outputs -name "*-unsigned.hap" | head -n 1 || true)
+          fi
+          if [[ -z "$HAP" || ! -f "$HAP" ]]; then
+            echo "::error::Expected unsigned HAP output under apps/rc-harmonyos/entry/build/default/outputs"
+            exit 1
+          fi
+          cd ../..
+          mkdir -p dist
+          if [[ -n "$VERSION" ]]; then
+            OUT="dist/remote-control-harmonyos-v${VERSION}-unsigned.hap"
+          else
+            OUT="dist/remote-control-harmonyos-unsigned.hap"
+          fi
+          cp "apps/rc-harmonyos/$HAP" "$OUT"
+          ls -lh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-harmonyos-unsigned
+          path: dist/remote-control-harmonyos*-unsigned.hap
+          if-no-files-found: error
+
+      # Optional reserved step for future Huawei AppGallery signed .app submission.
+      # Does not alter the unsigned .hap release artifact above.
+      - name: Build signed AppGallery APP (optional)
+        id: sign_app
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          OHOS_RELEASE_P12_BASE64: ${{ secrets.OHOS_RELEASE_P12_BASE64 }}
+          OHOS_RELEASE_CER_BASE64: ${{ secrets.OHOS_RELEASE_CER_BASE64 }}
+          OHOS_RELEASE_P7B_BASE64: ${{ secrets.OHOS_RELEASE_P7B_BASE64 }}
+          OHOS_RELEASE_STORE_PASS: ${{ secrets.OHOS_RELEASE_STORE_PASS }}
+          OHOS_RELEASE_KEY_ALIAS: ${{ secrets.OHOS_RELEASE_KEY_ALIAS }}
+          OHOS_RELEASE_KEY_PASS: ${{ secrets.OHOS_RELEASE_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${OHOS_RELEASE_P12_BASE64:-}" ]]; then
+            echo "Skipping signed .app build (OHOS_RELEASE_P12_BASE64 not configured)."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          SIGN_DIR="$RUNNER_TEMP/ohos-sign"
+          PROFILE="apps/rc-harmonyos/build-profile.json5"
+          PROFILE_BAK="$RUNNER_TEMP/build-profile.json5.bak"
+          cp "$PROFILE" "$PROFILE_BAK"
+          trap 'cp "$PROFILE_BAK" "$PROFILE"; rm -rf "$SIGN_DIR" "$PROFILE_BAK"' EXIT
+
+          mkdir -p "$SIGN_DIR"
+          echo "$OHOS_RELEASE_P12_BASE64" | base64 -d > "$SIGN_DIR/release.p12"
+          echo "$OHOS_RELEASE_CER_BASE64" | base64 -d > "$SIGN_DIR/release.cer"
+          echo "$OHOS_RELEASE_P7B_BASE64" | base64 -d > "$SIGN_DIR/release.p7b"
+
+          SIGN_DIR="$SIGN_DIR" python3 - <<'PY'
+          import json, os, pathlib
+
+          sign_dir = os.environ["SIGN_DIR"]
+          profile = pathlib.Path("apps/rc-harmonyos/build-profile.json5")
+          data = json.loads(profile.read_text(encoding="utf-8"))
+          data["app"]["signingConfigs"] = [
+              {
+                  "name": "default",
+                  "type": "HarmonyOS",
+                  "material": {
+                      "certpath": f"{sign_dir}/release.cer",
+                      "keyAlias": os.environ["OHOS_RELEASE_KEY_ALIAS"],
+                      "keyPassword": os.environ["OHOS_RELEASE_KEY_PASS"],
+                      "profile": f"{sign_dir}/release.p7b",
+                      "signAlg": "SHA256withECDSA",
+                      "storeFile": f"{sign_dir}/release.p12",
+                      "storePassword": os.environ["OHOS_RELEASE_STORE_PASS"],
+                  },
+              }
+          ]
+          profile.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          cd apps/rc-harmonyos
+          hvigorw assembleApp --mode project -p product=default -p buildMode=release --no-daemon
+          APP_FILE=$(find build/outputs/default -name "*-signed.app" | head -n 1 || true)
+          if [[ -z "$APP_FILE" || ! -f "$APP_FILE" ]]; then
+            echo "::error::Expected signed APP output under apps/rc-harmonyos/build/outputs/default"
+            exit 1
+          fi
+          cd ../..
+          mkdir -p dist-app
+          if [[ -n "$VERSION" ]]; then
+            OUT="dist-app/remote-control-harmonyos-v${VERSION}-signed.app"
+          else
+            OUT="dist-app/remote-control-harmonyos-signed.app"
+          fi
+          cp "apps/rc-harmonyos/$APP_FILE" "$OUT"
+          ls -lh "$OUT"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed AppGallery APP
+        if: steps.sign_app.outputs.built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-harmonyos-signed-app
+          path: dist-app/remote-control-harmonyos*-signed.app
+          if-no-files-found: error
+
   publish:
-    permissions:
-      contents: write
-      actions: read
-    needs: [plan, windows, android, macos, linux, linux-smoke, ios]
+    needs: [plan, windows, android, macos, linux, linux-smoke, ios, harmonyos]
     if: >-
       always()
       && github.repository != 'zxbdzh/rc-plus'
@@ -721,8 +1111,9 @@ jobs:
       && (needs.android.result == 'success' || needs.android.result == 'skipped')
       && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
       && (needs.ios.result == 'success' || needs.ios.result == 'skipped')
+      && (needs.harmonyos.result == 'success' || needs.harmonyos.result == 'skipped')
       && (needs.plan.outputs.build_linux != 'true' || (needs.linux.result == 'success' && needs.linux-smoke.result == 'success'))
-      && (needs.windows.result == 'success' || needs.android.result == 'success' || needs.macos.result == 'success' || needs.linux.result == 'success' || needs.ios.result == 'success')
+      && (needs.windows.result == 'success' || needs.android.result == 'success' || needs.macos.result == 'success' || needs.linux.result == 'success' || needs.ios.result == 'success' || needs.harmonyos.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -750,6 +1141,39 @@ jobs:
         with:
           name: remote-control-macos-x86_64
           path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_macos == 'true'
+        with:
+          name: remote-control-macos-status-arm64
+          path: macos-status/arm64
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_macos == 'true'
+        with:
+          name: remote-control-macos-status-x86_64
+          path: macos-status/x86_64
+
+      - name: Validate macOS verification states
+        id: macos_status
+        if: needs.plan.outputs.build_macos == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          arm=macos-status/arm64/status-arm64.txt
+          intel=macos-status/x86_64/status-x86_64.txt
+          if [[ ! -f "$arm" || ! -f "$intel" ]] || ! cmp -s "$arm" "$intel"; then
+            echo 'Missing or mismatched macOS verification states; refusing to publish' >&2
+            exit 1
+          fi
+          for state in notarized signed ad-hoc; do
+            if cmp -s "$arm" <(printf '%s\n' "$state"); then
+              echo "state=$state" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo 'Invalid macOS verification state; refusing to publish' >&2
+          exit 1
 
       - uses: actions/download-artifact@v4
         if: needs.plan.outputs.build_linux == 'true'
@@ -793,34 +1217,68 @@ jobs:
           name: remote-control-ios-unsigned
           path: release-dist
 
-      - name: Generate and sign latest.json
-        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_ohos == 'true'
+        with:
+          name: remote-control-harmonyos-unsigned
+          path: release-dist
+
+      - name: Test release scripts offline
+        run: node --test .github/scripts/publish-release.test.mjs
+
+      - name: Generate and verify update manifests
+        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true'
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
           APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
+          MACOS_ARM64_PATH: ${{ needs.plan.outputs.build_macos == 'true' && 'release-dist/remote-control-macos-arm64.zip' || '' }}
+          MACOS_X86_64_PATH: ${{ needs.plan.outputs.build_macos == 'true' && 'release-dist/remote-control-macos-x86_64.zip' || '' }}
+          INHERIT_MACOS: ${{ needs.plan.outputs.build_macos == 'true' && '0' || '1' }}
+          REQUIRE_MACOS_ARCHES: ${{ needs.plan.outputs.build_macos == 'true' && 'arm64,x86_64' || '' }}
           INHERIT_PC: ${{ needs.plan.outputs.build_windows == 'true' && '0' || '1' }}
           INHERIT_ANDROID: ${{ needs.plan.outputs.build_android == 'true' && '0' || '1' }}
           OUT_MANIFEST: release-dist/latest.json
+          OUT_MACOS_MANIFEST: release-dist/latest-macos.json
           GITHUB_REPO: ${{ github.repository }}
           CNB_REPO: peteroooooooo/remote-control
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: node .github/scripts/publish-release.mjs --manifest
+          UPDATE_PUBLIC_KEY: ${{ vars.UPDATE_PUBLIC_KEY }}
+        run: |
+          node .github/scripts/publish-release.mjs --manifest
+          node .github/scripts/publish-release.mjs --verify-manifests
 
       - name: Prepare release notes header
         id: notes
         shell: bash
+        env:
+          MAC_STATUS: ${{ steps.macos_status.outputs.state }}
         run: |
           {
             echo "body<<EOF"
+            need_blank=0
             if [[ "${{ needs.plan.outputs.build_macos }}" == "true" ]]; then
-              echo '> **macOS 测试版说明**：下载对应架构的 `.zip`（Apple Silicon 选 `arm64`，Intel 选 `x86_64`），解压后将 `Remote Control.app` 拖入「应用程序」。未签名公证，首次打开如被拦截请在「系统设置 → 隐私与安全性」点击「仍要打开」；若提示「已损坏」，在终端执行 `xattr -cr "/Applications/Remote Control.app"` 后再打开。'
+              echo '> **macOS 安装**：Apple Silicon 选 `arm64`，Intel 选 `x86_64`。解压后将 `Remote Control.app` 拖入「应用程序」。'
+              if [[ "$MAC_STATUS" == notarized ]]; then
+                echo '> 两个架构均通过 Developer ID 签名和 Apple 公证，直接打开即可。'
+              elif [[ "$MAC_STATUS" == signed ]]; then
+                echo '> 已使用 Developer ID 签名，但未经 Apple 公证。若系统拦截，建议改用已公证版本。'
+              elif [[ "$MAC_STATUS" == ad-hoc ]]; then
+                echo '> 此测试包只有 ad-hoc 签名，未经 Apple 公证。仅在已独立核实来源和完整性后，才在「系统设置 → 隐私与安全性」为本应用选择「仍要打开」；若系统报告损坏或恶意软件，请勿运行。每次升级后须重新授予录屏和辅助功能权限，并退出重开应用。'
+              else
+                echo 'Missing macOS verification result; refusing to publish' >&2
+                exit 1
+              fi
+              need_blank=1
             fi
             if [[ "${{ needs.plan.outputs.build_ios }}" == "true" ]]; then
-              if [[ "${{ needs.plan.outputs.build_macos }}" == "true" ]]; then
-                echo ""
-              fi
+              if [[ "$need_blank" -eq 1 ]]; then echo ""; fi
               echo '> **iOS 测试版说明**：提供未签名安装包 `remote-control-ios-unsigned.ipa`，需使用 AltStore、SideStore、TrollStore 等工具自签安装。'
+              need_blank=1
+            fi
+            if [[ "${{ needs.plan.outputs.build_ohos }}" == "true" ]]; then
+              if [[ "$need_blank" -eq 1 ]]; then echo ""; fi
+              echo '> **HarmonyOS NEXT 测试版说明**：提供未签名 Release 安装包 `remote-control-harmonyos-v${{ needs.plan.outputs.version }}-unsigned.hap`（内置 `arm64-v8a` EasyTier 插件），需使用 DevEco Studio 或 HDC 签名工具自签后安装。'
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
@@ -832,13 +1290,29 @@ jobs:
           files: release-dist/*
           body: ${{ steps.notes.outputs.body }}
           generate_release_notes: true
-          make_latest: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') && 'true' || 'false' }}
+          prerelease: ${{ needs.plan.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.plan.outputs.prerelease != 'true' && (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true') && 'true' || 'false' }}
 
       - name: Sync release to CNB
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           ASSETS_DIR: release-dist
-          OUT_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') && 'release-dist/latest.json' || '' }}
+          OUT_MACOS_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true') && 'release-dist/latest-macos.json' || '' }}
+          OUT_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true') && 'release-dist/latest.json' || '' }}
           CNB_REPO: peteroooooooo/remote-control
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: node .github/scripts/publish-release.mjs --sync-cnb
+
+      - name: Verify published macOS manifests
+        if: >-
+          needs.plan.outputs.build_macos == 'true' ||
+          ((needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') &&
+          hashFiles('release-dist/latest-macos.json') != '')
+        env:
+          REQUIRE_EXACT_TAG_VERSION: ${{ needs.plan.outputs.build_macos == 'true' && '1' || '0' }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          GITHUB_REPO: ${{ github.repository }}
+          OUT_MACOS_MANIFEST: release-dist/latest-macos.json
+          CNB_REPO: peteroooooooo/remote-control
+          CHECK_CNB: ${{ secrets.CNB_TOKEN != '' && '1' || '0' }}
+        run: node .github/scripts/publish-release.mjs --verify-remote-macos

@@ -162,11 +162,17 @@ impl App {
                     ui.add_space(6.0);
                     let (foot_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
                     let hint = if current_rec.is_some() {
-                        tr("按组合键保存 · Backspace 禁用 · Esc 取消", "Press keys to save · Backspace disables · Esc cancels")
+                        if cfg!(target_os = "macos") {
+                            tr("按组合键保存 · ⌫ 禁用 · Esc 取消", "Press keys to save · Delete disables · Esc cancels")
+                        } else {
+                            tr("按组合键保存 · Backspace 禁用 · Esc 取消", "Press keys to save · Backspace disables · Esc cancels")
+                        }
+                    } else if cfg!(target_os = "macos") {
+                        tr("点击按键修改 · 录键时按 ⌫ 可禁用", "Click a key to change · Delete disables while recording")
                     } else {
                         tr("点击按键修改 · 录键时按 Backspace 可禁用", "Click a key to change · Backspace disables while recording")
                     };
-                    ui.painter().text(foot_rect.left_center(), Align2::LEFT_CENTER, hint, font(11.5), c.text2);
+                    ui.painter().text(foot_rect.left_center(), Align2::LEFT_CENTER, hint, font(12.0), c.text2);
                     if !keys.is_default() {
                         ui.scope_builder(
                             UiBuilder::new().max_rect(foot_rect).layout(Layout::right_to_left(Align::Center)),
@@ -388,8 +394,8 @@ impl App {
             let ambient_desc = match preset_name {
                 Some(name) if is_en() => format!("{name} · ambient glass tint and accent"),
                 Some(name) => format!("当前：{name} · 为毛玻璃添加柔和色彩与动效"),
-                None if is_en() => format!("Custom ({}°) · expand 5-axis tuner", cur_axes.hue),
-                None => format!("自定义（色相 {}°）· 展开 5 根自由轴微调", cur_axes.hue),
+                None if is_en() => format!("Custom ({}°) · expand 6-axis tuner", cur_axes.hue),
+                None => format!("自定义（色相 {}°）· 展开 6 根自由轴微调", cur_axes.hue),
             };
             Item::new(Lead::Icon(ic::BRUSH), tr("氛围配色", "Ambient Color"))
                 .desc(&ambient_desc)
@@ -414,7 +420,7 @@ impl App {
                     ui.add_space(4.0);
                     if let Some(picked) = theme_swatch_strip(ui, cur_axes) {
                         *theme_save_due = None;
-                        b.set_theme_axes(picked);
+                        b.set_theme_axes(theme::ThemeAxes { translucency: cur_axes.translucency, ..picked });
                         ui.ctx().request_repaint();
                     }
                 });
@@ -444,11 +450,25 @@ impl App {
                 }
             }
             if show_trans_row {
-                Item::new(Lead::Icon(ic::INFO), tr("透明效果未开启", "Transparency Effects Off"))
-                    .desc(tr(
-                        "Windows 已关闭「透明效果」，当前以纯色显示；开启后将实时切换为毛玻璃",
-                        "Windows \"Transparency effects\" is off, showing a solid surface; turning it on switches to glass live",
-                    ))
+                let (trans_title, trans_desc) = if cfg!(target_os = "macos") {
+                    (
+                        tr("已开启「减弱透明度」", "Reduce Transparency Enabled"),
+                        tr(
+                            "macOS 已开启「减弱透明度」，当前以纯色显示；关闭后将实时切换为毛玻璃",
+                            "macOS \"Reduce transparency\" is on, showing a solid surface; turning it off switches to glass live",
+                        ),
+                    )
+                } else {
+                    (
+                        tr("透明效果未开启", "Transparency Effects Off"),
+                        tr(
+                            "Windows 已关闭「透明效果」，当前以纯色显示；开启后将实时切换为毛玻璃",
+                            "Windows \"Transparency effects\" is off, showing a solid surface; turning it on switches to glass live",
+                        ),
+                    )
+                };
+                Item::new(Lead::Icon(ic::INFO), trans_title)
+                    .desc(trans_desc)
                     .right_width(150.0)
                     .show(ui, |ui| {
                         if Btn::new(tr("打开系统设置", "Open Settings")).show(ui).clicked() {
@@ -467,6 +487,9 @@ impl App {
             self.scroll_to_settings = None;
             ui.scroll_to_rect(self_resp.rect, Some(Align::Center));
         }
+
+        #[cfg(target_os = "macos")]
+        self.mac_permission_settings(ui);
 
         if !backend::PREVIEW {
             ui.add_space(22.0);
@@ -729,6 +752,16 @@ impl App {
                             b.set_wake_display_on_connect(wake);
                         }
                     });
+                Item::new(Lead::Icon(ic::DESKTOP), tr("恢复显示布局", "Restore display layout"))
+                    .desc(tr(
+                        "隐私屏未能退出时重试。恢复会断开远程桌面，并在需要时先锁定这台 Mac。",
+                        "Retry an incomplete privacy screen exit. Recovery disconnects remote desktops and locks this Mac first if required.",
+                    ))
+                    .show(ui, |ui| {
+                        if Btn::new(tr("恢复", "Restore")).enabled(!b.vdisplay_busy()).show(ui).clicked() {
+                            b.recover_local_layout();
+                        }
+                    });
             }
             #[cfg(windows)]
             {
@@ -741,14 +774,10 @@ impl App {
             let online_pcs: Vec<_> = snap.devs.iter()
                 .filter(|d| d.listed && !d.phone && matches!(d.status, Status::Online { .. }))
                 .collect();
-            let windows: Vec<_> = online_pcs.iter().filter(|d| d.is_windows_plus()).collect();
+            let updatable: Vec<_> = online_pcs.iter().filter(|d| d.can_remote_update()).collect();
             set_head(
                 ui,
-                if cfg!(windows) {
-                    tr("远程运维与批量部署", "Fleet Management & Batch Deploy")
-                } else {
-                    tr("远程运维", "Fleet Management")
-                },
+                tr("远程运维与批量部署", "Fleet Management & Batch Deploy"),
                 Some(tr(
                     "仅对已设本机为「我的设备」（免确认）的在线电脑生效，升级均为手动触发",
                     "Applies only to online PCs that auto-accept this computer; updates are strictly manual",
@@ -756,15 +785,15 @@ impl App {
             );
             group(ui, |ui| {
                 let updating = self.remote_update.upgrade().is_some();
-                if !windows.is_empty() || updating {
-                    let targets: Vec<_> = windows.iter()
-                        .filter(|d| crate::update::is_newer(crate::update::APP_VERSION, &d.version))
+                if !updatable.is_empty() || updating {
+                    let targets: Vec<_> = updatable.iter()
+                        .filter(|d| d.version.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, &d.version))
                         .map(|d| d.id)
                         .collect();
                     let batch_desc = if is_en() {
-                        format!("{} RC Plus PCs online, {} outdated", windows.len(), targets.len())
+                        format!("{} updatable PCs online, {} older/unknown version", updatable.len(), targets.len())
                     } else {
-                        format!("当前 {} 台 RC Plus 电脑在线，其中 {} 台版本较旧", windows.len(), targets.len())
+                        format!("当前 {} 台可远程升级电脑在线，其中 {} 台版本较旧或未知", updatable.len(), targets.len())
                     };
                     Item::new(Lead::Icon(ic::REFRESH), tr("批量远程升级", "Batch Remote Update"))
                         .desc(&batch_desc)
@@ -787,7 +816,7 @@ impl App {
                 };
                 Item::new(Lead::Icon(ic::SERVER), tr("批量同步中转配置", "Sync Relay Config"))
                     .desc(sync_desc)
-                    .first(windows.is_empty() && !updating)
+                    .first(updatable.is_empty() && !updating)
                     .show(ui, |ui| {
                         let targets: Vec<(EndpointId, String)> =
                             online_pcs.iter().map(|d| (d.id, d.name.clone())).collect();
@@ -799,30 +828,30 @@ impl App {
                             self.sync_relays_to_all(ui.ctx(), snap, targets);
                         }
                     });
-                #[cfg(windows)]
+                #[cfg(win_mac_desktop)]
+                {
                 Item::new(Lead::Icon(ic::SHIELD), tr("批量部署：仅被控模式", "Batch Deploy: Host-Only"))
                     .desc(tr("部署后的电脑隐藏主控入口，只接受远控", "Provisioned PCs hide viewer UI and only accept control"))
                     .show(ui, |ui| {
                         switch(ui, &mut self.deploy_opts.host_only, true, "deploy-host-only");
                     });
-                #[cfg(windows)]
                 Item::new(Lead::Icon(ic::SERVICE), tr("批量部署：安装后台服务", "Batch Deploy: Install Service"))
                     .desc(tr("自动安装系统服务，支持开机上线与锁屏/UAC 远控", "Install Windows service for boot-online, lock screen & UAC"))
                     .show(ui, |ui| {
                         switch(ui, &mut self.deploy_opts.install_service, true, "deploy-install-svc");
                     });
-                #[cfg(windows)]
                 if let Some(batch) = &snap.batch {
-                    let rem = if batch.remaining_secs == 0 {
+                    let remaining = LabelTime::remaining(batch.remaining_secs, self.snapshot_at.elapsed(), false).display(ui.ctx());
+                    let rem = if remaining == 0 {
                         tr("已过期", "expired").to_string()
-                    } else if batch.remaining_secs >= 3600 {
+                    } else if remaining >= 3600 {
                         if is_en() {
-                            format!("{}h left", batch.remaining_secs / 3600)
+                            format!("{}h left", remaining / 3600)
                         } else {
-                            format!("剩余 {} 小时", batch.remaining_secs / 3600)
+                            format!("剩余 {} 小时", remaining / 3600)
                         }
                     } else {
-                        let mins = (batch.remaining_secs / 60).max(1);
+                        let mins = (remaining / 60).max(1);
                         if is_en() {
                             format!("{mins}m left")
                         } else {
@@ -863,15 +892,27 @@ impl App {
                             }
                         });
                 }
-                #[cfg(windows)]
-                Item::new(Lead::Icon(ic::COPY), tr("导出批量部署配置", "Export Batch Deploy Config"))
-                    .desc(tr(
+                let deploy_desc = if cfg!(target_os = "macos") {
+                    tr(
+                        "生成含批量注册码与当前中转的 deploy.toml（用于批量部署 Windows 被控端）",
+                        "Generate deploy.toml or a PowerShell one-liner with a batch code and current relays for Windows hosts",
+                    )
+                } else {
+                    tr(
                         "生成含批量注册码与当前中转的 deploy.toml，放 exe 同目录双击或运行 deploy 命令即可",
                         "Generate deploy.toml with a batch enrollment code and current relays; place next to exe or run `deploy`",
-                    ))
+                    )
+                };
+                Item::new(Lead::Icon(ic::COPY), tr("导出批量部署配置", "Export Batch Deploy Config"))
+                    .desc(deploy_desc)
                     .show(ui, |ui| {
                         let export = Btn::new(tr("导出 deploy.toml", "Export deploy.toml")).show(ui).clicked();
-                        let copy = Btn::new(tr("复制 PowerShell 命令", "Copy PowerShell")).look(Look::Primary).show(ui).clicked();
+                        let copy_lbl = if cfg!(target_os = "macos") {
+                            tr("复制 Windows PowerShell 命令", "Copy Windows PowerShell")
+                        } else {
+                            tr("复制 PowerShell 命令", "Copy PowerShell")
+                        };
+                        let copy = Btn::new(copy_lbl).look(Look::Primary).show(ui).clicked();
                         if !export && !copy { return; }
                         if super::backend::PREVIEW { self.b.preview_only(); return; }
                         let Ok(code) = self.b.request("batch-code-reuse") else {
@@ -894,6 +935,7 @@ impl App {
                             self.toast(Tone::Ok, tr("已复制；命令含有效注册码，请仅交给管理员", "Copied; this command contains a live enrollment code. Share only with administrators."));
                         }
                     });
+                }
             });
         }
 
@@ -943,6 +985,26 @@ impl App {
                     format!("发现新版本 v{next} · {note}")
                 }
             }
+            UpdatePhase::ManualAvailable { version, notes, .. } => {
+                let v = version.trim_start_matches('v');
+                let mut msg = if is_en() {
+                    format!("Version v{v} is available. This release has no macOS update manifest; download it manually from Releases.")
+                } else {
+                    format!("发现新版本 v{v}，当前发布尚未提供 macOS 更新清单，请前往发布页手动下载。")
+                };
+                if let Some(note) = notes.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                    msg.push(' '); msg.push_str(note);
+                }
+                msg
+            }
+            UpdatePhase::DownloadedPackage { version, path } => {
+                let guide = if is_en() {
+                    format!("Downloaded and verified v{version}. Unzip the package and drag Remote Control.app into Applications to replace the old version.")
+                } else {
+                    format!("v{version} 安装包已下载并校验。请解压后将 Remote Control.app 拖入「应用程序」替换旧版。")
+                };
+                format!("{guide}\n{}", path.display())
+            }
             UpdatePhase::Downloading { version, done, total } => match total.filter(|&t| t > 0) {
                 Some(t) => {
                     let pct = done.saturating_mul(100) / t;
@@ -963,7 +1025,7 @@ impl App {
             UpdatePhase::ReadyToApply(..) => tr("正在应用更新并重启…", "Applying update and restarting…").to_string(),
             UpdatePhase::Error(e) => {
                 if is_en() {
-                    format!("Update check failed: {e}")
+                    format!("Update failed: {e}")
                 } else {
                     format!("更新失败：{e}")
                 }
@@ -979,7 +1041,7 @@ impl App {
             self.toast(Tone::Warn, format!("{e:#}"));
         }
         group(ui, |ui| {
-            Item::new(Lead::Icon(ic::INFO), &title).desc(&desc).first(true).show(ui, |ui| match &phase {
+            Item::new(Lead::Icon(ic::INFO), &title).desc(&desc).right_width(300.0).first(true).show(ui, |ui| match &phase {
                 UpdatePhase::Idle => {
                     if Btn::new(tr("检查更新", "Check for Updates")).show(ui).clicked() {
                         self.self_update.start_check(ui.ctx());
@@ -997,7 +1059,11 @@ impl App {
                     if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() {
                         self.self_update.start_check(ui.ctx());
                     }
-                    if Btn::new(tr("立即更新", "Update Now")).look(Look::Primary).show(ui).clicked() {
+                    if !crate::update::can_apply_in_place_cached() {
+                        if Btn::new(tr("下载安装包", "Download Package")).look(Look::Primary).show(ui).clicked() {
+                            self.self_update.start_download(ui.ctx(), m.clone());
+                        }
+                    } else if Btn::new(tr("立即更新", "Update Now")).look(Look::Primary).show(ui).clicked() {
                         if controlling_others {
                             self.toast(
                                 Tone::Warn,
@@ -1021,10 +1087,36 @@ impl App {
                         }
                     }
                 }
+                UpdatePhase::ManualAvailable { release_url, .. } => {
+                    if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() { self.self_update.start_check(ui.ctx()); }
+                    if Btn::new(tr("打开发布页", "Open Releases")).look(Look::Primary).show(ui).clicked()
+                        && let Err(e) = crate::doctor::open_shell_target(release_url)
+                    { self.toast(Tone::Warn, format!("{e:#}")); }
+                }
+                UpdatePhase::DownloadedPackage { path, .. } => {
+                    if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() { self.self_update.start_check(ui.ctx()); }
+                    if cfg!(target_os = "macos")
+                        && Btn::new(tr("在访达中显示", "Show in Finder")).look(Look::Primary).show(ui).clicked()
+                    {
+                        match std::process::Command::new("/usr/bin/open").arg("-R").arg("--").arg(path).spawn() {
+                            Ok(mut child) => {
+                                std::thread::spawn(move || { let _ = child.wait(); });
+                            }
+                            Err(e) => self.toast(Tone::Warn, format!("{e:#}")),
+                        }
+                    }
+                }
+                UpdatePhase::Downloading { .. } if !crate::update::can_apply_in_place_cached() => {
+                    Btn::new(tr("下载中…", "Downloading…")).enabled(false).show(ui);
+                }
                 UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(..) => {
                     Btn::new(tr("更新中…", "Updating…")).enabled(false).show(ui);
                 }
                 UpdatePhase::Error(_) => {
+                    if !crate::update::can_apply_in_place_cached() && Btn::new(tr("打开发布页", "Open Releases")).show(ui).clicked() {
+                        let url = format!("{}/releases/latest", crate::update::GITHUB_URL);
+                        if let Err(e) = crate::doctor::open_shell_target(&url) { self.toast(Tone::Warn, format!("{e:#}")); }
+                    }
                     if Btn::new(tr("重试", "Retry")).show(ui).clicked() {
                         self.self_update.start_check(ui.ctx());
                     }
@@ -1211,9 +1303,15 @@ impl App {
                 // The hint, with the command in the code font.
                 let (before, after) = if is_en() { ("Run ", " on your relay server to get a relay code") } else { ("在自建中转服务器上运行 ", " 获取中转码") };
                 let fmt = |f: FontId| TextFormat { font_id: f, color: c.text2, line_height: Some(17.4), ..Default::default() };
+                let mono_fmt = if cfg!(target_os = "macos") {
+                    // Center Menlo within the 17.4pt row to align with adjacent CJK/Latin text.
+                    TextFormat { font_id: FontId::monospace(12.0), color: c.text2, valign: Align::Center, ..Default::default() }
+                } else {
+                    fmt(FontId::monospace(12.0))
+                };
                 let mut job = LayoutJob::default();
                 job.append(before, 0.0, fmt(font(12.0)));
-                job.append("rc-relay ui", 0.0, fmt(FontId::monospace(12.0)));
+                job.append("rc-relay ui", 0.0, mono_fmt);
                 job.append(after, 0.0, fmt(font(12.0)));
                 let g = ui.painter().layout_job(job);
                 ui.painter().galley(pos2(rect.left() + 48.0, top + 32.0 + 5.0), g, c.text2);

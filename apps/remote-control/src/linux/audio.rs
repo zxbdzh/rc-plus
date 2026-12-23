@@ -43,7 +43,7 @@ use pa::{
 };
 use rc_audio::{AudioPlayout, DecodedFrame, PushEvent, apply_gain_ramp, parse_wire_packets, volume_gain};
 use rc_stream::wire::T_AUDIO_PCM24;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error::TryRecvError};
+use tokio::sync::mpsc::{Receiver, Sender, error::TryRecvError};
 
 type Inner = pa::mainloop::api::MainloopInner<MainloopInternal>;
 
@@ -573,7 +573,7 @@ impl CaptureLoop {
     }
 }
 
-pub async fn recv_lossless_stream(mut r: RecvStream, tx: UnboundedSender<Bytes>) {
+pub async fn recv_lossless_stream(mut r: RecvStream, tx: Sender<Bytes>) {
     let mut len = [0; 4];
     while r.read_exact(&mut len).await.is_ok() {
         let n = u32::from_be_bytes(len) as usize;
@@ -587,7 +587,7 @@ pub async fn recv_lossless_stream(mut r: RecvStream, tx: UnboundedSender<Bytes>)
         }
         if body[0] == CODEC_PCM24 {
             body[0] = T_AUDIO_PCM24;
-            if tx.send(Bytes::from(body)).is_err() {
+            if !crate::uni_demux::offer_audio(&tx, Bytes::from(body)) {
                 let _ = r.stop(0u32.into());
                 break;
             }
@@ -696,11 +696,11 @@ impl Render {
 pub struct Player;
 
 impl Player {
-    pub fn run_with_reset(rx: UnboundedReceiver<Bytes>, signal: Arc<PlayerSignal>) {
+    pub fn run_with_reset(rx: Receiver<Bytes>, signal: Arc<PlayerSignal>) {
         Self::run_for(super::config::current(), rx, signal);
     }
 
-    pub fn run_for(session: Arc<AudioSession>, mut rx: UnboundedReceiver<Bytes>, signal: Arc<PlayerSignal>) {
+    pub fn run_for(session: Arc<AudioSession>, mut rx: Receiver<Bytes>, signal: Arc<PlayerSignal>) {
         let mut render = match Render::new() {
             Ok(r) => r,
             Err(e) => {
@@ -723,7 +723,7 @@ impl Player {
 
     fn play(
         session: &AudioSession,
-        rx: &mut UnboundedReceiver<Bytes>,
+        rx: &mut Receiver<Bytes>,
         signal: &PlayerSignal,
         render: &mut Render,
     ) -> Result<()> {

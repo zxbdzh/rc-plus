@@ -130,7 +130,7 @@ impl Video {
     }
 
     pub fn run(self, mut frames: mpsc::Receiver<Frame>, settings: watch::Receiver<Settings>,
-               recycle: std::sync::mpsc::SyncSender<Vec<u8>>) -> Result<()> {
+               recycle: std::sync::mpsc::SyncSender<Vec<u8>>, retry: &AtomicBool) -> Result<()> {
         let mut stream: Option<(Format, Encoder)> = None;
         let mut keyed_generation = None;
         let allow_hevc = self.caps & crate::proto::CAN_HEVC != 0;
@@ -168,6 +168,7 @@ impl Video {
             let started = Instant::now();
             let generation = self.output.generation();
             if !self.output.permits(generation) || self.tx.is_paused() {
+                retry.store(true, Ordering::Release);
                 if let Some((_, done)) = cached.take() {
                     let _ = recycle.try_send(done.bgra);
                 }
@@ -223,9 +224,13 @@ impl Video {
             if !force_key
                 && started.duration_since(last).as_micros() + 750 < 1_000_000 / u128::from(pace_fps)
             {
+                retry.store(true, Ordering::Release);
                 continue;
             }
-            let Plan::Encode { chosen } = self.tx.plan() else { continue };
+            let Plan::Encode { chosen } = self.tx.plan() else {
+                retry.store(true, Ordering::Release);
+                continue;
+            };
             if self.key.swap(false, Ordering::AcqRel)
                 && keyed_generation == Some(generation) && !self.tx.key_frame_queued()
             {
@@ -276,6 +281,8 @@ impl Video {
                 self.ready.store(true, Ordering::Release);
                 last = started;
             } else {
+                // Even if the X11 image is now static, this frame has not been delivered.
+                retry.store(true, Ordering::Release);
                 // The encoder has advanced past a reference the peer won't see.
                 keyed_generation = None;
             }
@@ -314,7 +321,7 @@ mod tests {
             response,
         };
         let (frames, rx) = mpsc::channel(1);
-        let worker = tokio::task::spawn_blocking(move || video.run(rx, watch::channel(Settings::default()).1, std::sync::mpsc::sync_channel(3).0));
+        let worker = tokio::task::spawn_blocking(move || video.run(rx, watch::channel(Settings::default()).1, std::sync::mpsc::sync_channel(3).0, &AtomicBool::new(false)));
         for (n, width, expected_key) in [(0, 64, true), (1, 64, false), (2, 64, false), (3, 64, true), (4, 80, true)] {
             if n > 0 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -348,7 +355,7 @@ mod tests {
         use super::super::{Access, Display, handle, tests::{test_channels, test_pair}};
         use rc_stream::wire::ShardHeader;
         let config = iroh::endpoint::QuicTransportConfig::builder().datagram_send_buffer_size(crate::net::SEND_BUFFER).build();
-        let (host, _peer, local, remote) = test_pair(config, Default::default()).await?;
+        let (_host, _peer, local, remote) = test_pair(config, Default::default()).await?;
         let (ch, _input) = test_channels();
         let settings = ch.quality.subscribe();
         let tx = VideoTx::start(local.clone(), 60, 20e6, ch.key.clone(), ch.output.clone());
@@ -356,12 +363,12 @@ mod tests {
         let video = Video { caps: crate::proto::CAN_HEVC, target_fps: Arc::new(AtomicU32::new(60)),
             tx: tx.clone(), key: ch.key.clone(), key_wake: ch.key_wake.clone(), ready: ch.ready.clone(), output: ch.output.clone(), response };
         let (frames, rx) = mpsc::channel(1);
-        let mut worker = tokio::task::spawn_blocking(move || video.run(rx, settings, std::sync::mpsc::sync_channel(1).0));
+        let mut worker = tokio::task::spawn_blocking(move || video.run(rx, settings, std::sync::mpsc::sync_channel(1).0, &AtomicBool::new(false)));
         let access = Access { display: Display::X11, control: false, clipboard: false };
         for n in 0..3 {
             if n > 0 {
                 handle(Msg::SetCodec { hevc: n == 2, yuv444: false, epoch: if n == 1 { 2 } else { 1 } },
-                    &access, &host, &local, &ch, &tx, &mut None).await?;
+                    &access, &ch, &tx, &mut None).await?;
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
             frames.send(Frame { width: 640, height: 360, stride: 2560, bgra: vec![0; 640*360*4] }).await?;

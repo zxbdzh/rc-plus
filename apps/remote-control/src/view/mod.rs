@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, Once,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -223,18 +223,32 @@ pub fn is_input_msg(m: &Msg) -> bool {
 pub struct CtrlTx {
     tx: mpsc::UnboundedSender<StampedMsg>,
     epoch: Instant,
+    invert_scroll: Arc<AtomicBool>,
 }
 
 impl CtrlTx {
+    #[cfg(test)]
     pub fn new(tx: mpsc::UnboundedSender<StampedMsg>, epoch: Instant) -> Self {
-        Self { tx, epoch }
+        Self::with_scroll(tx, epoch, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn with_scroll(tx: mpsc::UnboundedSender<StampedMsg>, epoch: Instant, invert_scroll: Arc<AtomicBool>) -> Self {
+        Self { tx, epoch, invert_scroll }
     }
 
     pub fn elapsed_ms(&self) -> u64 { self.epoch.elapsed().as_millis() as u64 }
 
-    pub fn send(&self, msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
+    pub fn send(&self, mut msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
+        if let Msg::Wheel { delta, .. } = &mut msg && self.invert_scroll.load(Ordering::Relaxed) {
+            *delta = delta.saturating_neg();
+        }
         let tick_ms = is_input_msg(&msg).then(|| self.epoch.elapsed().as_millis() as u32);
         self.tx.send(StampedMsg { msg, tick_ms })
+    }
+
+    /// Preserve the timestamp policy of the toolbar's plain control channel.
+    pub fn send_plain(&self, msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
+        self.tx.send(StampedMsg::plain(msg))
     }
 }
 
@@ -409,14 +423,8 @@ struct Shared {
     gamepad: Mutex<Option<Arc<crate::gamepad::GamepadViewer>>>,
     /// Set once the host sends `Msg::GamepadDriverStatus` (proving it understands gamepad tags 90..93).
     gamepad_ready: Arc<AtomicBool>,
-    /// Active `video_rx::run` event channel for `KeyDecoded`, `RestartEpoch`, and `PathEpoch`.
+    /// Active `video_rx::run` event channel for `RestartEpoch`.
     rx_events: Mutex<Option<mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>>>,
-    /// Host path-epoch ACK channel fed into the per-session `PathReferee` loop.
-    path_ack_tx: mpsc::UnboundedSender<(u32, bool)>,
-    /// Configured stream max bitrate in bits per second (`Msg::Info.streaming.max_kbps * 1000`).
-    max_bps: AtomicU64,
-    /// Effective media demand in bits per second fed into `PathReferee`.
-    demanded_bps: AtomicU64,
 }
 
 impl Shared {
@@ -608,6 +616,7 @@ pub(crate) struct ViewLocal {
     opening: Mutex<Vec<String>>,
     popouts: AtomicBool,
     pub(crate) private_switch: AtomicBool,
+    pub(crate) lock_keys_supported: AtomicU8,
     child_grant: Mutex<Option<String>>,
     private_epoch: AtomicU64,
     picture_epoch: AtomicU64,
@@ -1018,6 +1027,8 @@ pub fn run(a: ViewArgs) -> Result<()> {
     crate::macviewer::init_keys(&key);
     #[cfg(any(windows, target_os = "linux"))]
     window::init_hotkeys(&key);
+    #[cfg(not(windows))]
+    crate::quality::start(&a.id.to_string(), a.fps, a.mbps, !cfg!(target_os = "macos") || prefs.cmd_as_ctrl);
     let r = run_inner(&a);
     if let Err(e) = &r {
         println!("@status failed\t{e:#}");
@@ -1034,17 +1045,18 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     window::set_preview_mode();
 
     let (stamped_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StampedMsg>();
-    let ctrl_tx = CtrlTx::new(stamped_tx.clone(), Instant::now());
+    crate::quality::start("preview-device", None, None, !cfg!(target_os = "macos"));
+    let ctrl_tx = CtrlTx::with_scroll(stamped_tx, Instant::now(), crate::quality::current().invert_scroll_flag());
+    let plain_ctrl = ctrl_tx.clone();
     let (plain_tx, mut plain_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
     std::thread::Builder::new().name("preview-plain-fwd".into()).spawn(crate::session_log::worker(move || {
         while let Some(m) = plain_rx.blocking_recv() {
-            if stamped_tx.send(StampedMsg::plain(m)).is_err() {
+            if plain_ctrl.send_plain(m).is_err() {
                 break;
             }
         }
     }))?;
     let state = window::WindowState::new(ctrl_tx, (1920, 1080), true, false);
-    crate::quality::start("preview-device", None, None);
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),
@@ -1071,7 +1083,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                 is_virtual: false,
                 kind: 0,
                 slot: 0,
-                dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 300,
+                dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
             },
@@ -1088,7 +1100,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                 is_virtual: true,
                 kind: crate::proto::VDISP_KIND_TEMP,
                 slot: 1,
-                dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
+                dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
             },
@@ -1198,7 +1210,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                         is_virtual: true,
                         kind: if auto { crate::proto::VDISP_KIND_AUTO } else { crate::proto::VDISP_KIND_TEMP },
                         slot: mons.len() as u8,
-                        dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
+                        dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                         protected: false,
                         is_privacy_auto: false,
                     });
@@ -1318,6 +1330,29 @@ fn popout_picture_rejects_pre_transition_and_paused_frames_after_reopen() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_inversion_is_live_shared_stamped_and_wheel_only() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let origin = Instant::now() - Duration::from_millis(25);
+        let flag = Arc::new(AtomicBool::new(false));
+        let early = CtrlTx::with_scroll(tx.clone(), origin, flag.clone());
+        let connected = CtrlTx::with_scroll(tx, origin, flag.clone());
+        early.send(Msg::Wheel { delta: -120, horizontal: true }).unwrap();
+        let p = rx.try_recv().unwrap();
+        assert_eq!(p.msg, Msg::Wheel { delta: -120, horizontal: true });
+        assert!(p.tick_ms.unwrap() >= 25);
+        flag.store(true, Ordering::Relaxed);
+        for (ctrl, delta, horizontal, expected) in [(&early, -120, true, 120), (&connected, i16::MIN, false, i16::MAX)] {
+            ctrl.send(Msg::Wheel { delta, horizontal }).unwrap();
+            let p = rx.try_recv().unwrap();
+            assert_eq!(p.msg, Msg::Wheel { delta: expected, horizontal });
+            assert!(p.tick_ms.unwrap() >= 25);
+        }
+        let key = Msg::Key { scan: 0x1D, down: true };
+        connected.send(key.clone()).unwrap();
+        assert_eq!(rx.try_recv().unwrap().msg, key);
+    }
 
     #[cfg(windows)]
     #[test]

@@ -157,6 +157,8 @@ import com.rc.android.model.MonitorInfo
 import com.rc.android.model.RcUiState
 import com.rc.android.model.RunningWindowItem
 import com.rc.android.model.SessionPhase
+import com.rc.android.model.VDISP_KIND_PERSISTENT
+import com.rc.android.model.VDRIVER_INSTALLED
 import com.rc.android.model.keepCardOrder
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -352,10 +354,10 @@ fun HubScreen(
         if (droppedWin != null && droppedTarget != null) {
             val st = latestState
             val targetMonIdx = droppedTarget.targetMonitorIndex
-            val targetMon = st.monitors.firstOrNull { it.index == targetMonIdx }
-            if (targetMon != null) {
+            val targetPos = st.monitors.indexOfFirst { it.index == targetMonIdx }
+            if (targetPos >= 0) {
                 playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
-                val monTitle = s.monitorTitle(targetMon.index, targetMon.primary, targetMon.isVirtual, targetMon.slot)
+                val monTitle = s.monitorTitle(st.monitors, targetPos)
                 val winLabel = droppedWin.title.ifBlank { droppedWin.appName }
                 if (droppedWin.monitor == targetMonIdx) {
                     if (st.currentMonitorIndex != targetMonIdx) {
@@ -516,8 +518,8 @@ fun HubScreen(
                                 hotMonitorIndex = hotMonitorPillIndex,
                                 onMonitorPillBounds = { idx, rect -> monitorPillBounds[idx] = rect },
                                 onSelect = onSelectMonitor,
-                                onOpenCreate = if (state.hostMac) null else onOpenCreateVirtualDisplay,
-                                onCloseVirtual = if (state.hostMac) null else onCloseVirtualDisplay,
+                                onOpenCreate = if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) null else onOpenCreateVirtualDisplay,
+                                onCloseVirtual = onCloseVirtualDisplay,
                             )
                         }
                     }
@@ -953,8 +955,8 @@ private fun WideHubTopBar(
                     hotMonitorIndex = hotMonitorIndex,
                     onMonitorPillBounds = onMonitorPillBounds,
                     onSelect = onSelectMonitor,
-                    onOpenCreate = if (state.hostMac) null else onOpenCreateVirtualDisplay,
-                    onCloseVirtual = if (state.hostMac) null else onCloseVirtualDisplay,
+                    onOpenCreate = if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) null else onOpenCreateVirtualDisplay,
+                    onCloseVirtual = onCloseVirtualDisplay,
                 )
             }
         }
@@ -1049,10 +1051,11 @@ private fun MonitorSpacesPill(
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            monitors.forEach { m ->
+            monitors.forEachIndexed { pos, m ->
                 val active = m.index == currentIndex
                 val isDropHot = hotMonitorIndex == m.index
                 val kindLabel = s.monitorKind(m.kind)
+                val canClose = m.isVirtual && m.kind != VDISP_KIND_PERSISTENT && m.id.isNotEmpty() && onCloseVirtual != null
                 val textColor by animateColorAsState(
                     targetValue = if (active || isDropHot) c.label else c.label2,
                     animationSpec = tween(180),
@@ -1102,12 +1105,12 @@ private fun MonitorSpacesPill(
                         )
                         .height(30.dp)
                         .liquidPress(pressedScale = 0.94f) { onSelect(m.index) }
-                        .padding(start = 12.dp, end = if (m.isVirtual && m.id.isNotEmpty() && onCloseVirtual != null) 8.dp else 12.dp),
+                        .padding(start = 12.dp, end = if (canClose) 8.dp else 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Text(
-                        text = s.monitorTitle(m.index, m.primary, m.isVirtual, m.slot),
+                        text = s.monitorTitle(monitors, pos),
                         color = textColor,
                         style = TextStyle(
                             fontSize = 12.5.sp,
@@ -1150,7 +1153,7 @@ private fun MonitorSpacesPill(
                             maxLines = 1,
                         )
                     }
-                    if (m.isVirtual && m.id.isNotEmpty() && onCloseVirtual != null) {
+                    if (canClose) {
                         Box(
                             modifier = Modifier
                                 .size(17.dp)
@@ -1710,7 +1713,7 @@ private fun HubLiveDesktop(
                             .then(if (showNoDisplay) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                     ) {
                         if (showNoDisplay) {
-                            if (state.hostMac) {
+                            if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) {
                                 MacNoDisplayHintContent(compact = true)
                             } else {
                                 NoDisplayHintContent(

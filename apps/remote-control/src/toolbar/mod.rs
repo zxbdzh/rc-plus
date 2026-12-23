@@ -27,7 +27,7 @@ mod state;
 mod tests;
 
 use crate::{
-    gdi::{Canvas, rect, rgb},
+    gdi::{Canvas, rect},
     i18n::{is_en, tr},
     window,
 };
